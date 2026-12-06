@@ -3,10 +3,10 @@ title: "Rendering 25 Mermaid diagrams into a print PDF (and what broke)"
 published: false
 description: "The PDF tool printed Mermaid blocks as source text, blocked network and file:// fetches, and printed before JavaScript could run. Here is the build step that fixed it."
 tags: go, mermaid, pdf, opensource
-cover_image: https://sazardev.github.io/networking-with-go/assets/og-card.png
+cover_image: https://networking.sazardev.stream/assets/og-card.png
 ---
 
-I maintain *[Networking with Go, Made Easy](https://sazardev.github.io/networking-with-go/)*, a free book that ships as a web reader, a PDF and an EPUB from the same Markdown sources. The web reader renders Mermaid diagrams in the browser. The PDF did not: it printed 25 blocks of `flowchart TB` and `sequenceDiagram` as literal source code.
+I maintain *[Networking with Go, Made Easy](https://networking.sazardev.stream/)*, a free book that ships as a web reader, a PDF and an EPUB from the same Markdown sources. The web reader renders Mermaid diagrams in the browser. The PDF did not: it printed 25 blocks of `flowchart TB` and `sequenceDiagram` as literal source code.
 
 This is the story of the build step that fixed it, including the parts that were not obvious.
 
@@ -78,4 +78,4 @@ The result: zero raw Mermaid blocks in the PDF, 25 diagrams printed as vectors, 
 
 This logic belongs inside the PDF tool, not in a wrapper around it. A `render.mermaid` option that pre-renders with Chrome and inlines the SVG would remove the extra build step and the duplicated source tree. Until then, the wrapper is small, deterministic and easy to explain, which is the next best thing.
 
-The book is free to read at [sazardev.github.io/networking-with-go](https://sazardev.github.io/networking-with-go/), and the pipeline lives in the [repository](https://github.com/sazardev/networking-with-go). If you are generating PDFs from Markdown with diagrams, the content-addressed asset trick is the part I would steal first.
+The book is free to read at [networking.sazardev.stream](https://networking.sazardev.stream/), and the pipeline lives in the [repository](https://github.com/sazardev/networking-with-go). If you are generating PDFs from Markdown with diagrams, the content-addressed asset trick is the part I would steal first.

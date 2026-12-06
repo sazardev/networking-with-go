@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	siteBase      = "https://sazardev.github.io/networking-with-go"
+	siteBase      = "https://networking.sazardev.stream"
 	coverImageURL = "https://raw.githubusercontent.com/sazardev/networking-with-go/master/assets/cover.jpg"
 	// Branded 1200x630 social card served from GitHub Pages (website/assets).
 	// Every reader page uses it as the og:image / twitter:image so shared

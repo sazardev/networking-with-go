@@ -1,7 +1,7 @@
 # Networking with Go, Made Easy
 
 <p align="center">
-  <a href="https://sazardev.github.io/networking-with-go/">
+  <a href="https://networking.sazardev.stream/">
     <img src="assets/banner.png" alt="Networking with Go, Made Easy — free, open-source book on networking and network programming in Go" width="100%">
   </a>
 </p>
@@ -10,7 +10,7 @@
   <a href="https://golang.org/"><img src="https://img.shields.io/badge/Go-1.27-blue?logo=go" alt="Go version"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/Code-MIT-yellow.svg" alt="Code license: MIT"></a>
   <a href="https://creativecommons.org/licenses/by-nc/4.0/"><img src="https://img.shields.io/badge/Book%20text-CC%20BY--NC%204.0-lightgrey.svg" alt="Book license: CC BY-NC 4.0"></a>
-  <a href="https://sazardev.github.io/networking-with-go/"><img src="https://img.shields.io/badge/website-net%2Fgo.book-black" alt="Website"></a>
+  <a href="https://networking.sazardev.stream/"><img src="https://img.shields.io/badge/website-net%2Fgo.book-black" alt="Website"></a>
   <a href="https://makeapullrequest.com"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs welcome"></a>
 </p>
 
