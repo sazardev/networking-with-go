@@ -1,0 +1,407 @@
+---
+id: "[4.23.0]"
+title: "Go Networking in 2026: The Modern Standard Library"
+---
+
+# Go Networking in 2026: The Modern Standard Library
+
+> "Every chapter before this one taught ideas that do not expire: a handshake is still a handshake, a socket is still a socket. What does expire is the standard library's answer to them. This chapter is the 2026 refresh: what changed in Go 1.24 through Go 1.27, what you should now do differently, and what you can finally delete from your own code."
+
+## Why This Chapter Exists
+
+The rest of this book deliberately teaches durable fundamentals, and they still hold: TCP still does the three-way handshake, DNS still resolves names, TLS still authenticates servers. But Go does not stand still, and a book written even two years ago can quietly teach you the long way around a problem the standard library now solves for you.
+
+As of December 2026 the current release is **Go 1.27**. Go supports each release until two newer major releases exist, so 1.26 and 1.27 receive fixes and 1.25 and everything older is out of support. The good news is the Go 1 compatibility promise: every program in this book still compiles and behaves the same. The better news is that a handful of newer APIs make the same programs shorter, safer, or faster.
+
+This chapter is a tour, not a changelog. Each section takes one area you already know from earlier chapters, shows what the standard library now gives you, and explains when the new thing is actually the right choice.
+
+## The Releases at a Glance
+
+| Release | Shipped | Networking-relevant headline |
+|---|---|---|
+| Go 1.24 | February 2025 | `crypto/mlkem` lands; post-quantum key exchange joins TLS defaults |
+| Go 1.25 | August 2025 | `http.CrossOriginProtection`, `sync.WaitGroup.Go`, `testing/synctest` |
+| Go 1.26 | February 2026 | Post-quantum hybrids on by default; `netip` dialing; `errors.AsType` |
+| Go 1.27 | August 2026 | `crypto/mldsa`, stable `encoding/json/v2`, `uuid`, HTTP/2 priorities |
+
+Two trends run through all four releases: crypto is moving to post-quantum algorithms ahead of the hardware that would break today's, and concurrency testing is becoming a first-class part of the standard library instead of a third-party afterthought.
+
+## Post-Quantum TLS: The Defaults Changed Under You
+
+Classical TLS key exchange relies on the difficulty of factoring large integers or computing discrete logarithms. A sufficiently large quantum computer would break both. An attacker does not need that computer today: they can record your encrypted traffic now and decrypt it later, once the hardware arrives. That is the harvest-now-decrypt-later problem, and it is why the Go team started shipping post-quantum key exchange years before the threat is real.
+
+Go 1.24 added `crypto/mlkem` (ML-KEM, the algorithm formerly known as Kyber) and started offering the hybrid `X25519MLKEM768` key exchange in TLS by default. Go 1.26 turned on two more hybrids by default, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`. Go 1.27 added the pure `MLKEM1024` exchange as an option and, more importantly, added ML-DSA signatures.
+
+Hybrid means exactly what it sounds like: the connection runs a classical exchange and a post-quantum exchange, then combines both secrets. An attacker must break both to recover the session key, so the post-quantum addition cannot make you weaker than before, even if ML-KEM turns out to have a flaw.
+
+You do not need to opt in. This program prints what the handshake actually negotiated:
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"log"
+	"net/http"
+)
+
+func main() {
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+	resp, err := client.Get("https://go.dev/")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	cs := resp.TLS
+	fmt.Println("version:", tls.VersionName(cs.Version))
+	fmt.Println("key exchange id:", cs.CurveID)
+	fmt.Println("cipher:", tls.CipherSuiteName(cs.CipherSuite))
+}
+```
+
+<DeepDive title="Why the CurveID field only appeared in Go 1.25">Before Go 1.25 there was no supported way to ask a `tls.ConnectionState` which key exchange produced it, so tools that wanted to confirm post-quantum adoption had to parse the handshake themselves. `ConnectionState.CurveID` exposes it directly, which makes the snippet above a real audit tool: run it against your own servers and see whether they negotiate a hybrid at all. A server stuck on an old TLS stack will report a classical curve, and that is exactly the signal you want.</DeepDive>
+
+<Warning title="Do not pin CurvePreferences just to be safe">Setting `Config.CurvePreferences` replaces the entire default set, so a list written in 2024 silently disables every post-quantum hybrid added since. Pin curves only when you have a concrete interoperability reason, and when you do, include the hybrid constants explicitly. The same advice applies to cipher suites: the defaults improve every release, and a hardcoded list only ever gets older.</Warning>
+
+Go 1.27 also finished removing several legacy escape hatches. SHA-1 signatures were already disallowed in TLS 1.2 handshakes in Go 1.25, and in Go 1.27 the GODEBUG settings that re-enabled RSA key exchange, 3DES, and TLS 1.0 servers are gone for good. If you still rely on any of those, the fix is the server on the other end, not a Go setting.
+
+## net/http: CSRF Protection Moves Into the Standard Library
+
+Cross-site request forgery works because a browser attaches cookies to requests regardless of which site caused them. The classic defense is a token you embed in forms and check on submit. Go 1.25 added a second layer directly to `net/http`: `http.CrossOriginProtection` rejects cross-origin browser requests using the `Sec-Fetch-Site` and `Origin` headers that every modern browser already sends.
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+)
+
+func transfer(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("ok"))
+}
+
+func main() {
+	cop := http.NewCrossOriginProtection()
+	if err := cop.AddTrustedOrigin("https://app.example.com"); err != nil {
+		log.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/transfer", transfer)
+	chapter := func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("chapter " + r.PathValue("slug")))
+	}
+	mux.HandleFunc("GET /chapters/{slug}", chapter)
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           cop.Handler(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
+}
+```
+
+Notice the routing too: since Go 1.22 `ServeMux` understands method and wildcard patterns like `POST /api/transfer` and `GET /chapters/{slug}`, with `r.PathValue("slug")` returning the captured segment. The pattern syntax is covered in the HTTP chapter; what matters here is that the standard mux is no longer the toy you had to replace with a framework for basic REST routing.
+
+<Warning title="This complements cookies and tokens, it does not replace them">CrossOriginProtection only blocks requests a browser labels as cross-site. Non-browser clients send no Sec-Fetch-Site header and are allowed through by design, so you still need authentication and still need authorization on every handler. It is also no excuse to make GET requests change state: safe methods are always allowed, and a crawler will happily GET them.</Warning>
+
+Two smaller HTTP changes are worth knowing. In Go 1.26 the `ServeMux` trailing-slash redirect changed from 301 to 307, so a redirected POST stays a POST instead of becoming a GET. And `httputil.ReverseProxy.Director` is deprecated in favor of `Rewrite`, because a Director cannot tell which headers the client added maliciously:
+
+```go
+proxy := &httputil.ReverseProxy{
+	Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.SetXForwarded()
+	},
+}
+```
+
+## Sockets: netip, DialTCP, and the vet Check You Wanted
+
+Go 1.26 added context-aware dialing for each concrete network type: `Dialer.DialTCP`, `DialUDP`, `DialIP`, and `DialUnix`. Unlike the string-based `Dial`, they take `netip.AddrPort` values, which means no `host:port` parsing bugs and no IPv6 bracket mistakes at the call site:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"time"
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	d := &net.Dialer{}
+	remote := netip.MustParseAddrPort("1.1.1.1:53")
+	conn, err := d.DialUDP(ctx, "udp", netip.AddrPort{}, remote)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Println("local:", conn.LocalAddr())
+}
+```
+
+The zero `netip.AddrPort` for the local address means "let the kernel choose", exactly like passing an empty local address to `Listen`.
+
+This is the same philosophy as `net/netip` itself: addresses are structured values, not strings you split on colons. Go 1.25 added a matching `go vet` check, `hostport`, that flags `fmt.Sprintf("%s:%d", host, port)` when the result is handed to `net.Dial`. It fails for IPv6, because the address already contains colons. The fix is `net.JoinHostPort(host, port)`, which brackets correctly for both families.
+
+<Axiom>Every bug with IPv6 addresses in string form is really a bug with building addresses by concatenation. Let the standard library format them and the whole class disappears.</Axiom>
+
+Other address-related refinements: `net/url.Parse` now rejects malformed colons in hosts such as `http://::1/` (Go 1.26) while still accepting the bracketed `http://[::1]/`, and Go 1.27 added `URL.Clone` and `Values.Clone` so you can copy a parsed URL deeply instead of sharing its pointer fields by accident.
+
+HTTP/2 got attention as well. Go 1.26 added `HTTP2Config.StrictMaxConcurrentRequests`, which lets a transport refuse to open yet another connection when an existing one has hit its stream limit. Go 1.27 made the server honor client priority signals from RFC 9218, with `Server.DisableClientPriority` restoring the old round-robin behavior, and added `Server.MaxHeaderValueCount` to cap header count separately from header bytes.
+
+## Concurrency: WaitGroup.Go, synctest, and Finding Leaks
+
+Go 1.25 added `sync.WaitGroup.Go`, which combines the three lines everyone wrote by hand: add one to the counter, start the goroutine, defer done.
+
+```go
+var wg sync.WaitGroup
+for _, target := range targets {
+	wg.Go(func() {
+		probe(target)
+	})
+}
+wg.Wait()
+```
+
+Go 1.22's per-iteration loop variables make the closure capture correct without a `target := target` line, which is why this finally reads as cleanly as it behaves.
+
+The bigger addition is `testing/synctest`, generally available since Go 1.25. A test runs inside a bubble with a virtual clock: when every goroutine in the bubble is blocked, time jumps forward instantly. Timeout logic that would take thirty real seconds to test becomes instantaneous and deterministic:
+
+```go
+func TestRetryTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		<-ctx.Done()
+
+		if elapsed := time.Since(start); elapsed != 5*time.Second {
+			t.Fatalf("elapsed = %v, want exactly 5s", elapsed)
+		}
+	})
+}
+```
+
+Go 1.27 added `synctest.Sleep`, which sleeps on the virtual clock and then waits for the rest of the bubble to settle, removing the race between the test and the code under test.
+
+For leaks that survive into production, Go 1.26 introduced the `goroutineleak` profile as an experiment and Go 1.27 made it generally available. A leaked goroutine is one blocked forever on a channel, mutex, or condition that nothing reachable can ever unblock; the runtime finds them using the garbage collector:
+
+```go
+if p := pprof.Lookup("goroutineleak"); p != nil {
+	if err := p.WriteTo(os.Stdout, 2); err != nil {
+		log.Print(err)
+	}
+}
+```
+
+The same profile is served at `/debug/pprof/goroutineleak` by `net/http/pprof`, which makes it a cheap addition to any service that already exposes the standard debug endpoints.
+
+<DeepDive title="Why this needed garbage collection to work">A blocked goroutine looks identical to a goroutine waiting for I/O. The insight behind the profile is reachability: if the primitive a goroutine waits on is unreachable from every runnable goroutine, nothing can ever signal it, so the wait is permanent. That is exactly a garbage-collection question, which is why the runtime, not a third-party tool, is the right place to answer it.</DeepDive>
+
+## JSON: encoding/json/v2 Is Stable
+
+Go 1.25 shipped `encoding/json/v2` behind `GOEXPERIMENT=jsonv2`. Go 1.27 made it stable, added the low-level `encoding/json/jsontext` package, and rewired the original `encoding/json` to use the new implementation internally. That last part is the one you should remember: v1 is not deprecated, its API is unchanged, and you migrate on your own schedule.
+
+The v2 defaults are stricter and more interoperable: it rejects invalid UTF-8 in strings and rejects duplicate object names. For a network API that is usually what you want, since those are exactly the payloads that different clients disagree about:
+
+```go
+package main
+
+import (
+	json "encoding/json/v2"
+	"fmt"
+)
+
+type Config struct {
+	Host    string `json:"host"`
+	Timeout int    `json:"timeout_ms"`
+}
+
+func main() {
+	cfg := Config{Host: "example.com", Timeout: 1500}
+
+	out, err := json.Marshal(cfg, json.Deterministic(true))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(string(out))
+
+	var back Config
+	if err := json.Unmarshal(out, &back); err != nil {
+		panic(err)
+	}
+	fmt.Printf("%+v\n", back)
+}
+```
+
+`json.Deterministic(true)` is a good example of the option style: v2 functions take variadic `Options`, so behavior that used to require a custom encoder or a wrapper is now a single argument. Map keys become sorted, and the same input always produces the same bytes, which matters for signing and caching.
+
+For streaming, `jsontext` exposes the syntax layer: a decoder that returns tokens and raw values, without deciding what Go type they should become:
+
+```go
+dec := jsontext.NewDecoder(strings.NewReader(src))
+for {
+	tok, err := dec.ReadToken()
+	if err == io.EOF {
+		break
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(tok.Kind(), tok.String())
+}
+```
+
+This is the tool for inspecting untrusted JSON before unmarshaling it, or for handling documents too large to fit in memory as a single value.
+
+## Crypto Beyond TLS: HPKE, ML-DSA, and UUIDs
+
+TLS protects the connection. Application-level encryption protects the payload beyond it, and Go 1.26 added `crypto/hpke`, an implementation of Hybrid Public Key Encryption (RFC 9180) with post-quantum hybrid KEM support. HPKE is the standard building block for end-to-end encrypted messaging and sealed payloads; prefer it over assembling your own ephemeral-key-plus-AEAD scheme.
+
+Go 1.27 added `crypto/mldsa`, the ML-DSA post-quantum signature scheme from FIPS 204. Signatures, unlike key exchange, cannot be upgraded later by the server alone: a signature made today may need verifying for decades, so post-quantum signatures matter for certificates and long-lived documents. `crypto/x509` and `crypto/tls` now understand ML-DSA keys and signatures too.
+
+```go
+package main
+
+import (
+	"crypto/mldsa"
+	"fmt"
+)
+
+func main() {
+	sk, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		panic(err)
+	}
+	msg := []byte("signed in 2026")
+	sig, err := sk.Sign(nil, msg, nil)
+	if err != nil {
+		panic(err)
+	}
+	if err := mldsa.Verify(sk.PublicKey(), msg, sig, nil); err != nil {
+		panic(err)
+	}
+	fmt.Println("verified, signature bytes:", len(sig))
+}
+```
+
+And a small quality-of-life addition that every networked service will use: Go 1.27 added a standard `uuid` package. `uuid.NewV7()` is the one to prefer for request IDs and database keys, because UUIDv7 embeds a millisecond timestamp and sorts chronologically, which keeps B-tree indexes local instead of scattering inserts like random v4 IDs do.
+
+```go
+requestID := uuid.NewV7()
+log.Println("request", requestID)
+```
+
+## Tooling: go fix, vet, and the Version-Aware Test
+
+Go 1.26 rewrote `go fix` around the analysis framework that powers `go vet`, and it now applies dozens of modernizers: replacing `interface{}` with `any`, old atomic patterns with typed atomics, `ioutil` calls with their `io`/`os` replacements, and more. Running it on an older codebase is often the fastest way to make it look like 2026 code:
+
+```sh
+go fix ./...
+```
+
+Go 1.27 made `go test` run the `stdversion` vet check by default. It flags standard-library symbols newer than the Go version declared in your `go.mod`, which is precisely the bug that bites libraries: you develop on 1.27, use a 1.27 API, and break every user on 1.26. The fix is to declare the oldest version you actually support and let the check enforce it.
+
+Two testing upgrades pair well. `B.Loop` (Go 1.24) replaced the cryptic `for i := 0; i < b.N; i++` benchmark idiom:
+
+```go
+func BenchmarkJoinHostPort(b *testing.B) {
+	for b.Loop() {
+		_ = net.JoinHostPort("2001:db8::1", "443")
+	}
+}
+```
+
+And Go 1.27's `httptest.NewTestServer` wires a test server to an in-memory network designed to run inside a `synctest` bubble, so full request/response tests with timeouts stay instant:
+
+```go
+func TestSlowHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow := http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(10 * time.Second)
+				io.WriteString(w, "late")
+			})
+		srv := httptest.NewTestServer(t, slow)
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "GET", srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.Client().Do(req); err == nil {
+			t.Fatal("expected the request to time out")
+		}
+	})
+}
+```
+
+## What to Do Differently in 2026
+
+- Keep `MinVersion: tls.VersionTLS12` and otherwise let Go choose the key exchange. Post-quantum hybrids are the default and pinning curves only removes them.
+- Use `netip.AddrPort` for new address code, and the concrete `DialTCP`/`DialUDP` methods when you already have a context and a structured address.
+- Build `host:port` strings with `net.JoinHostPort`. The `hostport` vet check will catch you if you forget.
+- Wrap cookie-authenticated browser APIs in `http.CrossOriginProtection`, on top of authentication and authorization.
+- Use `wg.Go` instead of the add/goroutine/done trio, and `synctest` for anything involving timeouts or retries.
+- Watch the `goroutineleak` profile in staging before you need it in production.
+- Reach for `encoding/json/v2` in new code when you want strict, deterministic JSON; leave v1 alone when you depend on its lenient behavior.
+- Prefer `uuid.NewV7()` over random IDs for anything that will be indexed or sorted.
+- Run `go fix ./...` and `go vet ./...` once per upgrade cycle. They encode more 2026 knowledge than any single chapter can.
+
+## What Is Still Not in the Standard Library
+
+The standard library's 2026 networking story is strong but not complete. HTTP/3 still lives in third-party packages such as `quic-go` (see the QUIC chapter), WebSockets still need a library (see the WebSockets chapter), and route groups, middleware chains, and observability still come from frameworks and OpenTelemetry (see the production APIs part). The right mental model is: stdlib first for anything it covers, a library only for what it genuinely does not.
+
+## Frequently Asked Questions
+
+**Will updating to Go 1.27 break the code in this book?**
+No. The Go 1 compatibility promise means every program here keeps compiling and behaving as described. The only changes that can alter behavior are documented ones gated by GODEBUG settings, and the ones removed in 1.27 (RSA key exchange, 3DES, TLS 1.0 servers) are legacy behaviors you should not want.
+
+**Do I have to do anything to get post-quantum TLS?**
+Nothing. Hybrid key exchange has been enabled by default since Go 1.24, with more hybrids added in 1.26 and ML-DSA signatures available in 1.27. The only way to lose it is to pin `CurvePreferences` or cipher suites to an old list.
+
+**Should I set MinVersion to TLS 1.3 instead of 1.2?**
+Only if you control every client. TLS 1.3 is preferred automatically when both sides support it, and Go 1.27's default minimum is already TLS 1.2. Raising it to 1.3 breaks older clients and middleboxes for little gain, since the handshake negotiates upward anyway.
+
+**Is `encoding/json` deprecated now that v2 exists?**
+No. v1 keeps its API and is now implemented on top of v2 internally. New code can opt into v2's stricter defaults, but existing code does not need to change, and some systems depend on v1's lenient handling of duplicate keys or invalid UTF-8.
+
+**WaitGroup.Go sure looks convenient. Is there a catch?**
+The function you pass must not panic, and the usual rules of WaitGroup reuse still apply: do not call Wait concurrently with new Go calls for a later batch. For the common fan-out-then-wait pattern it is strictly better than the manual trio.
+
+**Where did the goroutine leak profile go in Go 1.27?**
+It graduated. It was an experiment in 1.26 and is generally available in 1.27 as `pprof.Lookup("goroutineleak")` and as the `/debug/pprof/goroutineleak` endpoint.
+
+## Key Takeaways
+
+- Go 1.24 through 1.27 moved post-quantum TLS from experiment to default, and hybrid key exchange means you cannot be weaker than classical TLS even if ML-KEM fails.
+- `http.CrossOriginProtection` (Go 1.25) adds browser-aware CSRF defense to `net/http`, but it complements authentication rather than replacing it.
+- `netip`-based dialing, `net.JoinHostPort`, and the new `hostport` vet check together eliminate the classic IPv6 string bugs.
+- `sync.WaitGroup.Go`, `testing/synctest`, and the `goroutineleak` profile make concurrency shorter to write and dramatically easier to test.
+- `encoding/json/v2` is stable in Go 1.27 with stricter defaults; v1 still works and is backed by it.
+- `crypto/mldsa` and the `uuid` package round out the 2026 toolkit for signing and identifying things on the network.
+- Upgrade the toolchain, run `go fix` and `go vet`, and let the defaults do the security work.
