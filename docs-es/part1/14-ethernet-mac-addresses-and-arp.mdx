@@ -1,0 +1,110 @@
+---
+id: "[1.14.0]"
+title: "Ethernet, direcciones MAC y ARP"
+---
+
+# Ethernet, direcciones MAC y ARP
+
+> "Tiene que funcionar."
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+Cada capítulo hasta ahora ha tratado la red que hay por debajo de IP como una nube difusa que, de algún modo, transporta paquetes. Este es el capítulo donde esa nube toma forma. Antes de que un paquete pueda ser enrutado por internet, tiene que sobrevivir a un viaje mucho más pequeño: desde tu máquina, pasando por un switch, hasta el siguiente dispositivo de la misma red local. Ese viaje es tarea de Ethernet, y las direcciones que usa no son direcciones IP en absoluto.
+
+La distinción importa porque explica toda una clase de problemas que parecen misteriosos desde la capa IP. Dos máquinas pueden tener direcciones IP perfectamente válidas en la misma subred y aun así no poder comunicarse, porque lo que realmente mueve la trama —la dirección MAC y la consulta ARP que la descubre— está roto, obsoleto o siendo suplantado. Al final de este capítulo deberías poder leer una trama, explicar cómo un switch aprendió dónde está un dispositivo y diagnosticar los tres fallos de capa 2 que explican la mayoría de los tickets de "la red está embrujada": una entrada ARP obsoleta, un bucle y un dominio de broadcast que creció demasiado.
+
+### Tramas, no paquetes
+
+IP trabaja con **paquetes**. Ethernet trabaja con **tramas**. Una trama es el sobre que Ethernet construye alrededor de un paquete IP para que pueda cruzar un enlace físico: un tramo de cobre, una hebra de fibra o un canal de radio. La trama lleva el paquete como payload, más la información de direccionamiento y de comprobación de errores que ese enlace necesita.
+
+Una trama Ethernet clásica se ve así ([IEEE 802.3](https://standards.ieee.org/ieee/802.3/7071/)):
+
+```
++----------+-----+---------+---------+----------+-------------+-----+
+| Preamble | SFD | Dst MAC | Src MAC | EtherType|   Payload   | FCS |
+|  7 bytes | 1 B | 6 bytes | 6 bytes |  2 bytes | 46-1500 B   | 4 B |
++----------+-----+---------+---------+----------+-------------+-----+
+```
+
+La **MAC de destino** y la **MAC de origen** son direcciones de hardware de 48 bits. El **EtherType** dice qué hay dentro: `0x0800` para IPv4, `0x86DD` para IPv6, `0x0806` para ARP. El **FCS** es un checksum: si la trama llegó corrupta, el receptor la descarta en silencio. Ethernet detecta errores; no los retransmite. Ese trabajo le corresponde a TCP, o al protocolo de arriba que haya decidido que le importa.
+
+El límite del payload es la famosa **MTU**, 1500 bytes por defecto. Ese único número explica una cantidad sorprendente del comportamiento de las redes, incluyendo por qué los segmentos TCP tienen el tamaño que tienen y por qué existe el Path MTU Discovery. También es un compromiso histórico: lo bastante grande para transferencias eficientes, lo bastante pequeño para mantener baja la latencia en el peor caso sobre el cable compartido alrededor del cual se diseñó Ethernet.
+
+### Las direcciones MAC son planas a propósito
+
+Una dirección IP es jerárquica: un router puede mirar `192.168.1.0/24` y saber en qué dirección vive la red, sin saber nada de los hosts individuales. Una dirección MAC no tiene esa estructura. Es un identificador plano de 48 bits, normalmente escrito como seis pares hexadecimales: `3c:22:fb:1a:2b:3c`.
+
+Los primeros 24 bits son un **Organizationally Unique Identifier**, asignado a un fabricante. Los últimos 24 bits los asigna ese fabricante. En la práctica, eso es un registro, no una ruta: ningún switch puede inferir dónde está un dispositivo solo a partir de su MAC. Un switch aprende la ubicación observando el tráfico, que es la siguiente pieza de la historia. Dos bits dentro del primer octeto tienen un significado especial: el **bit I/G** marca una dirección de grupo (multicast), y el **bit U/L** marca una dirección administrada localmente, que es cómo las máquinas virtuales y las funciones de privacidad generan direcciones que no están grabadas en el hardware.
+
+Como las direcciones MAC son planas, solo funcionan dentro de un **dominio de broadcast**: el conjunto de dispositivos que reciben los broadcasts de los demás. En el momento en que el tráfico tiene que cruzar un router hacia otra red, las direcciones MAC se eliminan y se reemplazan. La MAC de tu portátil nunca cruza internet; solo viaja un salto a la vez.
+
+<DeepDive title="Por qué la misma trama recibe un sobre nuevo en cada salto">Un error común al principio es pensar que un paquete viaja de tu portátil a un servidor con tu dirección MAC puesta todo el camino. No es así. En cada router, la trama vieja se descarta, se examina el paquete IP, se construye una trama nueva para el siguiente enlace, y esa trama lleva la MAC del router como origen y la MAC del siguiente salto como destino. Las direcciones IP son de extremo a extremo; las direcciones MAC son salto a salto. Es exactamente por eso que un paquete IP puede cruzar tecnologías que no tienen nada en común (Ethernet, Wi-Fi, fibra, un enlace celular): porque cada enlace solo tiene que resolver su propio problema de entrega local.</DeepDive>
+
+### Cómo aprende un switch
+
+Un switch es un dispositivo de capa 2. Tiene una tabla que asocia direcciones MAC a puertos físicos, y llena esa tabla observando las direcciones de origen:
+
+1. Llega una trama al puerto 3 con MAC de origen `AA`.
+2. El switch anota: "AA está en el puerto 3."
+3. Busca la MAC de destino. Si el destino es conocido, la trama sale por ese único puerto. Si es desconocido, la trama se **inunda** por todos los puertos excepto aquel por el que llegó.
+4. Las entradas caducan tras unos minutos de silencio, así que un dispositivo que se mueve se vuelve a aprender.
+
+Esa es toda la magia del switching. Sin configuración, sin negociación de protocolos a nivel de reenvío: solo aprender, consultar e inundar cuando hay dudas. También es por eso que un switch no es un router: reenvía por dirección de hardware dentro de un dominio de broadcast y no tiene ningún concepto de red IP.
+
+Dos decisiones de implementación importan en la práctica. Un switch **store-and-forward** recibe la trama completa y verifica el FCS antes de reenviarla, lo que detecta la corrupción a cambio de unos pocos microsegundos. Un switch **cut-through** empieza a reenviar en cuanto ha leído la MAC de destino, lo que reduce la latencia pero puede propagar una trama corrupta. La mayoría de los switches de acceso usan store-and-forward; los fabrics de trading de baja latencia y de almacenamiento a veces eligen cut-through.
+
+La antigua Ethernet de cable compartido que produjo este formato de trama usaba **CSMA/CD** (carrier sense, multiple access with collision detection) para decidir quién podía transmitir. Los enlaces conmutados modernos son full duplex y punto a punto, así que las colisiones desaparecieron y CSMA/CD está efectivamente desactivado. El formato de trama se quedó; el medio compartido no. Esa historia también explica por qué el preámbulo y el delimitador de inicio de trama siguen existiendo: incluso en un enlace conmutado, le dan tiempo al receptor para sincronizarse antes de que empiece la trama.
+
+### ARP: cómo encontrar la MAC de una IP
+
+Aquí está el hueco que llena ARP ([RFC 826](https://www.rfc-editor.org/rfc/rfc826)). Tu máquina conoce la IP de destino (digamos `192.168.1.20`), pero Ethernet necesita una dirección MAC para construir la trama. ARP, el Address Resolution Protocol, le hace a la red local una pregunta sencilla: *¿quién tiene esta IP?*
+
+```
+Laptop -> broadcast: "Who has 192.168.1.20? Tell 192.168.1.10"
+Printer -> unicast:  "192.168.1.20 is at 3c:22:fb:aa:bb:cc"
+```
+
+La petición se envía por broadcast a todos los dispositivos del dominio de broadcast. El dueño responde directamente. El resultado va a la **caché ARP**, donde vive unos minutos. Todo paquete saliente hacia un destino local dispara esta consulta si la caché no tiene entrada; el tráfico hacia otra red le pide a ARP la MAC de la **puerta de enlace predeterminada**, porque ese es el siguiente salto al que la trama debe llegar.
+
+Las entradas ARP pasan por estados en lugar de aparecer de forma atómica: una petición crea una entrada incompleta, una respuesta la completa, y más tarde queda obsoleta y se revalida antes de usarse. El **ARP gratuito** (gratuitous ARP) —un anuncio no solicitado del propio mapeo— se usa para detectar direcciones duplicadas y para actualizar switches y vecinos tras un failover. El **Proxy ARP** permite que un router responda en nombre de un host de otra subred, lo que puede tapar una máscara de subred mal configurada pero dificulta el diagnóstico.
+
+ARP es deliberadamente simple, y esa simplicidad es también su debilidad. No hay autenticación: cualquier dispositivo puede responder "esa IP está en mi MAC" y la caché le creerá. Esto es **ARP spoofing**, el mecanismo detrás de muchos ataques de man-in-the-middle en Wi-Fi compartida. La defensa no es un ARP mejor; es cifrado y verificación de identidad por encima (TLS), más funciones del switch como Dynamic ARP Inspection en redes que puedan aplicarlas.
+
+<Warning title="Una entrada ARP obsoleta puede parecer un servidor caído">Si la IP de una máquina se muda a una NIC nueva, o se reemplaza un router, los clientes pueden seguir enviando tramas a la MAC vieja hasta que la entrada ARP expire. El síntoma es brutal: `ping` a la IP falla, la IP parece alcanzable desde otro host, y nada en la configuración IP está mal. Limpiar la caché ARP, o esperar a que la entrada expire, lo arregla. Este es uno de los problemas de "la red está embrujada" más comunes en una LAN.</Warning>
+
+### Broadcast, multicast y los límites del dominio
+
+Ethernet tiene tres tipos de destino. **Unicast** va a una MAC. **Broadcast** (`ff:ff:ff:ff:ff:ff`) va a todos los dispositivos del dominio de broadcast. **Multicast** va a un grupo que se ha unido a un rango de MAC concreto, que empieza por `01:00:5e` para el multicast IPv4.
+
+El broadcast es cómo funciona ARP, y también es por lo que los dominios de broadcast tienen que mantenerse pequeños: cada broadcast interrumpe a todos los dispositivos del segmento. Una red plana con miles de hosts gasta una cantidad medible de su capacidad solo en anunciarse. Ese es el problema para el que existen las VLAN, y el tema del siguiente capítulo.
+
+<Axiom>Las direcciones IP deciden a dónde va un paquete. Las direcciones MAC deciden por qué cable llega hasta ahí. Confundir las dos es la raíz de la mayoría de los problemas de diagnóstico en capa 2.</Axiom>
+
+## Preguntas frecuentes
+
+**¿Por qué la dirección MAC de mi portátil nunca aparece en el servidor con el que hablo?**
+Porque las direcciones MAC son locales a cada enlace. Tu router despoja tu trama, conserva el paquete IP y construye una trama nueva con su propia MAC como origen. El servidor solo ve la MAC de su propio siguiente salto, no la tuya.
+
+**¿Qué pasa si dos dispositivos tienen la misma dirección MAC?**
+La tabla del switch oscila entre dos puertos, el tráfico se entrega al dispositivo equivocado o se descarta, y la red se comporta de forma errática. Las MAC duplicadas son raras con hardware real, pero comunes con clones, máquinas virtuales e interfaces configuradas a mano. Los switches modernos pueden detectarlo y bloquear el puerto.
+
+**¿Se usa ARP en IPv6?**
+No. IPv6 usa Neighbor Discovery, construido sobre ICMPv6, para hacer el mismo trabajo: resolver una dirección IPv6 a una dirección de capa de enlace, detectar duplicados y encontrar routers. La idea es idéntica; el protocolo es distinto, e incluye protecciones que ARP nunca tuvo.
+
+**¿Por qué la MTU por defecto es de 1500 bytes?**
+Es un compromiso histórico de la era de la Ethernet compartida: lo bastante grande para transferencias eficientes y lo bastante pequeño para mantener baja la latencia en el peor caso en un medio compartido. Se quedó porque cambiarla rompe suposiciones por todas partes. Las jumbo frames (9000 bytes) existen en los centros de datos, pero solo cuando todos los enlaces del camino están de acuerdo.
+
+### Para seguir leyendo
+
+- [RFC 826 — An Ethernet Address Resolution Protocol](https://www.rfc-editor.org/rfc/rfc826)
+- [IEEE 802.3 — Ethernet](https://standards.ieee.org/ieee/802.3/7071/)
+- Robert Metcalfe and David Boggs, "Ethernet: Distributed Packet Switching for Local Computer Networks," *Communications of the ACM*, 1976.
+- W. Richard Stevens, *TCP/IP Illustrated, Volume 1*, capítulos 2-4 (capa de enlace, ARP y RARP).
+- Radia Perlman, *Interconnections: Bridges, Routers, Switches, and Internetworking Protocols*, capítulos sobre bridging y resolución de direcciones.
+- [RFC 1925 — The Twelve Networking Truths](https://www.rfc-editor.org/rfc/rfc1925)
+
+### Curiosidades y notas
+
+- El espacio de MAC de 48 bits es de unos 281 billones de direcciones. Los fabricantes lo consumen despacio porque cada tarjeta de red solo necesita una.
+- Los tres primeros bytes de una MAC son el OUI. Buscarlo es una forma rápida de identificar al fabricante de un dispositivo a partir de una captura de paquetes.
+- Ethernet se inventó en Xerox PARC en 1973. Su diseño original de cable compartido es la razón por la que el formato de trama aún lleva preámbulo y delimitador de inicio de trama; incluso en un enlace conmutado, le dan tiempo al receptor para sincronizarse antes de que empiece la trama.
+- ARP no tiene número de puerto ni conexión. Es uno de los últimos protocolos ampliamente usados que es simplemente una pregunta en broadcast y una respuesta educada.

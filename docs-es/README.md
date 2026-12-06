@@ -6,14 +6,17 @@ la fuente canónica; esta es una edición paralela, no un reemplazo.
 
 ## Estado
 
-Traducción por fases. Fase 1 (actual):
+Traducción por fases. Fase 2 (actual):
 
-- `front-matter/01-about-the-author.mdx` - Sobre el autor
-- `advanced/23-go-networking-in-2026.mdx` - Go para redes en 2026
-- `back-matter/01-a-final-word.mdx` - Una última palabra
+- **Parte 1 completa (22 capítulos): Fundamentos de redes.**
+- `advanced/23-go-networking-in-2026.mdx` - Go para redes en 2026.
+- `back-matter/01-a-final-word.mdx` - Una última palabra.
+- Edición web bilingüe en `website/read/es/`, con selector EN/ES en el lector.
 
-Los capítulos pendientes se van agregando en tandas, manteniendo la misma
-estructura de carpetas y los mismos IDs que la edición inglesa.
+Faltan por traducir: Go desde cero, Redes en Go, la parte avanzada,
+ciberseguridad y las APIs de producción. Los capítulos pendientes se agregan en
+tandas, manteniendo la misma estructura de carpetas y los mismos IDs que la
+edición inglesa.
 
 ## Cómo se construye
 

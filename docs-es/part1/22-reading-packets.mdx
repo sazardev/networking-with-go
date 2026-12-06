@@ -1,0 +1,190 @@
+---
+id: "[1.22.0]"
+title: "Leer paquetes: hexadecimal, cabeceras y lo que el cable dice en realidad"
+---
+
+# Leer paquetes: hexadecimal, cabeceras y lo que el cable dice en realidad
+
+> "Es más complicado de lo que crees."
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+Los logs te dicen lo que una aplicación creía. Una captura de paquetes te dice lo que de verdad cruzó el cable. Cuando los dos no coinciden (y a menudo no coinciden), gana la captura. Leer paquetes es lo más parecido que tienen las redes a un depurador: te muestra el handshake que falló, la retransmisión que atascó una petición, el TTL que expiró y la trama que nunca se confirmó.
+
+Este capítulo es una guía práctica para decodificar. Empieza con un volcado hexadecimal y recorre las cabeceras Ethernet, IPv4, TCP y UDP campo por campo, con las fórmulas que conectan longitudes, offsets y tasas. Después convierte las cabeceras en un método para leer una conversación completa: handshake, números de secuencia, ventana, retransmisiones y cierre. No hace falta experiencia con herramientas de captura; el objetivo es que un muro de hexadecimal deje de ser opaco.
+
+### Por qué hexadecimal
+
+Las capturas de paquetes son bytes. Una herramienta puede mostrarlas como un árbol de campos con nombre, pero por debajo lo que hace es leer offsets y longitudes. Aprender a leer los bytes tú mismo es lo que te permite confiar en el árbol, detectar un paquete malformado y entender por qué un filtro que parecía correcto no coincidió con nada.
+
+Un volcado hexadecimal agrupa los bytes en filas, normalmente 16 por fila, con una columna de offset a la izquierda. Los offsets son hexadecimales, no decimales, porque los protocolos se definen en potencias de dos. El primer byte de una trama está en el offset `0x0000`; el decimocuarto, en `0x000d`.
+
+### La cabecera Ethernet
+
+Una trama Ethernet empieza con 14 bytes antes del payload:
+
+```
+Offset  Size  Field
+0x00    6     Destination MAC
+0x06    6     Source MAC
+0x0c    2     EtherType
+0x0e    ...   Payload
+```
+
+El EtherType es el demultiplexor: `0x0800` significa IPv4, `0x86DD` significa IPv6, `0x0806` significa ARP y `0x8100` significa que viene una etiqueta VLAN 802.1Q. Si el tipo es `0x8100`, los siguientes cuatro bytes son la etiqueta VLAN y el EtherType real viene después. Por eso una captura de una trama etiquetada parece tener cuatro bytes extra entre las direcciones MAC y la cabecera IP.
+
+La secuencia de verificación de trama (FCS) son cuatro bytes al final, pero la mayoría de las herramientas de captura la eliminan o la reportan aparte. Si tu captura muestra una trama de menos de 60 bytes sin relleno, puede que la NIC o el punto de captura hayan quitado el relleno.
+
+### La cabecera IPv4
+
+IPv4 empieza en el offset `0x0e` de una trama Ethernet sin etiquetar. Su cabecera mínima es de 20 bytes:
+
+```
+0x00  Version (4) | IHL (4)
+0x01  DSCP (6)    | ECN (2)
+0x02  Total Length (16)
+0x04  Identification (16)
+0x06  Flags (3)   | Fragment Offset (13)
+0x08  TTL (8)     | Protocol (8)
+0x0a  Header Checksum (16)
+0x0c  Source Address (32)
+0x10  Destination Address (32)
+```
+
+El **IHL** cuenta palabras de 32 bits, así que la longitud de la cabecera en bytes es `IHL × 4`. Cinco es el mínimo (20 bytes); quince es el máximo (60 bytes) cuando hay opciones. La **Total Length** cuenta la cabecera IP más su payload, no la cabecera Ethernet. Por lo tanto:
+
+**Fórmula:** bytes de payload IP = Total Length − (IHL × 4).
+
+El campo **Protocol** dice qué hay dentro: 6 es TCP, 17 es UDP, 1 es ICMP y 58 es ICMPv6. Cada router decrementa el **TTL**; una captura tomada después de varios saltos muestra un valor menor que el que puso el emisor. Los **flags** incluyen Don't Fragment (DF) y More Fragments (MF); el offset de 13 bits va en unidades de 8 bytes.
+
+### La cabecera TCP
+
+TCP empieza después de la cabecera IP. Su cabecera mínima es de 20 bytes:
+
+```
+0x00  Source Port (16)      | Destination Port (16)
+0x04  Sequence Number (32)
+0x08  Acknowledgment Number (32)
+0x0c  Data Offset (4) | Reserved (3) | Flags (9)
+0x0e  Window (16)
+0x10  Checksum (16)         | Urgent Pointer (16)
+0x14  Options (variable)
+```
+
+El **Data Offset** cuenta palabras de 32 bits, así que la longitud de la cabecera TCP es `Data Offset × 4`. Los flags son los que ya conoces: SYN, ACK, FIN, RST, PSH, URG, y los más nuevos ECE/CWR para notificación de congestión. La **Window** es la ventana de recepción antes del escalado; si el handshake negoció una opción de escala de ventana, la ventana efectiva es `Window × 2^shift`.
+
+**Fórmula:** bytes de payload TCP = payload IP − (Data Offset × 4).
+
+Los números de secuencia cuentan bytes, no paquetes. El primer byte de datos después del SYN consume el número de secuencia `ISN + 1`. Un número ACK es el siguiente byte que el emisor espera, lo que hace que las confirmaciones sean acumulativas: un ACK puede cubrir muchos segmentos.
+
+### La cabecera UDP
+
+UDP es refrescantemente pequeño: ocho bytes.
+
+```
+0x00  Source Port (16) | Destination Port (16)
+0x04  Length (16)      | Checksum (16)
+```
+
+La **Length** cubre la cabecera UDP más el payload, así que el payload es `Length − 8`. El checksum es opcional en IPv4 y obligatorio en IPv6.
+
+### Una decodificación paso a paso
+
+Aquí tienes un SYN de TCP sobre Ethernet + IPv4 construido a mano. Los bytes de checksum son marcadores de posición para que la aritmética siga siendo legible; todo lo demás es real.
+
+```
+3c 22 fb aa bb cc 3c 22 fb 11 22 33 08 00
+45 00 00 28 1c 46 40 00 40 06 00 00 c0 a8 01 0a c0 a8 01 14
+c8 3e 01 bb 00 00 00 01 00 00 00 00 50 02 20 00 00 00 00 00
+```
+
+Decodifícalo en orden:
+
+| Bytes | Field | Value |
+|---|---|---|
+| `3c 22 fb aa bb cc` | Destination MAC | `3c:22:fb:aa:bb:cc` |
+| `3c 22 fb 11 22 33` | Source MAC | `3c:22:fb:11:22:33` |
+| `08 00` | EtherType | IPv4 |
+| `45` | Version / IHL | IPv4, 5 palabras (20 bytes) |
+| `00` | DSCP / ECN | Por defecto |
+| `00 28` | Total Length | 40 bytes |
+| `1c 46` | Identification | `0x1c46` |
+| `40 00` | Flags / Offset | Don't Fragment, offset 0 |
+| `40` | TTL | 64 |
+| `06` | Protocol | TCP |
+| `00 00` | Checksum | Marcador de posición |
+| `c0 a8 01 0a` | Source IP | `192.168.1.10` |
+| `c0 a8 01 14` | Destination IP | `192.168.1.20` |
+| `c8 3e` | Source Port | 51262 |
+| `01 bb` | Destination Port | 443 |
+| `00 00 00 01` | Sequence | 1 |
+| `00 00 00 00` | Acknowledgment | 0 |
+| `50` | Data Offset | 5 palabras (20 bytes) |
+| `02` | Flags | SYN |
+| `20 00` | Window | 8192 |
+| `00 00` | Checksum | Marcador de posición |
+| `00 00` | Urgent Pointer | 0 |
+
+Dos comprobaciones aritméticas confirman la decodificación. La longitud total IP es 40, la cabecera IP es 20, así que el payload IP son 20 bytes. El data offset de TCP es 5 palabras, así que la cabecera TCP son 20 bytes. El payload TCP es, por tanto, cero, exactamente lo que debe llevar un SYN.
+
+### Leer una conversación completa
+
+Las cabeceras son el vocabulario; una conversación es la frase. Lee una captura en este orden:
+
+1. **Encuentra la 5-tupla.** IP de origen y destino, puerto de origen y destino, y protocolo. Todo lo demás es ruido hasta que tengas el flujo.
+2. **Encuentra el handshake.** SYN, SYN-ACK, ACK. Si el handshake nunca se completa, el problema está antes de cualquier dato de aplicación.
+3. **Sigue los números de secuencia.** Un hueco significa pérdida; un número de secuencia repetido significa retransmisión; un ACK que nunca avanza significa que el receptor no está recibiendo datos.
+4. **Vigila la ventana.** Una ventana en cero o que se encoge significa que el receptor es el cuello de botella. Una ventana grande con poco en vuelo suele significar que el límite está en el emisor o en la red.
+5. **Mira los tiempos.** El tiempo hasta el primer byte, el tiempo entre petición y respuesta y los timeouts de retransmisión te dicen si el retraso es de la red, del servidor o del cliente.
+6. **Lee el cierre.** FIN/ACK en ambos lados es limpio. RST es un aborto; averigua qué lado lo envió y por qué.
+
+| Síntoma | Qué suele significar |
+|---|---|
+| Números de secuencia repetidos | Retransmisión tras pérdida o timeout |
+| ACKs duplicados | Entrega desordenada o un segmento perdido |
+| Ventana en cero | La aplicación del receptor no está leyendo |
+| RST después de SYN | Puerto cerrado o firewall que rechaza |
+| ICMP inalcanzable | Problema de rutas o de política antes del servicio |
+| Paquetes IP fragmentados | MTU que no coincide o un emisor que ignora PMTUD |
+| Muchos paquetes pequeños | Nagle desactivado, o una aplicación que escribe demasiado a menudo |
+
+### Puntos de captura y filtros
+
+Dónde capturas determina lo que ves. Capturar en el cliente muestra la petición saliendo y la respuesta llegando; capturar en el servidor muestra lo contrario; un puerto espejo o un tap muestra lo que hay de verdad en el cable. Cada punto de vista puede mostrar una verdad distinta, sobre todo cuando hay NAT, TLS u offloads de por medio.
+
+Los filtros útiles acotan por host, puerto y protocolo, y luego por flags TCP o número de secuencia. Un filtro de captura (BPF, aplicado por el kernel) es más barato que un filtro de visualización, pero un filtro de visualización es más fácil de iterar. Mantén la captura el tiempo suficiente para incluir el handshake y el cierre; una captura que empieza a mitad de flujo es mucho más difícil de leer.
+
+**Fórmula:** throughput = bytes × 8 / segundos. Una respuesta de 10 MB que tarda 0,8 s es de unos 100 Mbps, sin importar lo que diga la velocidad nominal del enlace.
+
+<Warning title="Captura solo el tráfico que estás autorizado a capturar">Las capturas de paquetes contienen credenciales, tokens, datos personales y el contenido completo de protocolos sin cifrar. Captura en tus propios sistemas, en un laboratorio o con autorización explícita. Guarda las capturas de forma segura y bórralas cuando termine la investigación. "Estaba en el cable" no es una justificación legal ni ética.</Warning>
+
+<Axiom>Una captura es evidencia, no una narrativa. Lee los campos, comprueba la aritmética y deja que el paquete te cuente lo que pasó.</Axiom>
+
+## Preguntas frecuentes
+
+**¿Por qué mi captura muestra un paquete más grande que la MTU?**
+Porque la captura se tomó en el host después del segmentation offload. La NIC todavía no había dividido el buffer grande en tramas del tamaño del cable. Captura en la NIC o desactiva TSO/GSO para ver los paquetes reales.
+
+**¿Por qué veo errores de checksum en paquetes que funcionan?**
+El checksum offload puede dejar el campo de checksum incompleto en la captura, y la NIC lo rellena después. Un error de checksum en una captura del host suele ser un artefacto, no un error real.
+
+**¿Cómo leo una conversación TLS?**
+Puedes leer los metadatos del handshake (versiones, SNI, tamaños de certificados, alertas) sin descifrar los datos de aplicación. Para ver el texto plano necesitas las claves de sesión, lo que solo es apropiado en sistemas que controlas.
+
+**¿Cuál es el error más común al leer paquetes?**
+Suponer que el punto de captura ve lo mismo que el cable. NAT, proxies, offloads y firewalls locales cambian el paquete entre la aplicación y el enlace físico.
+
+### Para seguir leyendo
+
+- [RFC 791 — Internet Protocol](https://www.rfc-editor.org/rfc/rfc791) y [RFC 793 — Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc793)
+- [RFC 768 — User Datagram Protocol](https://www.rfc-editor.org/rfc/rfc768)
+- W. Richard Stevens, *TCP/IP Illustrated, Volume 1*, capítulos sobre las cabeceras IP, TCP y UDP.
+- La *Wireshark User's Guide* y el manual de `tshark`.
+- La página de manual de `tcpdump`, sobre todo los filtros de captura y la longitud de snapshot.
+- Charles M. Kozierok, *The TCP/IP Guide*, para diagramas de cabeceras y explicaciones campo por campo.
+
+### Curiosidades y notas
+
+- Una trama Ethernet de tamaño mínimo son 64 bytes, FCS incluida. A 10 Gbps, eso da unos 14,88 millones de tramas por segundo: a menudo el límite real es la tasa de paquetes, no la de bits.
+- Los números de secuencia de TCP cuentan bytes, no paquetes. Un segmento de 1.460 bytes avanza el número de secuencia en 1.460.
+- El checksum de IPv4 cubre solo la cabecera, no el payload. Los checksums de TCP y UDP cubren una pseudo-cabecera más el payload.
+- Los tres paneles de Wireshark (lista de paquetes, árbol de detalle y bytes) son tres vistas del mismo espacio de offsets. Aprenderte los offsets hace que los otros dos paneles sean más rápidos de usar.

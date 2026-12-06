@@ -8,11 +8,14 @@
 
 La edición inglesa es la fuente canónica y vive en `docs/`. La edición en español vive en [`docs-es/`](docs-es/README.md) y se está traduciendo por fases, capítulo por capítulo.
 
-Estado actual (fase 1):
+Estado actual (fase 2):
 
-- [Sobre el autor](docs-es/front-matter/01-about-the-author.mdx)
+- **[Parte 1 completa (22 capítulos): Fundamentos de redes](https://networking.sazardev.stream/read/es/networking-foundations/index.html)**
 - [Go para redes en 2026: la biblioteca estándar moderna](docs-es/advanced/23-go-networking-in-2026.mdx)
 - [Una última palabra](docs-es/back-matter/01-a-final-word.mdx)
+- Edición web bilingüe en [`/read/es/`](website/read/es/index.html), con selector EN/ES en el lector
+
+Faltan por traducir: Go desde cero, Redes en Go, avanzado, ciberseguridad y APIs de producción.
 
 Las contribuciones de traducción son bienvenidas. Consulta las reglas en [`docs-es/README.md`](docs-es/README.md).
 

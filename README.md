@@ -229,6 +229,8 @@ Chapter numbers 114-159 below map to files `01-` through `46-` under `docs/part-
 
 **Back matter:** [A Final Word](docs/back-matter/01-a-final-word.mdx)
 
+**Edición en español:** translation in progress under `docs-es/` (Part 1 and the 2026 chapter are done), with a bilingual web reader at [`website/read/es/`](website/read/es/index.html). See [README.es.md](README.es.md).
+
 ---
 
 ## Who is this for?
