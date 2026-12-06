@@ -350,6 +350,115 @@
   refreshers.forEach(function (fn) { fn(); });
 })();
 
+/* Sidebar tools: chapter filter, saved chapters and position memory. */
+(function () {
+  function escapeHTML(s) {
+    var d = document.createElement('div');
+    d.textContent = s || '';
+    return d.innerHTML;
+  }
+
+  // Filter the table of contents as you type.
+  var filter = document.getElementById('toc-filter');
+  if (filter) {
+    filter.addEventListener('input', function () {
+      var q = filter.value.trim().toLowerCase();
+      document.querySelectorAll('.toc-part').forEach(function (part) {
+        var shown = 0;
+        part.querySelectorAll('li').forEach(function (li) {
+          var a = li.querySelector('a');
+          var ok = !q || (a && a.textContent.toLowerCase().indexOf(q) !== -1);
+          li.style.display = ok ? '' : 'none';
+          if (ok) shown++;
+        });
+        part.style.display = shown ? '' : 'none';
+        if (q && shown) part.classList.remove('collapsed');
+      });
+    });
+  }
+
+  // Saved chapters, stored in localStorage and listed at the top of the TOC.
+  var KEY = 'savedChapters';
+  function loadSaved() {
+    try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function saveSaved(map) {
+    try { localStorage.setItem(KEY, JSON.stringify(map)); } catch (e) {}
+  }
+  function renderSaved() {
+    var box = document.getElementById('toc-bookmarks');
+    if (!box) return;
+    var map = loadSaved();
+    var keys = Object.keys(map).sort(function (a, b) { return map[b].ts - map[a].ts; });
+    if (!keys.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = '<div class="toc-part-title">Saved</div><ul>' + keys.map(function (k) {
+      return '<li><a href="' + map[k].href + '">' + escapeHTML(map[k].title) + '</a></li>';
+    }).join('') + '</ul>';
+  }
+
+  var chapterId = document.body.getAttribute('data-chapter-id');
+  var toggle = document.getElementById('bookmark-toggle');
+  if (toggle && chapterId) {
+    function syncToggle() {
+      var on = !!loadSaved()[chapterId];
+      toggle.textContent = on ? 'Saved' : 'Save chapter';
+      toggle.classList.toggle('active', on);
+      toggle.setAttribute('aria-pressed', String(on));
+    }
+    toggle.addEventListener('click', function () {
+      var map = loadSaved();
+      if (map[chapterId]) {
+        delete map[chapterId];
+      } else {
+        map[chapterId] = {
+          title: toggle.getAttribute('data-title') || document.title,
+          href: location.pathname,
+          ts: Date.now()
+        };
+      }
+      saveSaved(map);
+      syncToggle();
+      renderSaved();
+    });
+    syncToggle();
+  }
+  renderSaved();
+
+  // Remember where you were inside a chapter for the life of the tab.
+  (function () {
+    var key = 'scroll:' + location.pathname;
+    if (!location.hash && 'scrollRestoration' in history) {
+      history.scrollRestoration = 'manual';
+    }
+    if (!location.hash) {
+      try {
+        var saved = JSON.parse(sessionStorage.getItem(key) || 'null');
+        if (saved && Date.now() - saved.at < 6 * 60 * 60 * 1000 && saved.y > 0) {
+          var restore = function () {
+            var root = document.documentElement;
+            var prev = root.style.scrollBehavior;
+            root.style.scrollBehavior = 'auto';
+            window.scrollTo(0, saved.y);
+            root.style.scrollBehavior = prev;
+          };
+          if (document.readyState === 'complete') restore();
+          else window.addEventListener('load', restore);
+        }
+      } catch (e) {}
+    }
+    var timer;
+    window.addEventListener('scroll', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        try {
+          sessionStorage.setItem(key, JSON.stringify({ y: window.scrollY, at: Date.now() }));
+        } catch (e) {}
+      }, 250);
+    }, { passive: true });
+  })();
+})();
+
 (function () {
   var toggle = document.getElementById('focus-toggle');
   if (!toggle) return;
@@ -559,6 +668,11 @@
     document.querySelectorAll('[data-chapter-id]').forEach(function (a) {
       a.classList.toggle('read', !!map[a.getAttribute('data-chapter-id')]);
     });
+    var progress = document.getElementById('toc-progress');
+    var total = document.querySelectorAll('.toc-part a[data-chapter-id]').length;
+    if (progress && total) {
+      progress.textContent = Object.keys(map).length + ' / ' + total + ' chapters read';
+    }
   }
 
   function markRead(chapterId) {

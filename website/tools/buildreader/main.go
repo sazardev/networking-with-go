@@ -633,6 +633,9 @@ func partOGDescription(p part, chapterCount int) string {
 func buildSidebar(results []partResult, ctx linkCtx, topicsHref string) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="reader-sidebar" aria-label="Table of contents">`)
+	b.WriteString(`<div class="toc-tools"><input id="toc-filter" type="search" placeholder="Filter chapters..." aria-label="Filter chapters" autocomplete="off"></div>`)
+	b.WriteString(`<div class="toc-progress" id="toc-progress"></div>`)
+	b.WriteString(`<div class="toc-bookmarks" id="toc-bookmarks" hidden></div>`)
 	fmt.Fprintf(&b, `<div class="toc-topics-link"><a href="%s">Browse by Topic</a></div>`, topicsHref)
 	for _, r := range results {
 		fmt.Fprintf(&b, `<div class="toc-part" data-part="%s"><div class="toc-part-title"><a href="%s%s/index.html">%s</a></div><ul>`,
@@ -1124,6 +1127,7 @@ func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos i
 	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
 	b.WriteString(breadcrumbHTML(ctxDepth1, p, &ch))
 	b.WriteString(shareBarHTML(canonical, ch.Title))
+	fmt.Fprintf(&b, `<button class="bookmark-btn" id="bookmark-toggle" type="button" data-title="%s" aria-pressed="false">Save chapter</button>`+"\n", html.EscapeString(ch.Title))
 	b.WriteString(ch.BodyHTML)
 	b.WriteString(`<div class="read-sentinel" aria-hidden="true"></div>` + "\n")
 	b.WriteString("\n" + chapterNavHTML(ctxDepth1, prev, next) + "\n")
