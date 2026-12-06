@@ -378,7 +378,7 @@
   var toggle = document.getElementById('prefs-toggle');
   if (!panel || !toggle) return;
 
-  var DEFAULTS = { font: 'sans', size: 16, leading: 1.7, measure: 72, bold: false, justify: false, codeScale: 1, hyphen: false };
+  var DEFAULTS = { font: 'sans', size: 16, leading: 1.7, measure: 72, bold: false, justify: false, codeScale: 1, hyphen: false, letter: 1, para: 1, contrast: false, wide: false };
   var FONTS = {
     sans: 'var(--sans)',
     serif: '"Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, "Liberation Serif", serif',
@@ -403,9 +403,15 @@
     measureOut: document.getElementById('prefs-measure-out'),
     code: document.getElementById('prefs-code'),
     codeOut: document.getElementById('prefs-code-out'),
+    letter: document.getElementById('prefs-letter'),
+    letterOut: document.getElementById('prefs-letter-out'),
+    para: document.getElementById('prefs-para'),
+    paraOut: document.getElementById('prefs-para-out'),
     bold: document.getElementById('prefs-bold'),
     justify: document.getElementById('prefs-justify'),
     hyphen: document.getElementById('prefs-hyphen'),
+    contrast: document.getElementById('prefs-contrast'),
+    wide: document.getElementById('prefs-wide'),
     presets: document.getElementById('prefs-presets'),
     reset: document.getElementById('prefs-reset')
   };
@@ -426,6 +432,8 @@
     p.leading = clamp(p.leading, 1.3, 2.2);
     p.measure = clamp(p.measure, 50, 95);
     p.codeScale = clamp(p.codeScale, 0.8, 1.3);
+    p.letter = clamp(p.letter, 0, 2);
+    p.para = clamp(p.para, 0, 2);
     return p;
   }
 
@@ -442,8 +450,12 @@
     root.style.setProperty('--reader-measure', prefs.measure + 'ch');
     root.style.setProperty('--reader-weight', prefs.bold ? '600' : '400');
     root.style.setProperty('--reader-code-scale', String(prefs.codeScale));
+    root.style.setProperty('--reader-letter', ['-0.01em', '0em', '0.03em'][prefs.letter] || '0em');
+    root.style.setProperty('--reader-para', ['0.4', '1', '1.8'][prefs.para] || '1');
     root.classList.toggle('justify-text', !!prefs.justify);
     root.classList.toggle('hyphenate', !!prefs.hyphen);
+    root.classList.toggle('high-contrast', !!prefs.contrast);
+    root.classList.toggle('wide-mode', !!prefs.wide);
     sync();
   }
 
@@ -452,9 +464,13 @@
     if (els.leading) { els.leading.value = prefs.leading; els.leadingOut.textContent = Number(prefs.leading).toFixed(2); }
     if (els.measure) { els.measure.value = prefs.measure; els.measureOut.textContent = prefs.measure + ' ch'; }
     if (els.code) { els.code.value = prefs.codeScale; els.codeOut.textContent = Math.round(prefs.codeScale * 100) + '%'; }
+    if (els.letter) { els.letter.value = prefs.letter; els.letterOut.textContent = ['Tight', 'Normal', 'Wide'][prefs.letter]; }
+    if (els.para) { els.para.value = prefs.para; els.paraOut.textContent = ['Tight', 'Normal', 'Airy'][prefs.para]; }
     if (els.bold) els.bold.checked = !!prefs.bold;
     if (els.justify) els.justify.checked = !!prefs.justify;
     if (els.hyphen) els.hyphen.checked = !!prefs.hyphen;
+    if (els.contrast) els.contrast.checked = !!prefs.contrast;
+    if (els.wide) els.wide.checked = !!prefs.wide;
     if (els.font) Array.prototype.forEach.call(els.font.querySelectorAll('button[data-value]'), function (b) {
       var on = b.getAttribute('data-value') === prefs.font;
       b.classList.toggle('active', on);
@@ -469,6 +485,10 @@
   if (els.leading) els.leading.addEventListener('input', function () { prefs.leading = parseFloat(this.value) || DEFAULTS.leading; changed(); });
   if (els.measure) els.measure.addEventListener('input', function () { prefs.measure = parseInt(this.value, 10) || DEFAULTS.measure; changed(); });
   if (els.code) els.code.addEventListener('input', function () { prefs.codeScale = parseFloat(this.value) || DEFAULTS.codeScale; changed(); });
+  if (els.letter) els.letter.addEventListener('input', function () { prefs.letter = parseInt(this.value, 10); changed(); });
+  if (els.para) els.para.addEventListener('input', function () { prefs.para = parseInt(this.value, 10); changed(); });
+  if (els.contrast) els.contrast.addEventListener('change', function () { prefs.contrast = this.checked; changed(); });
+  if (els.wide) els.wide.addEventListener('change', function () { prefs.wide = this.checked; changed(); });
   if (els.bold) els.bold.addEventListener('change', function () { prefs.bold = this.checked; changed(); });
   if (els.justify) els.justify.addEventListener('change', function () { prefs.justify = this.checked; changed(); });
   if (els.hyphen) els.hyphen.addEventListener('change', function () { prefs.hyphen = this.checked; changed(); });

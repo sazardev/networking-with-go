@@ -936,6 +936,14 @@ func pageHeader(ctx linkCtx) string {
     <input id="prefs-measure" type="range" min="50" max="95" step="1" value="72">
   </label>
   <label class="prefs-range">
+    <span>Letter spacing</span><output id="prefs-letter-out">Normal</output>
+    <input id="prefs-letter" type="range" min="0" max="2" step="1" value="1">
+  </label>
+  <label class="prefs-range">
+    <span>Paragraph spacing</span><output id="prefs-para-out">Normal</output>
+    <input id="prefs-para" type="range" min="0" max="2" step="1" value="1">
+  </label>
+  <label class="prefs-range">
     <span>Code size</span><output id="prefs-code-out">100%%</output>
     <input id="prefs-code" type="range" min="0.8" max="1.3" step="0.05" value="1">
   </label>
@@ -943,6 +951,8 @@ func pageHeader(ctx linkCtx) string {
     <label><input id="prefs-bold" type="checkbox"> Bold text</label>
     <label><input id="prefs-justify" type="checkbox"> Justify</label>
     <label><input id="prefs-hyphen" type="checkbox"> Hyphenate</label>
+    <label><input id="prefs-contrast" type="checkbox"> High contrast</label>
+    <label><input id="prefs-wide" type="checkbox"> Full width</label>
   </div>
   <div class="prefs-group">
     <span class="prefs-label">Theme</span>
