@@ -810,6 +810,7 @@ func pageHeader(ctx linkCtx) string {
   <div class="reader-top-actions">
     <a href="%sindex.html">All Parts</a>
     <a href="%smarketing.html">Marketing</a>
+    <a href="%sresources.html">Resources</a>
     <button id="prefs-toggle" type="button" aria-expanded="false" aria-controls="prefs-panel" aria-label="Reading settings" title="Reading settings">Aa</button>
     <button id="focus-toggle" type="button">Focus</button>
     <button id="search-open" type="button">Search <kbd>Ctrl K</kbd></button>
@@ -866,7 +867,7 @@ func pageHeader(ctx linkCtx) string {
   <div class="notes-panel-foot"><span id="notes-status"></span></div>
 </div>
 <div class="notes-scrim" id="notes-scrim" hidden></div>
-`, ctx.toSite, ctx.toRead, ctx.toSite)
+`, ctx.toSite, ctx.toRead, ctx.toSite, ctx.toSite)
 }
 
 func breadcrumbHTML(ctx linkCtx, p part, ch *chapterEntry) string {
@@ -1097,6 +1098,7 @@ func writeSitemap(results []partResult, mods map[string]string) {
 	urls = append(urls, urlEntry{siteBase + "/read/index.html", now, "weekly", "0.9", cardURLFor("read")})
 	urls = append(urls, urlEntry{siteBase + "/read/topics/index.html", now, "monthly", "0.8", cardURLFor("topics")})
 	urls = append(urls, urlEntry{siteBase + "/marketing.html", now, "monthly", "0.6", ogCardURL})
+	urls = append(urls, urlEntry{siteBase + "/resources.html", now, "monthly", "0.6", ogCardURL})
 	for _, r := range results {
 		urls = append(urls, urlEntry{siteBase + "/read/" + r.meta.Slug + "/index.html", now, "monthly", "0.8", cardURLFor(r.meta.Slug)})
 		for _, ch := range r.chapters {
@@ -1419,11 +1421,12 @@ func siteFooter(ctx linkCtx) string {
       <a href="%sllms.txt">llms.txt</a>
       <a href="%sread/index.html">All chapters</a>
       <a href="%smarketing.html">Press kit</a>
+      <a href="%sresources.html">Resources</a>
       <a href="https://github.com/sazardev/networking-with-go">GitHub</a>
     </nav>
   </div>
 </footer>
-`, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite)
+`, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite)
 }
 
 // writePrecache emits the service-worker precache list (paths relative to the
@@ -1447,6 +1450,7 @@ func computeReaderAssetStamp() string {
 func writePrecache(results []partResult) {
 	paths := []string{
 		"index.html",
+		"resources.html",
 		"read/index.html",
 		"read/reader.css?v=" + readerAssetStamp,
 		"read/reader.js?v=" + readerAssetStamp,
