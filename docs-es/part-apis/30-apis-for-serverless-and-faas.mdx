@@ -1,0 +1,145 @@
+---
+id: "[6.30.0]"
+title: "APIs para Serverless y FaaS"
+---
+
+# APIs para Serverless y FaaS
+
+Todo lo que hemos visto hasta ahora en este libro asume un proceso de larga duración: un binario Go que arranca, escucha en un puerto y atiende peticiones hasta que lo detienen. Las plataformas Function-as-a-Service (FaaS) —AWS Lambda, Google Cloud Functions, Azure Functions— invierten eso: tu código se ejecuta solo cuando lo invocan, durante el tiempo de una petición, y después la plataforma desmonta el entorno (o lo congela para reutilizarlo). Este capítulo trata de escribir handlers de Go para AWS Lambda, la plataforma con el soporte de Go más maduro, y de los ajustes de diseño concretos que exige serverless.
+
+## La forma de un handler de Lambda
+
+`github.com/aws/aws-lambda-go` es la librería oficial del runtime de Go de AWS. En lugar de `http.ListenAndServe`, tu punto de entrada es `lambda.Start`, que cede el control al bucle de invocación de AWS:
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambda"
+)
+
+type OrderRequest struct {
+	ProductID string `json:"product_id"`
+	Quantity  int    `json:"quantity"`
+}
+
+func handler(
+	ctx context.Context, req events.APIGatewayProxyRequest,
+) (events.APIGatewayProxyResponse, error) {
+	var order OrderRequest
+	if err := json.Unmarshal([]byte(req.Body), &order); err != nil {
+		return events.APIGatewayProxyResponse{
+			StatusCode: http.StatusBadRequest,
+			Body:       `{"error":"invalid request body"}`,
+		}, nil
+	}
+
+	result, err := processOrder(ctx, order)
+	if err != nil {
+		return events.APIGatewayProxyResponse{
+			StatusCode: http.StatusInternalServerError,
+		}, nil
+	}
+
+	body, _ := json.Marshal(result)
+	return events.APIGatewayProxyResponse{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       string(body),
+	}, nil
+}
+
+func main() {
+	lambda.Start(handler)
+}
+```
+
+`events.APIGatewayProxyRequest` y `events.APIGatewayProxyResponse` son las formas que usa API Gateway para invocar una Lambda como backend HTTP: la petición llega como un struct con `Body`, `Headers`, `QueryStringParameters`, etc., ya extraída de la petición HTTP subyacente por API Gateway, y tu respuesta es un struct en lugar de escrituras a un `http.ResponseWriter`. Fíjate en que el handler devuelve un error nil junto con un código de estado `4xx`/`5xx` para fallos esperados; un error distinto de nil del propio handler señala un fallo no gestionado a nivel de plataforma (Lambda lo registrará en el log y, según la configuración, reintentará la invocación), lo cual es algo distinto de un error de aplicación que quieres que el cliente vea como una respuesta HTTP normal.
+
+## Reutilizar handlers de net/http en lugar de reescribirlos
+
+Reescribir cada handler contra `events.APIGatewayProxyRequest` tira por la borda el código `net/http` normal que escribirías para un servidor habitual. `github.com/awslabs/aws-lambda-go-api-proxy` tiende un puente entre ambos, permitiéndote conservar un `http.Handler` estándar (construido con la librería estándar, Gin o cualquier router) y adaptarlo al modelo de invocación de Lambda:
+
+```go
+import (
+	"github.com/awslabs/aws-lambda-go-api-proxy/httpadapter"
+)
+
+var ginLambda *httpadapter.HandlerAdapter
+
+func init() {
+	router := setupGinRouter() // your normal *gin.Engine, unchanged
+	ginLambda = httpadapter.New(router)
+}
+
+func handler(
+	ctx context.Context, req events.APIGatewayProxyRequest,
+) (events.APIGatewayProxyResponse, error) {
+	return ginLambda.ProxyWithContext(ctx, req)
+}
+
+func main() {
+	lambda.Start(handler)
+}
+```
+
+Este es el camino práctico que toma la mayoría de los equipos: construir la API igual que lo harías para un despliegue normal (los capítulos de este libro sobre Gin, Fiber o `net/http` puro siguen aplicando) y adaptarla a Lambda justo en el borde, en lugar de diseñar dos bases de código distintas para «se ejecuta en un servidor» y «se ejecuta en Lambda».
+
+## Qué cambia de verdad en tu diseño
+
+**Cold starts.** La primera invocación tras un periodo de inactividad tiene que inicializar tu proceso desde cero, lo cual es más lento que una invocación en caliente que reutiliza uno que ya está en marcha. Mantén el trabajo de `init()` al mínimo e inicializa los recursos caros (conexiones a la base de datos, clientes HTTP) una sola vez a nivel de paquete en lugar de dentro del handler, para que una invocación en caliente los reutilice en vez de recrearlos en cada llamada.
+
+**Nada de estado de larga duración.** Una goroutine lanzada en una invocación no tiene garantizado sobrevivir hasta la siguiente: la plataforma puede congelar o terminar el entorno de ejecución entre invocaciones. Todo lo que necesite persistir (una caché, una cola) tiene que vivir en un servicio externo (Redis, DynamoDB, SQS), no en la propia memoria del proceso de Lambda.
+
+**Límites de tiempo de ejecución.** Las funciones de Lambda tienen una duración máxima estricta (habitualmente configurada bastante por debajo de los 15 minutos). El trabajo de larga duración (los trabajos en segundo plano de un capítulo anterior) pertenece a un worker dirigido por colas que se ejecute en otra invocación de Lambda (o en un contenedor), no en línea dentro de la misma función que atendió la petición original a la API.
+
+<Warning title="Una conexión a la base de datos por invocación no se comporta como un pool de conexiones">Si tu función de Lambda abre una conexión nueva a la base de datos en cada cold start y bajo carga se levantan miles de invocaciones concurrentes, puedes agotar el límite de conexiones de tu base de datos casi de inmediato: un modo de fallo que sencillamente no existe con un único servidor de larga duración que mantiene un solo pool. Usa un proxy (como AWS RDS Proxy) o un almacén de datos que use pocas conexiones, y mantén la configuración de la conexión en la inicialización a nivel de paquete para que las invocaciones en caliente la reutilicen.</Warning>
+
+## Cuándo encaja serverless y cuándo no
+
+FaaS encaja muy bien con tráfico irregular e impredecible (pagas por invocación, no por capacidad ociosa), con código pegamento guiado por eventos (redimensionar una imagen cuando llega una a S3) y con endpoints que reciben tan pocas visitas que un servidor siempre encendido y en caliente sería un desperdicio. Encaja peor con APIs sensibles a la latencia que no toleran retrasos ocasionales por cold start, y con cargas de trabajo que necesitan estado en memoria de larga duración o un throughput muy alto y sostenido, donde un pool de servidores siempre en caliente resulta simplemente más barato y más predecible.
+
+<DeepDive title="La concurrencia aprovisionada cambia coste por eliminar el cold start">La concurrencia aprovisionada de AWS Lambda mantiene un número fijo de entornos de ejecución preinicializados y en caliente, comprando efectivamente de vuelta la latencia de cold start a cambio de pagar por esa capacidad ociosa: un punto intermedio entre una función totalmente «paga solo cuando se invoca» y un servidor en ejecución permanente. Merece la pena usarla en endpoints sensibles a la latencia una vez que los cold starts aparecen como un problema real en tus métricas, no como opción por defecto.</DeepDive>
+
+## Desarrollo y pruebas en local
+
+Desplegar en Lambda solo para probar un cambio de una línea es lo bastante lento como para romper tu flujo de desarrollo, así que las pruebas en local importan aquí más que con un servidor normal. Como el handler de Lambda es una función Go normal que recibe un context y un struct de evento, se puede probar directamente con tests unitarios sin ninguna infraestructura de AWS:
+
+```go
+func TestHandler(t *testing.T) {
+	req := events.APIGatewayProxyRequest{
+		Body: `{"product_id":"sku-1","quantity":2}`,
+	}
+	resp, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+}
+```
+
+Para pruebas de extremo a extremo que incluyan el propio enrutado y la transformación de peticiones de API Gateway, herramientas como la invocación local de AWS SAM o `localstack` emulan la plataforma que rodea a tu función en tu propia máquina, cerrando la brecha entre «funciona en mi test unitario» y «funciona cuando se despliega de verdad» sin necesitar una cuenta real de AWS en cada iteración.
+
+## Preguntas frecuentes
+
+**¿Por qué el handler devuelve un error nil junto con un código de estado `4xx` en lugar de devolver simplemente el error?**
+Porque Lambda trata esas dos situaciones de forma completamente distinta: un error distinto de nil le dice a la plataforma que algo falló a nivel de invocación, lo cual queda en el log y potencialmente se reintenta, mientras que un estado `4xx`/`5xx` en `events.APIGatewayProxyResponse` es tu aplicación diciéndole deliberadamente a quien llama «aquí tienes una respuesta normal con forma HTTP, solo que da la casualidad de que es un error». Mezclar las dos cosas haría que un rutinario «invalid request body» se convierta en Lambda reintentando en silencio la misma petición mala contra tu función.
+
+**Si ya tengo una app de Gin o Fiber que funciona, ¿tengo que reescribirla contra `events.APIGatewayProxyRequest` para ejecutarla en Lambda?**
+No, y para eso está exactamente `aws-lambda-go-api-proxy`. `httpadapter.New(router)` envuelve tu `*gin.Engine` existente (o cualquier `http.Handler`), de modo que el mismo código que desplegarías en un servidor normal también se ejecuta detrás de `lambda.Start`; por eso el capítulo lo presenta como el camino práctico que de verdad toma la mayoría de los equipos en lugar de mantener dos implementaciones en paralelo.
+
+**¿Por qué no puedo simplemente cachear algo en una variable a nivel de paquete y esperar que sobreviva entre peticiones?**
+Porque Lambda no garantiza que tu entorno de ejecución sobreviva entre invocaciones: puede congelarse, reutilizarse un tiempo o desmontarse por completo, y tú no tienes control sobre cuál de las tres. Por eso el capítulo insiste en que todo lo que necesite persistir entre invocaciones, como una caché compartida o una cola, tiene que vivir en un servicio externo como Redis o DynamoDB en lugar de en la propia memoria del proceso de Lambda.
+
+**Mi función funciona bien casi siempre pero de vez en cuando responde notablemente más lento: ¿es un bug?**
+Probablemente no sea un bug, sino un cold start: la primera invocación tras un periodo de inactividad tiene que inicializar tu proceso desde cero, lo cual es intrínsecamente más lento que una invocación en caliente que reutiliza uno que ya está en marcha. Si esa latencia es inaceptable para un endpoint concreto, la concurrencia aprovisionada (que se trata en el DeepDive de arriba) mantiene los entornos precalentados a cambio de pagar por capacidad ociosa; no es algo que arregles en el código de tu handler.
+
+**¿Cómo sé si un endpoint debería ser serverless o mejor un servicio normal de larga duración?**
+Mira la forma del tráfico y el estado que necesita: los endpoints irregulares, impredecibles o de rara visita encajan bien porque solo pagas por invocación, mientras que las APIs sensibles a la latencia que no toleran cold starts ocasionales, o las cargas de trabajo que necesitan estado en memoria de larga duración o un throughput muy alto y sostenido, suelen salir más baratas y predecibles sobre un pool de servidores siempre en caliente. Es el mismo equilibrio que recorre la sección «Cuándo encaja serverless y cuándo no»: rara vez es una decisión de todo o nada en un sistema entero.

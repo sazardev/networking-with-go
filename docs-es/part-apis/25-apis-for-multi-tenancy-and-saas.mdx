@@ -1,0 +1,149 @@
+---
+id: "[6.25.0]"
+title: "APIs para multi-tenencia y SaaS"
+---
+
+# APIs para multi-tenencia y SaaS
+
+Una API multi-inquilino atiende a muchos clientes independientes ("inquilinos") desde la misma aplicación en ejecución y, normalmente, la misma base de datos: una herramienta de gestión de proyectos en la que Acme Corp y Globex Inc usan el producto sin ver jamás los datos ajenos, respaldada por el mismo binario de Go y la misma instancia de Postgres. Toda la disciplina de la multi-tenencia se reduce a una pregunta que se hace en cada capa del stack: ¿cómo garantizas que una petición acotada a un inquilino no pueda leer ni escribir nunca los datos de otro inquilino, incluso cuando un desarrollador comete un error dentro de tres años?
+
+## Identificar al inquilino
+
+Antes que nada, cada petición debe quedar asociada sin ambigüedad a exactamente un inquilino. Los tres mecanismos habituales son un subdominio (`acme.myapp.com`), un header (`X-Tenant-ID`) o un claim incrustado en el propio token de autenticación. El enfoque basado en el token suele ser el más robusto, porque ata la identidad del inquilino a algo ya verificado criptográficamente en lugar de a un valor proporcionado por el cliente que podría falsificarse:
+
+```go
+type contextKey string
+
+const tenantContextKey contextKey = "tenant"
+
+func tenantMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := r.Context().Value(claimsContextKey).(*JWTClaims)
+		if !ok {
+			http.Error(w, "unauthenticated", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(
+			r.Context(), tenantContextKey, claims.TenantID,
+		)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func tenantFromContext(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(tenantContextKey).(string)
+	return id, ok
+}
+```
+
+Este middleware se ejecuta después de la autenticación y antes de cada handler que toca datos de inquilinos, así que `tenantFromContext` es la única fuente de verdad con la que cuenta el código posterior: ningún handler debería leer jamás un ID de inquilino de un parámetro de consulta o del cuerpo de la petición, porque eso permitiría que un inquilino simplemente pidiera el ID de otro.
+
+<Warning title="Nunca confíes en un ID de inquilino proporcionado por el cliente">Si un identificador de inquilino puede establecerse mediante un header o una cadena de consulta que controla el cliente, puede falsificarse. Dérivalo de algo que el servidor haya verificado — un claim firmado del token, o una sesión consultada en el servidor — nunca de la entrada cruda de la petición.</Warning>
+
+## Aislar los datos: tres niveles de rigor
+
+**Bases de datos separadas por inquilino** dan el aislamiento más fuerte: un bug en la consulta de un inquilino no puede tocar la base de datos de otro, porque no hay ninguna conexión compartida. También implica ejecutar migraciones y copias de seguridad por inquilino, lo que se vuelve operativamente caro pasadas unas cuantas docenas de inquilinos.
+
+**Esquemas separados, base de datos compartida** es un punto intermedio habitual en los SaaS basados en Postgres: cada inquilino tiene su propio esquema (`acme.orders`, `globex.orders`) dentro de una única base de datos, y la API selecciona el esquema en cada petición mediante el search path de la conexión. Mantiene una sobrecarga operativa menor que las bases de datos completamente separadas y aun así evita que una consulta sin cualificar toque por accidente las filas de otro inquilino.
+
+**Tablas compartidas con una columna tenant_id** es el enfoque más común para productos con muchos inquilinos, porque es el que mejor escala a nivel operativo: un esquema, una ruta de migración, un conjunto de índices. Toda la seguridad de este modelo descansa en que cada una de las consultas filtre por `tenant_id`, sin excepciones:
+
+```go
+func listOrders(ctx context.Context, db *sql.DB) ([]Order, error) {
+	tenantID, ok := tenantFromContext(ctx)
+	if !ok {
+		return nil, errors.New("no tenant in context")
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, total FROM orders WHERE tenant_id = $1`, tenantID)
+	// ...
+}
+```
+
+<DeepDive title="Row-level security de Postgres como red de seguridad">El filtrado a nivel de aplicación es tan fiable como la disciplina de cada desarrollador que toca la capa de consultas. Las políticas de row-level security (RLS) de Postgres te permiten imponer `tenant_id = current_setting('app.tenant_id')` a nivel de base de datos, de modo que incluso un handler que olvide la cláusula `WHERE` siga sin poder leer las filas de otro inquilino: la base de datos rechaza la fuga en lugar de que la aplicación la impida. Establecer `app.tenant_id` por conexión (mediante `SET LOCAL` dentro de la transacción de la petición) desde el mismo middleware que resuelve el inquilino mantiene ambas capas sincronizadas.</DeepDive>
+
+## Configuración y límites por inquilino
+
+Los productos SaaS suelen necesitar comportamientos por inquilino más allá del aislamiento de datos: límites de tasa distintos para un plan gratuito que para uno empresarial, disponibilidad de funciones distinta, endpoints de webhook distintos. En lugar de salpicar los handlers con comprobaciones `if tenant.Plan == "enterprise"`, centraliza la configuración del inquilino detrás de una búsqueda indexada por ID de inquilino, cargada una vez por petición (y cacheada, ya que rara vez cambia):
+
+```go
+type TenantConfig struct {
+	Plan            string
+	RateLimitPerMin int
+	FeatureFlags    map[string]bool
+}
+
+func loadTenantConfig(ctx context.Context, tenantID string) (TenantConfig, error) {
+	if cfg, ok := tenantConfigCache.Get(tenantID); ok {
+		return cfg.(TenantConfig), nil
+	}
+	cfg, err := fetchTenantConfigFromDB(ctx, tenantID)
+	if err == nil {
+		tenantConfigCache.Set(tenantID, cfg, 5*time.Minute)
+	}
+	return cfg, err
+}
+```
+
+Esto mantiene la lógica basada en planes en un solo sitio, y hace que el cambio de plan de un cliente surta efecto dentro del TTL de la caché en lugar de exigir un despliegue.
+
+## Vecinos ruidosos
+
+La infraestructura compartida implica que un pico de tráfico de un inquilino puede degradar el servicio para todos los demás: el problema del "vecino ruidoso". La limitación de tasa por inquilino (usando el ID del inquilino como clave, en lugar de un límite global) lo contiene en la capa de API:
+
+```go
+func perTenantRateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenantID, _ := tenantFromContext(r.Context())
+		// One token bucket per tenant, cached across requests.
+		limiter := limiterFor(tenantID)
+		if !limiter.Allow() {
+			http.Error(w, "rate limit exceeded",
+				http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+## Probar el aislamiento entre inquilinos como una preocupación de primer nivel
+
+Los bugs de aislamiento están entre los más caros de descubrir en producción, porque descubrir uno significa que un cliente ya vio los datos de otro. Escribe pruebas que intenten romper el aislamiento a propósito, no solo pruebas que verifiquen que el camino feliz funciona para un inquilino cada vez:
+
+```go
+func TestTenantIsolation(t *testing.T) {
+	acmeCtx := contextForTenant("acme")
+	globexCtx := contextForTenant("globex")
+
+	order := createOrder(acmeCtx, db, Order{Total: 100})
+
+	_, err := getOrder(globexCtx, db, order.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected globex to not see acme's order, got: %v", err)
+	}
+}
+```
+
+Esta prueba afirma algo más específico que "la consulta funciona": afirma que un inquilino que intenta explícitamente leer por ID un recurso de otro inquilino obtiene un resultado de no encontrado, no un error de permisos que revelaría que el recurso existe, y tampoco el recurso en sí. Pasar este patrón por cada tipo de recurso del sistema, como parte de la suite de pruebas normal en lugar de una comprobación manual puntual, es lo que de verdad atrapa un filtro `tenant_id` ausente antes de que lo haga un cliente.
+
+## Preguntas frecuentes
+
+**¿Por qué derivar el ID de inquilino de un claim JWT en lugar de confiar sin más en un header `X-Tenant-ID`?**
+Porque cualquier cosa que el cliente establezca en una petición puede ser falsificada por ese mismo cliente: un header no es más que una cadena que un usuario curioso o malicioso puede editar antes de enviar la petición. Un claim dentro de un token cuya firma ya verificó tu servidor está atado a algo comprobado criptográficamente, y por eso `tenantMiddleware` lo lee de `claims.TenantID` en el contexto de la petición en lugar de un header.
+
+**Con tablas compartidas y una columna `tenant_id`, ¿no es solo cuestión de tiempo que alguien olvide la cláusula `WHERE`?**
+Sí, y ese es exactamente el hueco que la row-level security de Postgres está ahí para cerrar. El filtrado a nivel de aplicación es tan fuerte como la disciplina de cada desarrollador para siempre, así que combinarlo con una política RLS que impone `tenant_id = current_setting('app.tenant_id')` a nivel de base de datos hace que un filtro olvidado falle de forma segura en lugar de filtrar una fila.
+
+**¿Por qué `TestTenantIsolation` comprueba `ErrNotFound` en lugar de un error de permisos denegados?**
+Porque un error de permisos confirmaría a Globex que existe un pedido con ese ID, lo cual es en sí mismo una fuga de información sobre la cuenta de Acme: volumen de pedidos, secuencia de IDs o el mero hecho de que el recurso existe. Devolver no encontrado para un recurso que existe pero pertenece a otro es la misma forma de respuesta que para un recurso que nunca existió, así que no hay canal lateral disponible.
+
+**¿Debería cada inquilino tener su propia base de datos, o el enfoque de tablas compartidas con `tenant_id` siempre está bien?**
+Depende de cuántos inquilinos esperes y de lo estricta que deba ser la garantía de aislamiento: las bases de datos separadas por inquilino dan la garantía más fuerte, pero se vuelven caras de migrar y respaldar cuando pasas de unas cuantas docenas de inquilinos, mientras que las tablas compartidas escalan operativamente mejor pero ponen todo el peso del aislamiento en un filtrado consistente de las consultas (idealmente respaldado por RLS). Esquemas separados dentro de una misma base de datos son el punto intermedio al que conviene aspirar si quieres un aislamiento más fuerte que el de una tabla compartida sin el coste operativo de bases de datos totalmente separadas.
+
+**¿En qué se diferencia la limitación de tasa por inquilino de la limitación de tasa general que añadirías a cualquier API?**
+Un límite de tasa global protege el servicio en conjunto pero no hace nada para impedir que el pico de tráfico de un inquilino deje sin recursos a todos los demás inquilinos que comparten la misma infraestructura: el problema del "vecino ruidoso". Usar el ID de inquilino como clave del limitador, como hace `perTenantRateLimit`, hace que un inquilino que alcanza su techo solo afecte a su propio token bucket, dejando intacta la cuota de los demás.
+
+<Axiom>En un sistema multi-inquilino, cada recurso compartido es una fuga potencial o un cuello de botella potencial: el aislamiento y la equidad son el mismo problema de diseño visto desde dos ángulos.</Axiom>
+
+Hacer bien la multi-tenencia tiene menos que ver con código ingenioso y más con la consistencia: elige un solo lugar donde se establece la identidad del inquilino, un solo lugar donde se acota el dato, y haz que desviarse de ese camino sea más difícil que seguirlo.

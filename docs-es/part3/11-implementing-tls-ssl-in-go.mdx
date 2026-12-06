@@ -1,0 +1,142 @@
+---
+id: "[5.11.0]"
+title: "Implementación de TLS/SSL en Go"
+---
+
+# Implementación de TLS/SSL en Go
+
+> "Cada carta que has enviado hasta ahora en este libro viajó en un sobre transparente que cualquiera en la ruta podía abrir y leer. TLS es el sobre sellado y a prueba de manipulaciones — y Go hace que usar uno sea casi tan fácil como no molestarse."
+
+---
+
+**Dónde encaja esto:** El capítulo 3.19 ya introdujo TLS en Go para programadores de redes. Este capítulo lo reexamina como profesional de la seguridad: qué demuestra realmente el handshake, qué versiones y conjuntos de cifrado permitir, cómo probar una configuración en lugar de confiar en ella, y los modos de fallo que hacen que "funciona" signifique "no verifica nada en silencio". El capítulo 5.12 continúa con los certificados y la PKI que hay debajo.
+
+## Lo que TLS realmente te aporta
+
+**TLS (Transport Layer Security)** — el sucesor moderno del ya obsoleto SSL, aunque el nombre "SSL" persiste en el uso coloquial — se sitúa entre la capa de transporte (TCP) y el protocolo de aplicación (HTTP, SMTP, o tu propio protocolo personalizado), ofreciendo tres garantías que se corresponden directamente con la tríada CIA del capítulo 5.1:
+
+- **Confidencialidad** — la conexión está cifrada, así que un observador pasivo en la ruta (el sniffer del capítulo 5.5, por ejemplo) ve texto cifrado, no tus datos.
+- **Integridad** — los registros de TLS incluyen autenticación, así que la manipulación en tránsito es detectable.
+- **Autenticación** — el cliente puede verificar que el servidor es realmente quien dice ser, mediante una cadena de certificados (capítulo 5.12), que es lo que cierra la puerta del man-in-the-middle del capítulo 5.3.
+
+El paquete `crypto/tls` de Go implementa el protocolo directamente en la biblioteca estándar — sin dependencias externas, y se mantiene activamente como parte del proceso de seguridad de Go (el capítulo 5.32 menciona la base de datos de vulnerabilidades de Go que rastrea los problemas aquí).
+
+---
+
+## El handshake, en breve
+
+Antes de que fluyan datos de aplicación, cliente y servidor realizan un handshake: acuerdan una versión de TLS y un conjunto de cifrado, el servidor presenta su cadena de certificados, el cliente la verifica contra los certificados raíz de confianza, y ambos lados derivan una clave simétrica compartida que se usa para cifrar todo lo que sigue. TLS 1.3 (la versión actual que deberías usar como objetivo) simplificó esto considerablemente en comparación con 1.2, recortando un round trip y eliminando por completo varias opciones heredadas y más débiles. El capítulo 3.19 recorrió este mismo handshake y la configuración de cliente/servidor de `crypto/tls` en Go con más profundidad; este capítulo retoma desde ahí y entra en los detalles del manejo de certificados.
+
+---
+
+## Implementación en Go: un servidor TLS mínimo
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"log"
+	"net/http"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("hello over TLS\n"))
+	})
+
+	server := &http.Server{
+		Addr:    ":8443",
+		Handler: mux,
+		TLSConfig: &tls.Config{
+			// reject anything older than TLS 1.2
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+
+	// cert.pem/key.pem here would be a real certificate in production
+	// (Chapter 5.12) or a self-signed pair for local testing.
+	log.Fatal(server.ListenAndServeTLS("cert.pem", "key.pem"))
+}
+```
+
+`ListenAndServeTLS` se encarga del handshake, del cifrado de registros y del ciclo de vida de la conexión por completo — el código del handler de arriba es idéntico a un handler HTTP normal, que es uno de los argumentos más fuertes para usarlo: esencialmente no hay excusa para servir nada sensible sobre HTTP en claro cuando la versión cifrada está tan cerca de ser gratis.
+
+Configurar `MinVersion: tls.VersionTLS12` explícitamente merece la pena aunque los valores por defecto de Go ya sean razonables — documenta la intención en el código y protege contra que una futura mala configuración lo baje por accidente.
+
+---
+
+## Implementación en Go: un cliente TLS que de verdad verifica
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"io"
+	"log"
+	"os"
+)
+
+func main() {
+	// tls.Dial performs the TCP connection and the TLS handshake together,
+	// verifying the server's certificate chain against the system trust store.
+	conn, err := tls.Dial("tcp", "example.com:443", &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		// used for SNI and certificate hostname verification
+		ServerName: "example.com",
+	})
+	if err != nil {
+		log.Fatalf("tls dial: %v", err)
+	}
+	defer conn.Close()
+
+	state := conn.ConnectionState()
+	fmt.Printf("negotiated TLS version: %x, cipher suite: %x\n",
+		state.Version, state.CipherSuite)
+
+	fmt.Fprintf(conn,
+		"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+	if _, err := io.Copy(os.Stdout, conn); err != nil {
+		log.Fatalf("read response: %v", err)
+	}
+}
+```
+
+Fíjate en lo que *no* hay en este código: `InsecureSkipVerify`. Ese campo existe en `tls.Config` y desactiva por completo la verificación de certificados — útil solo para escenarios de prueba estrechos y controlados, y uno de los errores graves más comunes en código TLS de Go. Ponerlo a `true` en algo que llegue a una red real hace que el cliente acepte un certificado de literalmente cualquiera, reintroduciendo en silencio exactamente el riesgo de man-in-the-middle que TLS existe para prevenir.
+
+<Warning title="Nunca publiques InsecureSkipVerify: true">El código con `tls.Config{InsecureSkipVerify: true}` funcionará perfectamente en pruebas y luego aceptará en silencio un certificado falsificado en producción. Si necesitas confiar en una CA privada o autofirmada, agrégala a un pool de certificados `RootCAs` personalizado (capítulo 5.12) en lugar de desactivar la verificación por completo.</Warning>
+
+---
+
+## Elegir conjuntos de cifrado y versiones
+
+Para TLS 1.3, Go no permite configurar conjuntos de cifrado en absoluto — el conjunto pequeño, moderno y cuidadosamente elegido que viene integrado en el protocolo se usa automáticamente, lo que elimina toda una categoría histórica de mala configuración (permitir un cifrado débil por accidente). Para compatibilidad con TLS 1.2, `tls.Config.CipherSuites` te permite restringir el conjunto explícitamente si necesitas dar soporte a clientes antiguos mientras excluyes opciones débiles heredadas — aunque para la mayoría de servicios nuevos, simplemente configurar `MinVersion: tls.VersionTLS13` y seguir adelante es el valor por defecto más seguro y simple cuando tus clientes lo soportan.
+
+---
+
+## Mutual TLS, en un solo campo
+
+Configurar `ClientAuth: tls.RequireAndVerifyClientCert` en el `tls.Config` de un servidor invierte la autenticación: el cliente también debe presentar un certificado válido, verificado por el servidor, antes de que el handshake se complete. Este patrón — **mutual TLS (mTLS)** — es una piedra angular del diseño de redes zero trust, cubierto en detalle en el capítulo 5.14.
+
+---
+
+## Probar tu propia configuración de TLS
+
+Una vez que un servicio sirve TLS, vale la pena comprobar de forma rutinaria lo que realmente negocia, no solo lo que pretendías configurar — una actualización de dependencia o una configuración copiada y pegada puede cambiar el comportamiento sin hacer ruido. La llamada `ConnectionState()` usada en el ejemplo del cliente de arriba es una forma de hacerlo directamente desde Go; la herramienta de auditoría de headers del capítulo 5.7 podría extenderse igual de fácilmente para registrar la versión de TLS negociada y la caducidad del certificado (capítulo 5.12) de cada servicio de una flota, convirtiendo "creemos que todo está en TLS 1.3" en algo que de verdad verificas de forma programada en lugar de dar por supuesto.
+
+## Preguntas frecuentes
+
+**¿No son "SSL" y "TLS" solo dos nombres para lo mismo, así que da igual cuál diga?**
+En una conversación informal, claro, y este capítulo usa "TLS/SSL" en su propio título exactamente por eso — pero técnicamente SSL es la familia de protocolos más antigua y ya obsoleta que TLS reemplazó, y ningún código Go moderno debería negociar nunca una versión SSL real. Cuando escribes `crypto/tls` en Go, siempre trabajas con TLS; el nombre "SSL" sobrevive sobre todo por costumbre de productos y documentación anteriores al cambio de nombre.
+
+**Mi servidor funciona bien en local con `InsecureSkipVerify: true` pero he oído que eso es peligroso — ¿por qué, si "funciona"?**
+Funciona precisamente porque no comprueba nada — ese flag le dice al cliente que acepte literalmente cualquier certificado presentado, válido o falsificado, lo que anula la garantía de autenticación que cierra la puerta del man-in-the-middle del capítulo 5.3. Se ve idéntico a una conexión que funciona correctamente en todas las pruebas que hagas tú mismo, que es exactamente lo que lo hace tan fácil de publicar por accidente; la solución que propone el capítulo es agregar tu CA privada o autofirmada a un pool `RootCAs` en lugar de desactivar la verificación.
+
+**¿Por qué TLS 1.3 no me deja elegir conjuntos de cifrado como TLS 1.2?**
+Porque la mayoría de las malas configuraciones históricas de TLS venían de que alguien dejaba habilitado sin saberlo un cifrado débil o obsoleto, así que TLS 1.3 saca toda esa decisión de la mesa y viene solo con un conjunto pequeño, moderno y cuidadosamente revisado que se usa automáticamente. Es una decisión de diseño deliberada para hacer que la configuración segura sea la única configuración, en lugar de confiar en que cada implementador elija correctamente.
+
+**¿Cuál es la diferencia práctica entre el trabajo con TLS de este capítulo y el mutual TLS mencionado para zero trust en el capítulo 5.14?**
+Los ejemplos de este capítulo autentican una sola dirección — el cliente verifica el certificado del servidor, que es el modelo ordinario de navegador a sitio web. Configurar `ClientAuth: tls.RequireAndVerifyClientCert` lo invierte para que el servidor también exija y verifique un certificado del cliente, y el capítulo 5.14 construye sobre ese único campo como piedra angular para verificar cada conexión por identidad en lugar de por ubicación de red.

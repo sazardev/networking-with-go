@@ -1,0 +1,388 @@
+---
+id: "[3.4.0]"
+title: "Trabajar con IP, puertos y direcciones: conceptos e implementación en Go"
+---
+
+# Trabajar con IP, puertos y direcciones: conceptos e implementación en Go
+
+> "Imagina internet como una ciudad enorme. Cada edificio (dispositivo) tiene una dirección (IP), cada puerta (servicio) tiene un número (puerto), ¡y Go es tu GPS, tu mapa y tu llavero, todo en uno!"
+
+---
+
+## ¿Qué son las IP, los puertos y las direcciones?
+
+- **Dirección IP:** como la dirección de una calle para tu dispositivo en una red. IPv4 (p. ej., 192.168.1.1) e IPv6 (p. ej., 2001:db8::1).
+- **Puerto:** como el número de un apartamento: identifica un servicio concreto en un dispositivo (p. ej., el puerto 80 para servidores web).
+- **Socket:** la combinación de IP + puerto (p. ej., 192.168.1.1:80): la dirección completa para la comunicación en red.
+
+<Axiom>Un socket no es un lugar: es una promesa, este par exacto de IP y puerto, en este protocolo exacto, ahora mismo.</Axiom>
+
+<DeepDive title="net.Addr es una interfaz, no un struct">Go no tiene un tipo «dirección» universal. `net.Addr` es una interfaz pequeña (`Network() string`, `String() string`) que implementan varios tipos concretos: `net.IPAddr` (una IP pelada, sin puerto; la usan los sockets ICMP en crudo), `net.TCPAddr` (IP + puerto + zona opcional, la usa TCP) y `net.UDPAddr` (misma forma que `TCPAddr`, la usa UDP). Funciones como `net.ResolveTCPAddr` y `Conn.RemoteAddr()` devuelven uno de esos tipos concretos envuelto en `net.Addr`, así que muchas veces necesitas una aserción de tipo (`addr.(*net.TCPAddr)`) para llegar directamente a campos como `.Port`.</DeepDive>
+
+---
+
+## Teoría de direcciones IP
+
+- **IPv4:** 32 bits, cuatro números (0–255), p. ej., 8.8.8.8 (DNS de Google).
+- **IPv6:** 128 bits, ocho grupos, p. ej., 2001:4860:4860::8888 (también DNS de Google).
+- **Públicas vs privadas:** las IP públicas son únicas a nivel global; las privadas son para redes locales (p. ej., 192.168.x.x).
+
+**Analogía:**
+- IPv4 es como una ciudad con 4000 millones de casas: ¡se está quedando sin espacio!
+- IPv6 es una ciudad tan grande que cada grano de arena de la Tierra podría tener su propia dirección.
+
+**Cómo maneja Go las IP:**
+Go abstrae la complejidad de las direcciones IP. Cuando usas `net.LookupIP`, Go le pide a tu sistema operativo que resuelva el nombre de host, y este a su vez consulta servidores DNS. Luego Go analiza la respuesta y te da una lista de IP: ¡sin que tengas que preocuparte por los detalles del protocolo!
+
+**Entre bambalinas: net.IP no es más que un slice de bytes.**
+`net.IP` está definido como `type IP []byte`, nada más. Go normalmente
+normaliza una dirección IPv4 ya analizada a una forma de 16 bytes
+**IPv4-mapped IPv6**, `::ffff:a.b.c.d`. `ip.To4()` y `ip.To16()` no
+convierten entre familias de direcciones: devuelven una vista con otra
+forma de los mismos bytes (o `nil` si esa forma no es posible), y por eso
+`ip.To4() != nil` es la manera idiomática de preguntar «¿esto sirve como
+dirección IPv4?».
+
+<Warning title="Nunca compares valores net.IP con ==">Como `net.IP` es un slice de bytes, dos valores que representan la misma dirección pueden fallar `==` si uno se analizó como 4 bytes y el otro como la forma de 16 bytes IPv4-mapped. Usa mejor `ip1.Equal(ip2)`, que compara la dirección representada, no los bytes en crudo del slice.</Warning>
+
+<DeepDive title="Qué hace net.LookupIP en realidad">Go trae dos resolvers: un cliente DNS escrito en Go puro y una ruta que llama al resolver del sistema operativo (vía cgo, donde esté disponible). Por defecto, Go prefiere el resolver del sistema para que `/etc/hosts`, `/etc/nsswitch.conf` y cualquier configuración local de split-DNS se comporten como lo harían para cualquier otro programa. Fuerza el resolver de Go puro con `GODEBUG=netdns=go`, muy útil al compilar de forma cruzada un binario estático que no debe depender de libc.</DeepDive>
+
+<Warning title="Un nombre de host puede resolver a más de una IP por algo">`net.LookupIP` a menudo devuelve varias direcciones: por balanceo de carga, por fallback dual-stack IPv4/IPv6 o por un CDN detrás del nombre. El código que usa `ips[0]` a ciegas y se rinde les fallará a los usuarios cuya red no puede alcanzar esa familia de direcciones en concreto. `net.Dial` ya implementa internamente un fallback al estilo "Happy Eyeballs" sobre los resultados de la resolución.</Warning>
+
+---
+
+## Puertos y servicios
+
+- **Puertos bien conocidos:** 80 (HTTP), 443 (HTTPS), 22 (SSH), 25 (SMTP), etc.
+- **Puertos dinámicos:** se usan para conexiones temporales (p. ej., 49152–65535).
+
+**Analogía:**
+- Los puertos son como las puertas de un edificio: cada servicio (web, correo, FTP) tiene su propia entrada.
+
+**Cómo maneja Go los puertos:**
+Cuando abres una conexión en Go (p. ej., `net.Dial("tcp", "example.com:80")`), Go crea un socket, negocia con el sistema operativo y se enlaza a un puerto local aleatorio si no especificas uno. Se encarga de todos los detalles de bajo nivel para que tú te centres en la lógica de tu aplicación.
+
+**La imagen completa:** un número de puerto es un entero sin signo de 16 bits que va de 0 a 65535, nunca 65536. IANA divide ese rango en tres bandas:
+**well-known** 0-1023 (tradicionalmente requieren root/admin para enlazarse en
+sistemas tipo Unix), **registered** 1024-49151 (asignados a aplicaciones
+concretas pero enlazables por cualquier usuario) y **dynamic/ephemeral**
+49152-65535 (de donde elige el sistema operativo cuando tu programa no especifica
+un puerto de origen, como en el lado cliente de `net.Dial`).
+
+<Warning title="Off-by-one en el rango de puertos">Un bug común es iterar con `for port := 1; port <= 65536; port++`: 65536 desborda un `uint16` y no es un puerto válido; el rango inclusivo es de 0 a 65535. El puerto 0 es especial: pasarlo a `net.Listen` significa «elige cualquier puerto libre», algo realmente útil en tests que necesitan un puerto sin usar.</Warning>
+
+<DeepDive title="Enlazar un puerto privilegiado sin correr como root">En Linux, dale al binario la capacidad `CAP_NET_BIND_SERVICE` (`sudo setcap 'cap_net_bind_service=+ep' ./myserver`) en lugar de correr todo el proceso como root. En la práctica, eso sí, la mayoría de los servidores Go en producción simplemente escuchan en un puerto no privilegiado (p. ej. 8080) y dejan que un reverse proxy o un balanceador de carga sea dueño de los puertos 80/443.</DeepDive>
+
+---
+
+## Go en acción: buscar IPs
+
+Veamos cómo resolver un nombre de host a sus direcciones IP en Go:
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	host := "google.com"
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	fmt.Println("IP addresses for", host, ":")
+	for _, ip := range ips {
+		family := "IPv6"
+		if ip.To4() != nil {
+			family = "IPv4"
+		}
+		fmt.Printf(" - %s (%s)\n", ip, family)
+	}
+}
+```
+
+El bucle reutiliza la comprobación `To4()`/`nil` de antes para etiquetar cada
+dirección resuelta como IPv4 o IPv6: un programa Go real casi siempre
+necesita saber qué familia recibió, ya que algunos entornos (una red de
+contenedores solo-IPv6, por ejemplo) solo pueden marcar una de las dos.
+
+<Warning title="net.LookupHost vs net.LookupIP">`net.LookupHost` devuelve `[]string` (ya formateado), mientras que `net.LookupIP` devuelve `[]net.IP` (valores estructurados que puedes inspeccionar con `.To4()` y métodos similares). Usa `LookupIP` siempre que necesites razonar sobre la dirección en sí, y `LookupHost` para simplemente imprimirla.</Warning>
+
+[Ejercicio: buscar IPs](../../exercises/part2/04-lookup-ip/main.go)
+
+---
+
+## Go en acción: analizar y usar puertos
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	addr := "192.168.1.10:8080"
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	fmt.Println("Host:", host)
+	fmt.Println("Port:", port)
+
+	rejoined := net.JoinHostPort(host, port)
+	fmt.Println("Rejoined:", rejoined)
+	fmt.Println("Round trip matches:", rejoined == addr)
+}
+```
+
+`net.SplitHostPort` existe en lugar de un simple `strings.Split(addr, ":")`
+porque el split ingenuo se rompe en el instante en que el host contiene sus
+propios dos puntos: exactamente lo que hace toda dirección IPv6. `net.JoinHostPort` es su
+inverso; úsalos como pareja.
+
+<Warning title="No construyas cadenas host:puerto con fmt.Sprintf ni con +">`fmt.Sprintf("%s:%d", host, port)` parece inofensivo hasta que `host` es una dirección IPv6 como `2001:db8::1`: el resultado, `2001:db8::1:8080`, es ambiguo e imposible de analizar, ya que las direcciones IPv6 usan los dos puntos como separador. `net.JoinHostPort` envuelve automáticamente un host IPv6 entre corchetes (`[2001:db8::1]:8080`): úsalo junto con `net.SplitHostPort` como pareja y nunca armes los dos puntos a mano.</Warning>
+
+[Ejercicio: separar host y puerto](../../exercises/part2/04-split-host-port/main.go)
+
+---
+
+## Go en acción: comprobar IPs locales
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	fmt.Println("Local IP addresses:")
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet.IP.IsLoopback() {
+			continue
+		}
+		fmt.Println(" -", addr.String())
+	}
+}
+```
+
+`net.InterfaceAddrs` devuelve un `[]net.Addr`, pero cada elemento es en realidad
+un `*net.IPNet` concreto, así que la aserción `addr.(*net.IPNet)` es la forma de
+llegar al `net.IP` subyacente y llamar a `IsLoopback()`, usada aquí para saltarse
+`127.0.0.1` y `::1` e imprimir solo las direcciones alcanzables desde fuera.
+
+<DeepDive title="InterfaceAddrs vs Interfaces">`net.InterfaceAddrs()` aplana las direcciones de todas las interfaces en un solo slice. Cuando necesitas saber a *cuál* interfaz pertenece una dirección (elegir una NIC para multicast, o un programa consciente de la VPN), usa `net.Interfaces()` para cada `net.Interface` (`Name`, MTU, dirección de hardware) y luego llama a `iface.Addrs()` en la que te interese.</DeepDive>
+
+[Ejercicio: listar IPs locales](../../exercises/part2/04-list-local-ips/main.go)
+
+---
+
+## Go en acción: escáner de puertos TCP simple
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+)
+
+func main() {
+	host := "scanme.nmap.org"
+	ports := []int{22, 80, 443, 8080}
+
+	var wg sync.WaitGroup
+	results := make(chan string, len(ports))
+
+	for _, port := range ports {
+		wg.Add(1)
+		go func(port int) {
+			defer wg.Done()
+			address := net.JoinHostPort(host, strconv.Itoa(port))
+			conn, err := net.DialTimeout("tcp", address, 2*time.Second)
+			if err != nil {
+				results <- fmt.Sprintf("Port %d closed", port)
+				return
+			}
+			conn.Close()
+			results <- fmt.Sprintf("Port %d open!", port)
+		}(port)
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	for r := range results {
+		fmt.Println(r)
+	}
+}
+```
+
+La versión original escaneaba los puertos de uno en uno; esta versión escanea
+en concurrencia con una goroutine por puerto, recoge los resultados a través de
+un channel y construye cada dirección con `net.JoinHostPort` en lugar de
+`fmt.Sprintf`: la misma lección de la advertencia anterior también aplica aquí.
+
+<Warning title="El escaneo de puertos tiene límites legales y éticos">`scanme.nmap.org` lo ofrece el proyecto Nmap para probar escáneres como este: ejecutar el mismo código contra un host que no es tuyo o para el que no tienes permiso de prueba puede violar sus términos de servicio, o la ley. Mantén los experimentos apuntando a hosts que controlas o que permiten el escaneo.</Warning>
+
+[Ejercicio: escáner de puertos simple](../../exercises/part2/04-port-scanner/main.go)
+
+---
+
+## Go en acción: análisis de direcciones a medida
+
+Las direcciones IPv6 ya contienen dos puntos, así que poner el host entre
+corchetes antes de añadir `:puerto` no es una decisión de estilo: es lo que
+permite que `net.SplitHostPort` separe sin ambigüedad la dirección del puerto.
+Olvidar los corchetes es uno de los bugs de IPv6 más comunes en el código de
+red en Go.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	addr := "[2001:db8::1]:443"
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	fmt.Println("IPv6 Host:", host)
+	fmt.Println("Port:", port)
+	ip := net.ParseIP(host)
+	if ip != nil && ip.To16() != nil {
+		fmt.Println("It's a valid IPv6 address!")
+	}
+}
+```
+
+<Warning title="net.ParseIP devuelve nil, no un error, cuando falla">A diferencia de la mayoría de las funciones de análisis de Go, `net.ParseIP` no devuelve un `error`: devuelve `nil` si la cadena no es una dirección IP válida. Comprueba siempre `if ip == nil`; un `net.IP` `nil` impreso con `fmt.Println` muestra `<nil>`, algo fácil de pasar por alto en una línea de log.</Warning>
+
+[Ejercicio: análisis de direcciones IPv6](../../exercises/part2/04-ipv6-parse/main.go)
+
+---
+
+## Go en acción: trabajar con notación CIDR
+
+Las subredes suelen escribirse en **notación CIDR**: una dirección IP más una
+barra y una longitud de prefijo, como `192.168.1.0/24`, que significa que los
+primeros 24 bits identifican la red y el resto identifica los hosts dentro de
+ella. Go lo analiza con `net.ParseCIDR`, que devuelve tanto la IP analizada
+como un `*net.IPNet` que describe toda la subred.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	cidr := "192.168.1.0/24"
+	ip, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	fmt.Println("Parsed IP:", ip)
+	fmt.Println("Network:", ipNet)
+
+	candidates := []string{"192.168.1.42", "10.0.0.5"}
+	for _, c := range candidates {
+		testIP := net.ParseIP(c)
+		if ipNet.Contains(testIP) {
+			fmt.Printf("%s is inside %s\n", c, cidr)
+		} else {
+			fmt.Printf("%s is NOT inside %s\n", c, cidr)
+		}
+	}
+}
+```
+
+`ipNet.Contains(ip)` responde «¿esta dirección forma parte de esa subred?»:
+enmascara la IP candidata con la máscara de la subred y la compara con la
+dirección de red, exactamente lo que hace un router al reenviar un paquete.
+
+<Axiom>Una dirección IP responde «¿qué dispositivo?»; un bloque CIDR responde «¿qué vecindario?».</Axiom>
+
+<Warning title="La longitud de prefijo CIDR tiene un techo estricto">Un prefijo IPv4 va de `/0` (todo el espacio IPv4) a `/32` (una sola dirección), nunca más; un prefijo IPv6 llega como máximo a `/128`. Pasarle a `net.ParseCIDR` algo como `/33` para una dirección IPv4 devuelve un error, no un valor truncado en silencio, así que compruébalo siempre.</Warning>
+
+---
+
+## Inténtalo tú: construye un inspector de direcciones
+
+Combina todo lo de este capítulo en una pequeña herramienta de línea de
+comandos que reciba un nombre de host, lo resuelva y reporte datos útiles
+sobre cada dirección.
+
+**Pasos:**
+1. Resuelve un nombre de host a tu elección con `net.LookupIP`.
+2. Para cada dirección, imprime si es IPv4/IPv6 con `.To4()`, si es loopback con
+   `.IsLoopback()` y si es privada con `.IsPrivate()`.
+3. Construye una cadena `host:puerto` para el puerto 443 con `net.JoinHostPort`:
+   las que son IPv6 deben salir entre corchetes.
+4. Define `10.0.0.0/8` como «rango interno conocido» y usa
+   `net.ParseCIDR` más `ipNet.Contains` para marcar cualquier dirección dentro de él:
+   un nombre de host público que resuelve ahí suele ser una mala configuración.
+5. Envuelve el objetivo del paso 3 en `net.DialTimeout` e informa qué direcciones
+   responden de verdad en el puerto 443 frente a las que solo se resolvieron.
+
+Este ejercicio encadena `net.LookupIP`, los métodos de `net.IP`, `net.JoinHostPort`,
+`net.ParseCIDR` y `net.DialTimeout`: la secuencia que sigue un cliente de red Go
+real: resolver, inspeccionar, formatear, conectar.
+
+---
+
+## Resumen visual
+
+```
+[Hostname] --DNS Lookup--> [IP Address]
+     |
+ [Port] <--- Service (HTTP, SSH, etc.)
+     |
+ [Socket] = [IP:Port]
+```
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué falló comparar dos valores net.IP con == si claramente eran la misma dirección?**
+Porque `net.IP` es solo `type IP []byte`, y el `==` de Go sobre slices compara la representación subyacente, no la dirección que significan. Un valor puede estar analizado como 4 bytes en crudo mientras que otro se guarda en la forma de 16 bytes IPv4-mapped a la que Go normaliza internamente, así que dos IP que se imprimen igual pueden fallar `==`. Usa mejor `ip1.Equal(ip2)`: compara la dirección en sí, sin importar en qué forma de bytes esté guardado cada valor.
+
+**Mi código tomaba `ips[0]` de net.LookupIP y funcionaba en las pruebas, pero les falla a algunos usuarios: ¿qué pasó?**
+Un nombre de host muy a menudo resuelve a más de una dirección (por balanceo de carga, por dual-stack IPv4/IPv6 o por un CDN detrás del nombre), y agarrar la primera a ciegas asume que la red de cada usuario puede alcanzar esa familia de direcciones en concreto. `net.Dial` ya implementa internamente un fallback al estilo Happy Eyeballs sobre todos los resultados, así que dejar que `Dial` maneje la cadena completa nombre:puerto suele ser más seguro que elegir un índice tú mismo.
+
+**¿Por qué net.ParseIP devuelve nil en lugar de un error cuando el análisis falla?**
+A diferencia de casi todas las demás funciones de análisis de Go, `net.ParseIP` simplemente devuelve `nil` ante una entrada inválida en lugar de un segundo valor de retorno `error`. Eso es fácil de pasar por alto, porque un `net.IP` `nil` impreso con `fmt.Println` solo muestra `<nil>` en la salida del log, nada alarmante: comprueba siempre `if ip == nil` de forma explícita justo después de llamarla.
+
+**¿Por qué no puedo simplemente construir una cadena host:puerto con fmt.Sprintf("%s:%d", host, port)?**
+Porque eso se rompe en el momento en que `host` es una dirección IPv6. `2001:db8::1` combinado ingenuamente con `:8080` produce `2001:db8::1:8080`, que es ambiguo e imposible de analizar, ya que las direcciones IPv6 usan los dos puntos como su propio separador. `net.JoinHostPort` envuelve automáticamente un host IPv6 entre corchetes (`[2001:db8::1]:8080`), así que úsalo como pareja de `net.SplitHostPort` y nunca armes los dos puntos tú mismo.
+
+**¿Cuál es la diferencia entre net.InterfaceAddrs y net.Interfaces, y cuándo necesito el segundo?**
+`net.InterfaceAddrs()` es la llamada simple: aplana las direcciones de todas las interfaces de red en un solo slice, que es todo lo que necesita el ejemplo de «listar IPs locales» de este capítulo. Usa `net.Interfaces()` cuando necesites saber a *cuál* interfaz física o virtual pertenece una dirección (por ejemplo, elegir una NIC concreta para multicast o escribir código consciente de la VPN), ya que cada `net.Interface` lleva su propio `Name`, MTU y dirección de hardware, y llamas a `.Addrs()` en la que te interese.

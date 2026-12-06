@@ -1,0 +1,220 @@
+---
+id: "[4.12.0]"
+title: "Observabilidad y trazado en redes con Go"
+---
+
+# Observabilidad y trazado en redes con Go
+
+> "Una piloto no vuela por intuición: la cabina está llena de instrumentos que le dicen su altitud, su velocidad y su combustible antes de que algo salga mal. Un servicio de red en producción sin observabilidad es una piloto volando a ciegas: puede que esté bien, o puede que esté a segundos de entrar en pérdida, y no tienes forma de saberlo hasta que algo se rompe."
+
+## Por qué los sistemas en red necesitan instrumentos
+
+Un programa de un solo proceso o funciona o se cae con un stack trace que apunta al bug. Un sistema distribuido y en red falla de maneras más raras: un servicio va lento, una dependencia aguas abajo da timeout de forma intermitente, un pool de conexiones se agota solo bajo carga. No puedes enganchar un depurador al tráfico de producción a las 2 de la madrugada, así que necesitas que el sistema te cuente lo que pasó después de los hechos. Eso es la observabilidad, normalmente dividida en tres pilares complementarios:
+
+- **Métricas** — series temporales numéricas: peticiones por segundo, tasa de errores, latencia p99. Baratas de recoger, ideales para paneles y alertas, pero te dicen *que* algo va mal, no *por qué*.
+- **Logs** — eventos discretos con marca de tiempo y contexto. Buenos para «qué pasó exactamente en esta petición», caros de almacenar y buscar a escala.
+- **Trazas** — el camino que recorrió una sola petición por cada servicio y salto de red que tocó, con tiempos para cada paso. Esto es lo que te dice *cuál* de los doce servicios de la cadena de llamadas añadió los 400 ms extra.
+
+La biblioteca estándar de Go te da herramientas reales, de nivel de producción, para las partes de bajo nivel de esto; normalmente solo recurres a una biblioteca de terceros para la capa de recolección y exportación de trazas.
+
+## Logs estructurados con `log/slog`
+
+Desde Go 1.21, la biblioteca estándar incluye `log/slog`, un paquete de logging estructurado. Los logs estructurados (pares clave/valor en lugar de frases formateadas) son lo que hace que los logs se puedan consultar por máquina, y esto reemplaza lo que antes exigía una dependencia de terceros:
+
+```go
+package main
+
+import (
+	"log/slog"
+	"net"
+	"os"
+	"time"
+)
+
+func handleConn(logger *slog.Logger, conn net.Conn) {
+	start := time.Now()
+	defer conn.Close()
+
+	remote := conn.RemoteAddr().String()
+	logger.Info("connection accepted", "remote_addr", remote)
+
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		logger.Error("read failed", "remote_addr", remote, "error", err)
+		return
+	}
+
+	logger.Info("connection handled",
+		"remote_addr", remote,
+		"bytes_read", n,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ln, err := net.Listen("tcp", ":9200")
+	if err != nil {
+		logger.Error("listen failed", "error", err)
+		os.Exit(1)
+	}
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go handleConn(logger, conn)
+	}
+}
+```
+
+Cada llamada lleva campos estructurados (`remote_addr`, `bytes_read`) en lugar de una frase de texto libre, así que un agregador de logs puede filtrar y agregar directamente sobre ellos.
+
+## Observando la capa de red con `httptrace`
+
+El paquete `net/http/httptrace` de la biblioteca estándar te permite engancharte a las fases exactas de una petición HTTP saliente —resolución DNS, establecimiento de la conexión, handshake TLS, primer byte de respuesta— sin tocar ninguna herramienta de terceros. Esto no tiene precio para responder «¿nuestra latencia viene del DNS, de la red o del propio servidor?».
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"net/http/httptrace"
+	"time"
+)
+
+func timedGet(url string) error {
+	var dnsStart, connectStart, tlsStart time.Time
+
+	trace := &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) { dnsStart = time.Now() },
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			fmt.Printf("DNS lookup: %v\n", time.Since(dnsStart))
+		},
+		ConnectStart: func(network, addr string) {
+			connectStart = time.Now()
+		},
+		ConnectDone: func(network, addr string, err error) {
+			fmt.Printf("TCP connect: %v\n", time.Since(connectStart))
+		},
+		TLSHandshakeStart: func() { tlsStart = time.Now() },
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			fmt.Printf("TLS handshake: %v\n", time.Since(tlsStart))
+		},
+	}
+
+	req, err := http.NewRequestWithContext(
+		httptrace.WithClientTrace(context.Background(), trace),
+		http.MethodGet, url, nil,
+	)
+	if err != nil {
+		return err
+	}
+
+	start := time.Now()
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	fmt.Printf("Total: %v (status %d)\n", time.Since(start), resp.StatusCode)
+	return nil
+}
+```
+
+Los hooks de `ClientTrace` se llaman de forma síncrona a medida que avanza la petición, así que los tiempos de arriba son exactos: sin sondeo, sin adivinar.
+
+## Trazado distribuido con OpenTelemetry
+
+`httptrace` explica un salto. Un sistema real tiene muchos saltos, y puede que una petición lenta lo sea por el cuarto servicio de la cadena y no por el primero. El trazado distribuido resuelve esto adjuntando un **trace ID** compartido a una petición cuando entra en el sistema y propagándolo por cada llamada aguas abajo, de modo que los logs y spans de cada servicio se puedan coser de nuevo en una sola línea de tiempo.
+
+OpenTelemetry (`go.opentelemetry.io/otel`) es el estándar real y neutral respecto a proveedores para esto en Go hoy en día. La idea central: envuelve unidades de trabajo en **spans** y deja que el contexto de propagación lleve el trace ID a través de las fronteras de red automáticamente.
+
+```go
+package main
+
+import (
+	"context"
+	"net"
+
+	"go.opentelemetry.io/otel"
+)
+
+var tracer = otel.Tracer("network-service")
+
+func dialWithTracing(ctx context.Context, addr string) (net.Conn, error) {
+	ctx, span := tracer.Start(ctx, "tcp.dial")
+	defer span.End()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
+	return conn, nil
+}
+```
+
+Cada par `span.Start`/`span.End` registra cuánto tardó esa operación concreta y lo adjunta a la traza que la envuelve; un exportador (Jaeger, Zipkin o un colector OTLP) envía los spans completados a algún lugar donde puedas visualizar la petición entera como una línea de tiempo, salto a salto.
+
+<Axiom>Una traza sin un ID propagado no es más que un log inusualmente detallado. El valor del trazado viene por completo de que el contexto se propague a través de fronteras de procesos y de red.</Axiom>
+
+## Métricas ligeras con `expvar`
+
+No todos los servicios necesitan una pila completa de métricas. El paquete `expvar` de la biblioteca estándar expone contadores y medidores por HTTP como JSON, con casi cero configuración: útil para paneles internos rápidos o para depurar sin traerte las bibliotecas cliente de Prometheus:
+
+```go
+package main
+
+import (
+	"expvar"
+	"net/http"
+)
+
+var (
+	activeConns  = expvar.NewInt("active_connections")
+	totalBytesRx = expvar.NewInt("total_bytes_received")
+)
+
+func main() {
+	// expvar registers its handler on the default mux at
+	// /debug/vars automatically.
+	http.ListenAndServe(":6060", nil)
+}
+```
+
+Visitar `/debug/vars` devuelve un objeto JSON con cada variable registrada: simple, sin dependencias y a menudo suficiente para un servicio pequeño.
+
+## Juntando todo
+
+Un servicio de red en Go bien observado normalmente combina las cuatro técnicas: `slog` para eventos estructurados, `httptrace` para diagnosticar la latencia de las llamadas salientes, spans de OpenTelemetry para la foto distribuida de extremo a extremo, y `expvar` o un cliente de Prometheus para paneles y alertas. Ninguna reemplaza a las demás: las métricas te dicen que algo va mal, las trazas te dicen dónde y los logs te dicen exactamente qué pasó en la petición que importaba.
+
+## Preguntas frecuentes
+
+**¿Necesito OpenTelemetry si ya tengo `httptrace` y `slog` montados?**
+Depende de cuántos servicios toque una petición. `httptrace` es magnífico explicando un salto (¿esta llamada HTTP concreta fue lenta por DNS, por la conexión TCP o por TLS?), pero no tiene ni idea de lo que pasó cuatro servicios más abajo. Si tu petición lenta puede serlo por el cuarto servicio de una cadena en vez de por el primero, ese es exactamente el hueco que el trace ID propagado de OpenTelemetry está hecho para cerrar; `slog` y `httptrace` siguen importando, solo que responden una pregunta más estrecha.
+
+**¿Por qué importa más `ClientTrace` que simplemente medir toda la petición con `time.Since`?**
+Porque una sola duración de extremo a extremo te dice *que* algo fue lento, pero no *en qué fase*. La resolución DNS, el handshake TCP, la negociación TLS y el tiempo de respuesta real del servidor son cuatro problemas diferentes con cuatro soluciones diferentes, y los hooks de `httptrace` se disparan de forma síncrona en cada límite de fase, así que obtienes números exactos para cada una en lugar de un total a bulto sobre el que hacer conjeturas.
+
+**¿Es un trace ID por sí solo suficiente para llamar a algo «trazado distribuido»?**
+No, y este capítulo lo dice sin rodeos: una traza sin un ID propagado no es más que un log inusualmente detallado. El valor solo aparece cuando ese ID cruza fronteras de proceso y de red, dejando que los spans registrados por servicios completamente distintos se cosan de nuevo en una sola línea de tiempo. Generar un request ID que muere en el borde de tu servicio te da mejores logs, no trazado.
+
+**¿Cuándo es `expvar` la elección correcta en lugar de recurrir a las bibliotecas cliente de Prometheus?**
+Cuando el servicio es lo bastante pequeño como para que un pipeline completo de métricas sea más configuración de la que el problema merece. `expvar` no necesita dependencias ni configuración: registrar un contador con `expvar.NewInt` y servir `/debug/vars` suele ser suficiente para un servicio interno o una sesión de depuración. En cuanto necesites histogramas, etiquetas o retención a largo plazo en toda una flota, esa es la señal para pasar a una pila de métricas de verdad.
+
+**¿Cuál de métricas, logs y trazas debería añadir primero a un servicio existente que no tiene ninguna?**
+Empieza por logs estructurados con `slog`: son los más baratos de añadir después y hacen que «qué pasó en esta petición» tenga respuesta de inmediato. Las métricas vienen luego porque son lo que te dice *que* algo va mal a las 2 de la madrugada antes de que vayas a buscarlo; el trazado es lo más valioso para sistemas con varios servicios, pero también lo más trabajoso de cablear, ya que exige propagación por cada salto, no solo instrumentación en uno.
+
+## Puntos clave
+
+- Métricas, logs y trazas son complementarios, no intercambiables: cada uno responde a una pregunta distinta.
+- `log/slog` (biblioteca estándar, Go 1.21+) te da logging estructurado y consultable por máquina sin dependencias.
+- `net/http/httptrace` expone tiempos exactos para las fases de DNS, conexión y TLS de una sola petición HTTP.
+- OpenTelemetry propaga un trace ID por los saltos de red para que una petición que pasa por varios servicios se pueda reconstruir como una sola línea de tiempo.
+- `expvar` es una forma real y sin dependencias de exponer contadores simples para servicios pequeños que no necesitan una pila completa de métricas.

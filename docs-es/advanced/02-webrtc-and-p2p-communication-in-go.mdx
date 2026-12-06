@@ -1,0 +1,153 @@
+---
+id: "[4.2.0]"
+title: "WebRTC y comunicación P2P en Go"
+---
+
+# WebRTC y comunicación P2P en Go
+
+> "Dos personas quieren hablar directamente, pero ninguna conoce la dirección de la otra. Así que ambas llaman primero a un amigo en común, que las presenta y les pasa los datos de contacto, y después se retira por completo de la conversación. A partir de ahí, las dos hablan directamente, sin ningún intermediario que retransmita cada palabra. Ese amigo en común es un servidor de señalización. La conversación directa que viene después es WebRTC."
+
+WebRTC (Web Real-Time Communication) se conoce sobre todo como "lo que hace que las videollamadas funcionen en un navegador sin plugins", pero en esencia es un framework de propósito general para establecer una conexión directa y de baja latencia entre dos peers -- audio, video o datos arbitrarios -- incluso cuando ambos peers están detrás de NAT y no tienen una dirección IP pública. Ya conociste NAT traversal, STUN y TURN en el capítulo de P2P anterior de este libro; WebRTC es donde esa teoría se convierte en una pila de protocolos concreta y estandarizada que puedes manejar desde Go.
+
+## Las piezas de una conexión WebRTC
+
+Un `PeerConnection` es el objeto central en cada lado. Hacer que dos de ellos hablen entre sí implica un handshake que nunca toca la ruta de medios en sí:
+
+- **Señalización**: el intercambio fuera de banda de metadatos de conexión (ofertas, respuestas y candidatos ICE) entre peers. WebRTC deliberadamente no define este transporte -- puedes usar WebSockets, polling HTTP o cualquier otra cosa. Es el "amigo en común" de la analogía.
+- **SDP (Session Description Protocol)**: un formato de texto que describe lo que un peer quiere enviar y recibir -- códecs, tipos de medios, parámetros de red. El peer que inicia crea una **oferta**, el otro peer responde con una **respuesta**.
+- **ICE (Interactive Connectivity Establishment)**: el proceso de reunir direcciones candidatas (interfaz local, server-reflexive vía STUN, relay vía TURN) y probar pares de candidatos hasta encontrar una ruta que funcione.
+- **Canales de datos**: una vez conectados, los peers pueden abrir canales de datos respaldados por SCTP que se comportan como flujos de mensajes ordenados o no ordenados, confiables o no confiables -- útil para todo lo que no sea audio/video (estado de juego, trozos de archivo, chat).
+
+## Implementación en Go
+
+Go no incluye una implementación de WebRTC en la biblioteca estándar -- este es territorio claramente de terceros, y la implementación de referencia en el ecosistema Go es [pion/webrtc](https://github.com/pion/webrtc), una biblioteca de Go puro usada en producción por proyectos que necesitan WebRTC sin un navegador ni una dependencia de C++.
+
+Crear una conexión entre peers con un servidor STUN configurado para NAT traversal:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/pion/webrtc/v4"
+)
+
+func main() {
+	config := webrtc.Configuration{
+		ICEServers: []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		},
+	}
+
+	peerConnection, err := webrtc.NewPeerConnection(config)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer peerConnection.Close()
+
+	peerConnection.OnICEConnectionStateChange(func(
+		state webrtc.ICEConnectionState,
+	) {
+		fmt.Println("ICE connection state changed:", state.String())
+	})
+}
+```
+
+Para intercambiar datos en lugar de medios, abre un canal de datos antes de crear la oferta:
+
+```go
+dataChannel, err := peerConnection.CreateDataChannel("chat", nil)
+if err != nil {
+	log.Fatal(err)
+}
+
+dataChannel.OnOpen(func() {
+	fmt.Println("data channel open, sending message")
+	dataChannel.SendText("hello from Go")
+})
+
+dataChannel.OnMessage(func(msg webrtc.DataChannelMessage) {
+	fmt.Printf("received: %s\n", string(msg.Data))
+})
+```
+
+El intercambio de oferta/respuesta en sí necesita un canal de señalización. En una aplicación real esto suele ser un pequeño servidor WebSocket -- del tipo que construiste en el capítulo de WebSockets -- que retransmite blobs JSON entre dos clientes:
+
+```go
+offer, err := peerConnection.CreateOffer(nil)
+if err != nil {
+	log.Fatal(err)
+}
+if err := peerConnection.SetLocalDescription(offer); err != nil {
+	log.Fatal(err)
+}
+
+// Wait for ICE gathering to complete, then send peerConnection.LocalDescription()
+// to the remote peer over your signaling channel (WebSocket, HTTP, anything).
+<-webrtc.GatheringCompletePromise(peerConnection)
+sendOverSignalingChannel(*peerConnection.LocalDescription())
+```
+
+En el lado receptor, el peer remoto llama a `SetRemoteDescription` con la oferta que recibió, genera una respuesta con `CreateAnswer` y la envía de vuelta de la misma forma. Una vez que ambos lados han establecido las descripciones del otro y ICE ha encontrado un par de candidatos que funciona, `OnICEConnectionStateChange` informa `connected` y el canal de datos (o la pista de medios) empieza a fluir directamente entre las dos máquinas.
+
+<DeepDive title="Por qué la señalización no forma parte de WebRTC">El estándar deja deliberadamente indefinido el transporte de señalización porque las necesidades de cada aplicación difieren: una aplicación de videollamadas podría reutilizar la conexión WebSocket de su servidor de chat existente, mientras que un juego podría usar su servicio de matchmaking. WebRTC solo estandariza lo que ocurre *después* de que ambos lados saben cómo alcanzarse.</DeepDive>
+
+## Cuando la conexión directa no es posible
+
+ICE prueba primero los candidatos host (IP directa de LAN o pública), luego los candidatos server-reflexive descubiertos vía STUN (tu IP pública:puerto tal como se ve desde fuera de tu NAT), y finalmente recurre a un relay TURN si ninguna ruta directa funciona -- típicamente porque ambos peers están detrás de NATs simétricos que STUN no puede perforar. Un servidor TURN no es infraestructura opcional para un despliegue serio; sin uno, un porcentaje importante de las conexiones del mundo real (redes móviles, NATs corporativos) simplemente fallará al conectar.
+
+<Warning title="STUN por sí solo no basta en producción">El servidor STUN público de Google usado arriba está bien para pruebas locales, pero los despliegues de WebRTC en producción necesitan su propia infraestructura STUN/TURN (por ejemplo, `coturn`) con autenticación, ya que un relay abierto es a la vez un costo y un vector de abuso.</Warning>
+
+## Dónde encaja esto fuera del navegador
+
+No necesitas un navegador en ninguno de los extremos. Dos procesos Go pueden usar pion/webrtc para establecer entre ellos un canal de datos directo que atraviesa NAT -- útil para herramientas de transferencia de archivos peer-to-peer, aplicaciones descentralizadas o cualquier sistema donde quieras evitar enrutar tráfico masivo por un servidor central una vez que los dos extremos se han encontrado. El servidor de señalización se mantiene ligero (solo ve mensajes SDP/ICE pequeños), mientras que el payload real viaja por la ruta más corta que la red permite.
+
+## Un servidor de señalización mínimo
+
+Como WebRTC deja la señalización completamente a tu cargo, un pequeño servidor `net/http` que intercambia blobs SDP por ID suele ser todo lo que una demo necesita -- sin infraestructura WebSocket dedicada para un handshake simple entre dos partes:
+
+```go
+type sessionStore struct {
+	mu      sync.Mutex
+	offers  map[string]webrtc.SessionDescription
+	answers map[string]webrtc.SessionDescription
+}
+
+func (s *sessionStore) postOffer(w http.ResponseWriter, r *http.Request) {
+	var offer webrtc.SessionDescription
+	json.NewDecoder(r.Body).Decode(&offer)
+
+	s.mu.Lock()
+	s.offers[r.URL.Query().Get("session")] = offer
+	s.mu.Unlock()
+}
+```
+
+El otro peer consulta (o recibe una notificación por su propio canal) esa oferta, genera una respuesta localmente y la publica de vuelta en un endpoint `/answer` correspondiente. Una vez que ambas descripciones se intercambian de esta forma, el servidor de señalización ha cumplido toda su labor -- todo a partir de ahí es negociación ICE y luego una ruta directa peer-to-peer.
+
+## Preguntas frecuentes
+
+**¿Por qué no puedo simplemente omitir el servidor de señalización y conectar dos peers directamente?**
+Porque al principio ningún peer tiene forma de alcanzar al otro -- puede que ni siquiera tengan IP pública, y mucho menos conozcan la dirección o el puerto del otro. El servidor de señalización es el "amigo en común" de la analogía inicial del capítulo: existe puramente para llevar la oferta, la respuesta y los candidatos ICE de un lado a otro, y una vez que termina ese handshake, se retira y los peers hablan directamente.
+
+**Mi callback `OnICEConnectionStateChange` nunca informa `connected` -- ¿qué está fallando?**
+La causa más común es que ambos peers estén detrás de NATs simétricos que STUN no puede perforar -- en ese caso ICE necesita un relay TURN como respaldo, y si solo configuraste un servidor STUN (como el público de Google usado en el ejemplo de este capítulo), la conexión simplemente no tiene adónde ir. Revisa también que ambos lados hayan intercambiado realmente su SDP por tu canal de señalización; una llamada `SetRemoteDescription` ausente o desactualizada dejará a ICE sin nada que negociar.
+
+**¿Está bien usar el servidor público `stun:stun.l.google.com:19302` en mi aplicación desplegada?**
+Solo para pruebas locales, como señala directamente el recuadro de advertencia de este capítulo. Un despliegue real necesita su propia infraestructura STUN/TURN, como `coturn`, con autenticación adecuada -- un relay abierto que no controlas es a la vez un riesgo de costo y un vector de abuso en cuanto extraños empiezan a enrutar tráfico por él.
+
+**¿Necesito un navegador para que algo de esto funcione?**
+No. Todo lo demostrado aquí corre como dos procesos Go normales usando pion/webrtc, sin navegador en ninguno de los extremos -- útil para herramientas de transferencia de archivos peer-to-peer o cualquier sistema que quiera evitar enrutar tráfico masivo por un servidor central. WebRTC es un framework general para conexiones directas entre peers; el caso de uso de videollamadas en el navegador es solo su aplicación más famosa.
+
+**¿Cómo se relaciona esto con el material de NAT traversal manual y STUN/TURN del capítulo de P2P anterior?**
+Este capítulo es donde esa teoría deja de ser abstracta: `OnICECandidate` se dispara por cada dirección candidata que ICE descubre, exactamente el tipo de candidatos host/server-reflexive/relayed descritos antes. La diferencia es que ya no implementas el algoritmo de hole punching a mano -- pion/webrtc ejecuta toda la máquina de estados ICE por ti, y tu trabajo se reduce a retransmitir mensajes de handshake por el canal de señalización que elijas.
+
+## Puntos clave
+
+- WebRTC establece una conexión directa y de baja latencia entre peers -- audio, video o datos -- incluso a través de NAT, una vez que un canal de señalización transporta la oferta, la respuesta y los candidatos ICE.
+- La señalización queda deliberadamente sin definir en el estándar; un pequeño servidor WebSocket o HTTP que intercambie blobs SDP suele ser todo lo necesario.
+- ICE prueba candidatos directos, luego los descubiertos por STUN y luego los relayados por TURN, en ese orden, y `OnICEConnectionStateChange` informa cuando se encuentra una ruta que funciona.
+- `pion/webrtc` ejecuta toda la máquina de estados ICE por ti -- tu trabajo se reduce a retransmitir mensajes de handshake, no a implementar NAT traversal a mano.
+- El servidor STUN público de Google solo sirve para pruebas locales; los despliegues en producción necesitan su propia infraestructura STUN/TURN con autenticación.

@@ -1,0 +1,121 @@
+---
+id: "[5.15.0]"
+title: "Segmentación de red y microsegmentación"
+---
+
+# Segmentación de red y microsegmentación
+
+> "Un barco no se construye como un casco abierto: se divide en compartimentos estancos, de modo que un solo pinchazo inunda una sección en lugar de hundir todo el buque. La segmentación de red es la misma idea, aplicada al compromiso en lugar del agua de mar."
+
+---
+
+## Limitar el radio de impacto
+
+El capítulo 5.14 introdujo la confianza cero como una filosofía de política: nunca confiar en una conexión solo por dónde se origina. **La segmentación** es la herramienta estructural que hace práctica la aplicación de esa política: dividir una red en zonas más pequeñas con fronteras controladas entre ellas, de modo que un compromiso en una zona no conceda automáticamente acceso a todas las demás.
+
+El beneficio central es la contención. Si un atacante compromete un host, la pregunta que más importa después es: ¿a qué más puede llegar *desde ahí*? Una red plana responde "todo". Una red bien segmentada responde "casi nada", lo que limita directamente el alcance de la respuesta a incidentes descrita en el capítulo 5.9.
+
+---
+
+## Segmentación tradicional
+
+La segmentación de red clásica funciona en la capa de red, con herramientas que son anteriores a la arquitectura de confianza cero, y que todavía conviven con ella:
+
+- **VLANs (LANs virtuales)** separan dominios de broadcast a nivel de switch, y se usan comúnmente para aislar, por ejemplo, el Wi-Fi de invitados del tráfico corporativo interno incluso cuando comparten switches físicos.
+- **Subnetting** divide el espacio de direcciones IP en rangos más pequeños, a menudo alineados con las VLANs, de modo que el enrutamiento y las reglas de firewall se puedan aplicar por rango.
+- **Firewalls entre zonas** aplican qué protocolos y puertos pueden cruzar la frontera de un segmento: una subred de base de datos podría aceptar conexiones solo desde una subred de aplicaciones, exactamente en el puerto de la base de datos, y desde ningún otro lugar.
+- **DMZs (zonas desmilitarizadas)** colocan los servicios expuestos a internet en su propio segmento, aislados tanto de la internet pública como de la red totalmente interna, de modo que un servidor público comprometido no tenga un camino directo hacia dentro.
+
+Este modelo agrupa clases enteras de máquinas, como "la capa web" o "la capa de base de datos", y controla el tráfico entre esos grupos.
+
+---
+
+## Microsegmentación: hasta la carga de trabajo
+
+**La microsegmentación** lleva la misma idea mucho más lejos: en lugar de políticas entre zonas amplias, las políticas se definen por carga de trabajo, o incluso por conexión de servicio a servicio, a menudo con independencia de la topología de red física. Dos máquinas virtuales en exactamente la misma subred pueden seguir impedidas de hablarse por completo, si no hay una razón legítima para que lo hagan.
+
+Esto se implementa normalmente mediante:
+
+- **Firewalls a nivel de host** que aplican reglas por máquina en lugar de depender únicamente de un dispositivo de red aguas arriba.
+- **Políticas de redes definidas por software (SDN)** que viajan con una carga de trabajo sin importar en qué host físico o subred se programe; algo esencial en entornos dinámicos orquestados por contenedores donde las direcciones IP no son identificadores estables.
+- **Sidecars de service mesh**, comunes en entornos Kubernetes, que aplican autorización y cifrado por servicio (a menudo mediante TLS mutuo, lo que conecta directamente con los capítulos 5.11 y 5.14) a nivel de llamadas individuales entre servicios en lugar de segmentos de red.
+
+La diferencia práctica con la segmentación tradicional: una regla de firewall tradicional podría decir "la capa de aplicaciones puede llegar a la capa de base de datos en el puerto 5432". Una política de microsegmentación dice "*este servicio en concreto* puede llegar a *este servicio de base de datos en concreto*, y no puede alcanzar absolutamente nada más de la capa de base de datos": un modelo de confianza mucho más ajustado, basado en cada relación.
+
+---
+
+## Modelar una política de segmentación en Go
+
+La idea de fondo (una lista de permitidos explícita de qué servicio puede hablar con cuál) es lo bastante simple para esbozarla directamente, y refleja lo que un motor de políticas real evalúa en cada intento de conexión:
+
+```go
+package main
+
+import "fmt"
+
+// policy maps a source service to the set of destination services
+// it is explicitly permitted to reach. Anything not listed is denied
+// by default — the "fail closed" habit from Chapter 5.1.
+var policy = map[string][]string{
+	"web-frontend":   {"auth-service", "api-gateway"},
+	"api-gateway":    {"orders-service", "inventory-service"},
+	"orders-service": {"orders-db"},
+}
+
+func allowed(source, destination string) bool {
+	for _, dest := range policy[source] {
+		if dest == destination {
+			return true
+		}
+	}
+	return false
+}
+
+func main() {
+	attempts := []struct{ Source, Destination string }{
+		{"web-frontend", "orders-db"},    // denied: no direct path
+		{"orders-service", "orders-db"},  // should be allowed
+		{"web-frontend", "auth-service"}, // should be allowed
+	}
+
+	for _, a := range attempts {
+		fmt.Printf("%s -> %s: allowed=%v\n",
+			a.Source, a.Destination, allowed(a.Source, a.Destination))
+	}
+}
+```
+
+Fíjate en que `web-frontend` no puede llegar directamente a `orders-db` aunque sí pueda llegar a servicios que con el tiempo lo hacen: exactamente el tipo de contención que limita hasta dónde puede pivotar un único servicio comprometido, ya que un punto de aplicación de políticas real (capítulo 5.14) bloquearía ese intento de conexión por completo en lugar de dejar que un frontend comprometido sondee directamente la capa de base de datos.
+
+---
+
+## Segmentación y rendimiento
+
+La segmentación no es gratis: cada frontera adicional es un lugar donde una conexión legítima puede configurarse mal o bloquearse por accidente, y una segmentación demasiado rígida puede frenar cambios de arquitectura legítimos si las políticas no se mantienen sincronizadas con la forma en que los servicios evolucionan de verdad. La respuesta práctica a la que convergen la mayoría de los entornos maduros es **la política como código**: reglas de segmentación definidas de forma declarativa, versionadas y desplegadas junto a los servicios que gobiernan, en lugar de reglas de firewall mantenidas a mano que se desincronizan de la realidad.
+
+<Axiom>Una red plana está a un incidente de distancia de un compromiso total. Una bien segmentada convierte ese mismo incidente en un suceso contenido y superable: la diferencia es enteramente arquitectónica, y se decide mucho antes de que ocurra el incidente.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**¿La microsegmentación no es solo VLANs con pasos extra?**
+Parece eso de lejos, pero la granularidad es lo importante. Una VLAN agrupa una clase entera de máquinas y deja que el firewall razone sobre el grupo; la microsegmentación razona sobre una única relación servicio a servicio, con independencia de en qué subred o host físico esté cada extremo. Por eso sobrevive al incesante cambio de IPs de un entorno orquestado por contenedores, donde un modelo basado en VLANs necesitaría redibujar fronteras constantemente solo para mantener el ritmo.
+
+**Si un servicio se ve comprometido, ¿la segmentación detiene de verdad al atacante o solo lo frena?**
+Ambas cosas, y cuál de ellas depende enteramente de lo ajustada que sea la política. Una regla tradicional de "la capa de aplicaciones puede llegar a la capa de base de datos" frena sobre todo al atacante: sigue teniendo un camino, solo que uno más grueso que abusar. Una política de microsegmentación de verdad, como la lista de permitidos del ejemplo en Go de este capítulo, puede detener el movimiento lateral de plano: `web-frontend` no tiene ningún camino listado hacia `orders-db`, así que el intento de conexión se rechaza en el punto de aplicación, no se registra y se permite igual.
+
+**¿Por qué la política de ejemplo deniega por defecto en lugar de listar lo que está prohibido?**
+Porque una lista de denegación tiene que anticipar todos los caminos malos de antemano, y los atacantes son buenos encontrando el que a nadie se le ocurrió anotar. Una lista de permitidos solo tiene que acertar con los caminos legítimos, y todo lo demás (incluido un camino que nadie imaginó todavía) se rechaza automáticamente. Es el mismo hábito de "fallar cerrado" que introdujo el capítulo 5.1, aplicado ahora en la capa de segmentación en lugar de la de reglas de firewall.
+
+**Segmentamos agresivamente y ahora los despliegues legítimos no dejan de romperse. ¿Qué salió mal?**
+Casi siempre es la deriva de políticas: las reglas de segmentación se escribieron a mano para la arquitectura tal como era el día uno, y los servicios evolucionaron sin que nadie actualizara las reglas a la par. Es exactamente por esto que el capítulo apunta a la política como código: reglas de segmentación declarativas y versionadas, desplegadas en el mismo pipeline que los servicios que gobiernan, de modo que una nueva dependencia entre servicios aparezca como un diff revisable en lugar de como una caída misteriosa.
+
+**¿Cómo se relaciona la segmentación con el capítulo de confianza cero que vino antes?**
+La confianza cero es la filosofía (no conceder confianza basándose solo en la ubicación de red) y la segmentación es la herramienta estructural que hace práctica su aplicación. No puedes evaluar "¿debería permitirse esta conexión en concreto?" en cada petición si la red misma es plana y todo host ya puede alcanzar a cualquier otro; la segmentación es lo que le da al motor de políticas de la confianza cero fronteras reales que aplicar.
+
+---
+
+## Cierre del primer arco de la parte 3
+
+Los capítulos del 5.1 al 5.15 han pasado de los fundamentos a las herramientas prácticas en Go y después a los principios arquitectónicos (confianza cero y segmentación) que dan forma a cómo se construyen y se operan realmente las redes seguras. Los capítulos que vienen profundizan en la detección, la respuesta a escala y las disciplinas ofensivas y defensivas que se apoyan en todo lo visto aquí.

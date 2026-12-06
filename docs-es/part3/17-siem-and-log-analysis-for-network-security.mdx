@@ -1,0 +1,138 @@
+---
+id: "[5.17.0]"
+title: "SIEM y análisis de logs para la seguridad de red"
+---
+
+# SIEM y análisis de logs para la seguridad de red
+
+> Un solo log del firewall te dice que se bloqueó una conexión. Un solo log del servidor te dice que un inicio de sesión tuvo éxito. Ninguno de los dos te dice que hubo una brecha. Pon ambos en la misma habitación, correlaciónalos por tiempo e identidad, y la historia se escribe sola. Esa habitación de correlación es para lo que sirve un SIEM.
+
+---
+
+## Qué hace realmente un SIEM
+
+**SIEM** significa Security Information and Event Management, y el nombre describe dos trabajos que solían ser productos separados. La gestión de la *información* de seguridad es la recolección, normalización y almacenamiento a largo plazo de los datos de logs. La gestión de *eventos* de seguridad es la capa de correlación y alertas en tiempo real que va encima. Las plataformas modernas (Splunk, Elastic Security, Microsoft Sentinel y stacks de código abierto construidos sobre el stack de Elastic o Wazuh) fusionan ambas cosas en un solo pipeline:
+
+1. **Recolección** - agentes, reenviadores syslog e integraciones de API extraen logs de firewalls, routers, sensores IDS/IPS, resolvedores DNS, sistemas de autenticación, endpoints y registros de auditoría de la nube.
+2. **Normalización** - formatos de log radicalmente distintos se parsean a un esquema común (timestamp, origen, destino, usuario, acción, resultado) para que una consulta pueda abarcar todas las fuentes a la vez.
+3. **Correlación** - reglas o modelos unen eventos discretos entre fuentes y tiempo, convirtiendo "inicio de sesión fallido" más "conexión saliente inusual" más "nueva tarea programada" en un único incidente marcado en lugar de tres elementos de ruido ignorables.
+4. **Alertas y respuesta** - las coincidencias disparan notificaciones, tickets o playbooks automatizados (lo que se solapa en gran medida con las técnicas de automatización que se cubren más adelante en esta parte).
+5. **Retención y búsqueda** - los logs se conservan durante una ventana dictada por el cumplimiento normativo (a menudo de 90 días a un año o más) para que los analistas puedan cazar retrospectivamente cuando se conoce un nuevo indicador de compromiso.
+
+---
+
+## Por qué la correlación supera la alerta de fuente única
+
+Cualquier herramienta de seguridad individual solo ve su propia porción del entorno. Un firewall ve conexiones; no sabe qué cuenta de usuario las inició. Un proveedor de identidad ve inicios de sesión; no sabe qué hizo esa sesión en la red después. Toda la propuesta de valor de un SIEM es coser estos fragmentos en una línea de tiempo para una entidad - un usuario, un host, una IP - a través de cada sistema que la tocó.
+
+Esto también explica por qué la normalización de logs importa tanto en la práctica. Si tu firewall registra timestamps en UTC y tus logs de eventos de Windows están en hora local, o una fuente llama al campo `src_ip` y otra lo llama `source_address`, la correlación se rompe en silencio. La mayor parte del esfuerzo de ingeniería poco glamoroso que implica operar un SIEM se dedica a mantener cada fuente mapeada al mismo esquema.
+
+<DeepDive title="Fuentes de log que vale la pena priorizar">Si solo puedes incorporar un puñado de fuentes de log al principio, los eventos de autenticación (inicios de sesión exitosos y fallidos, escalada de privilegios, creación de cuentas nuevas), los logs de consultas DNS (el malware y los canales C2 dependen en gran medida del DNS), los logs de firewall/flujo (quién habló con quién, cuántos datos, con qué frecuencia) y los logs de procesos/línea de comandos de endpoints suelen dar la mejor relación señal-esfuerzo. La visibilidad de capa de red sin contexto de identidad, o los logs de identidad sin contexto de red, dejan ambos puntos ciegos peligrosos.</DeepDive>
+
+---
+
+## Reglas de correlación y casos de uso
+
+Una forma útil de pensar en las reglas de un SIEM es como la intuición del analista codificada. Algunos ejemplos clásicos:
+
+- **Viaje imposible**: la misma cuenta de usuario se autentica desde dos ubicaciones geográficamente distantes dentro de una ventana de tiempo demasiado corta para un viaje real.
+- **Fuerza bruta seguida de éxito**: muchos inicios de sesión fallidos desde una fuente, seguidos de uno exitoso, especialmente contra una cuenta privilegiada.
+- **Beaconing**: un host hace conexiones salientes a la misma dirección externa a intervalos sospechosamente regulares - un fuerte indicador de malware llamando a casa (se cubre con más profundidad en el capítulo de malware).
+- **Data staging**: un host que normalmente nunca toca grandes recursos compartidos de archivos de repente lee un gran volumen de datos poco antes de una transferencia saliente inusual.
+
+Ninguna de estas reglas por sí sola prueba un compromiso; cada una es una hipótesis que vale la pena investigar. Ajustar un SIEM es en gran medida el trabajo continuo de calibrar umbrales para que estas reglas detecten incidentes reales sin enterrar a los analistas en falsos positivos - el mismo problema de fatiga de alertas que se presentó en el capítulo de IDS/IPS, solo que a mayor escala y abarcando todo el entorno.
+
+---
+
+## Un pipeline mínimo de normalización en Go
+
+La mayor parte de lo que hace la capa de ingesta de un SIEM, en esencia, es tomar texto heterogéneo y convertirlo en eventos estructurados y comparables. Un pequeño programa en Go ilustra la idea: parsear líneas de log con formato libre y normalizarlas a una forma de evento JSON común.
+
+```go
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// NormalizedEvent is the common schema every log source gets mapped into,
+// regardless of its original format.
+type NormalizedEvent struct {
+	Timestamp time.Time `json:"timestamp"`
+	Source    string    `json:"source"`
+	SourceIP  string    `json:"source_ip"`
+	Action    string    `json:"action"`
+	Outcome   string    `json:"outcome"`
+}
+
+var firewallLine = regexp.MustCompile(`^(\S+ \S+) BLOCK src=(\S+)`)
+
+func normalizeFirewallLog(line string) (NormalizedEvent, bool) {
+	m := firewallLine.FindStringSubmatch(line)
+	if m == nil {
+		return NormalizedEvent{}, false
+	}
+	ts, err := time.Parse("2006-01-02 15:04:05", m[1])
+	if err != nil {
+		return NormalizedEvent{}, false
+	}
+	return NormalizedEvent{
+		Timestamp: ts,
+		Source:    "firewall",
+		SourceIP:  m[2],
+		Action:    "connection_blocked",
+		Outcome:   "denied",
+	}, true
+}
+
+func main() {
+	raw := strings.NewReader(
+		`2024-03-01 08:15:03 BLOCK src=203.0.113.55 dst=10.0.0.4:22
+not a log line we understand
+2024-03-01 08:15:07 BLOCK src=203.0.113.55 dst=10.0.0.5:22
+`)
+
+	scanner := bufio.NewScanner(raw)
+	for scanner.Scan() {
+		if event, ok := normalizeFirewallLog(scanner.Text()); ok {
+			payload, _ := json.Marshal(event)
+			fmt.Println(string(payload))
+		}
+	}
+}
+```
+
+El formato de log real de cada proveedor es más desordenado que este ejemplo, pero la forma del problema nunca cambia: parsear, extraer los campos que importan, descartar o poner en cuarentena lo que falla al parsear y emitir una estructura consistente hacia abajo. Una vez que cada fuente habla el mismo esquema JSON, escribir una regla de correlación - "el mismo `source_ip` bloqueado más de tres veces en sesenta segundos" - se convierte en una consulta directa en lugar de una pesadilla entre formatos.
+
+---
+
+## Preguntas frecuentes
+
+**Ya tenemos un firewall y un IDS con sus propias alertas. ¿Por qué seguimos necesitando un SIEM encima de ellos?**
+Porque cada una de esas herramientas solo narra su propia porción de la historia. El firewall puede decirte que se bloqueó una conexión, y el proveedor de identidad puede decirte que ocurrió un inicio de sesión, pero ninguno sabe del evento del otro, y mucho menos que pertenecen al mismo incidente. Toda la razón de existir de un SIEM es coser esos fragmentos separados en una sola línea de tiempo para un usuario, host o dirección dados.
+
+**Nuestras reglas de correlación no paran de dispararse con cosas que resultan ser inofensivas. ¿Está roto el SIEM?**
+No, ese es el costo normal del enfoque, no un mal funcionamiento. Cada regla de este capítulo - viaje imposible, fuerza bruta y luego éxito, beaconing, data staging - es una hipótesis, no una prueba de compromiso, y calibrar umbrales contra tráfico real para reducir falsos positivos sin perder incidentes reales es trabajo continuo, el mismo problema de fatiga de alertas que planteó el capítulo de IDS/IPS, solo que repartido por todo el entorno en lugar de un solo sensor.
+
+**Si al principio solo podemos incorporar unas pocas fuentes de log, ¿importa cuáles elegimos?**
+Importa enormemente. Los logs de autenticación, los logs de consultas DNS, los logs de firewall/flujo y los logs de procesos de endpoints dan la mejor señal con el menor esfuerzo de incorporación, porque la visibilidad de red sin contexto de identidad y los logs de identidad sin contexto de red dejan cada uno un punto ciego que el otro cubre. Empezar con esos cuatro cubre rutas de ataque mucho más realistas que incorporar diez fuentes oscuras contra las que nadie correlaciona nada.
+
+**¿Por qué el ejemplo en Go se molesta en normalizar líneas de log a JSON en lugar de simplemente buscar en el texto crudo?**
+Porque la correlación solo funciona cuando cada fuente habla el mismo esquema. Si el firewall registra timestamps en UTC y otra fuente usa hora local, o una llama a un campo `src_ip` y otra lo llama `source_address`, una consulta que intenta abarcar ambas se rompe en silencio. El paso de normalización - parsear con regex, extraer los campos que importan, descartar lo que falla - es lo que convierte "el mismo source_ip bloqueado tres veces en sesenta segundos" de una pesadilla entre formatos en una consulta simple.
+
+**¿Cómo se conecta la detección de beaconing de aquí con el capítulo de malware que sigue?**
+Un SIEM nota el beaconing como un patrón - la misma dirección externa contactada a intervalos sospechosamente regulares - sin saber necesariamente qué lo causa. El capítulo de análisis de malware retoma exactamente donde ese patrón se queda, indagando en cómo se ve realmente en el cable el tráfico de comando y control de una pieza de malware, para que el indicador que marca un SIEM se convierta en algo que puedes identificar positivamente en lugar de solo sospechar.
+
+---
+
+## Resumen
+
+- El valor de un SIEM viene de la correlación entre fuentes, no de ningún log aislado.
+- La normalización es el paso poco glamoroso pero esencial que hace posible la correlación.
+- Prioriza primero los logs de identidad, DNS, flujo de red y endpoints - cubren los patrones de ataque más comunes con el menor esfuerzo de incorporación.
+- Calibrar las reglas de correlación contra tráfico real es un proceso continuo, no una tarea de configuración única.

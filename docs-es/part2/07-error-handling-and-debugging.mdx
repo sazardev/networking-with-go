@@ -1,0 +1,353 @@
+---
+id: "[3.7.0]"
+title: "Manejo de errores y depuración: conceptos e implementación en Go"
+---
+
+# Manejo de errores y depuración: conceptos e implementación en Go
+
+> "¡Imagina que eres un detective en el mundo digital: los errores son tus pistas, y Go te da la lupa y el cuaderno para resolver cada misterio!"
+
+---
+
+## Por qué importa el manejo de errores en redes
+
+Las redes son impredecibles: los cables se desconectan, los servidores se caen, los paquetes desaparecen. Un buen manejo de errores es tu red de seguridad: evita que tu aplicación se caiga y te ayuda a entender qué salió mal.
+
+- **Analogía:** Los errores son como los atascos de tráfico. No puedes evitarlos, ¡pero puedes cambiar de ruta y seguir avanzando!
+- **La filosofía de Go:** Maneja los errores pronto, de forma explícita y con elegancia. Sin excepciones, solo comprobaciones claras.
+
+---
+
+## ¿Por qué es tan peculiar el manejo de errores en Go?
+
+- **Sin excepciones:** Go no usa excepciones para manejar errores. En su lugar, los errores son valores, igual que cualquier otra variable.
+- **Carácter explícito:** Cada función que puede fallar devuelve un error como último valor de retorno. ¡Tienes que comprobarlo!
+- **Simplicidad:** Esto hace que el manejo de errores sea visible y predecible. Sin sorpresas ocultas.
+- **Go idiomático:** Si ignoras un error, Go te avisará (¡y los Gophers con experiencia fruncirán el ceño!).
+- **¿Por qué?** Los creadores de Go querían evitar la confusión y la imprevisibilidad de las excepciones en sistemas grandes y concurrentes. El manejo explícito de errores hace que el código sea más fácil de leer, mantener y depurar.
+
+<Axiom>Un error que no compruebas es un bug que aún no has conocido: solo está esperando el peor momento posible para aparecer.</Axiom>
+
+**Nota:**
+- El equipo de Go consideró las excepciones, pero tras mucho debate eligió los errores explícitos por claridad y fiabilidad.
+- "No te limites a comprobar los errores, manéjalos con elegancia" es un mantra habitual en Go.
+
+---
+
+## Go en acción: manejo básico de errores (paso a paso)
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+)
+
+func main() {
+	// Try to connect to a port with no server.
+	conn, err := net.Dial("tcp", "localhost:9999")
+	if err != nil {
+		// A dial failure can be a timeout, a refused connection,
+		// or something else entirely. net.Error tells us which.
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			fmt.Println("Timed out connecting:", err) // retry-worthy
+		} else {
+			fmt.Println("Error connecting:", err) // Print the error
+		}
+		return
+	}
+	fmt.Fprintln(conn, "Hello!")
+	conn.Close()
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `net.Dial`: Intenta abrir una conexión TCP.
+  - `err`: Si hay un error (por ejemplo, porque no hay servidor), se captura aquí.
+  - `errors.As(err, &netErr)`: Recorre la cadena de errores buscando un
+    valor que implemente la interfaz `net.Error`, incluso si el
+    error fue envuelto por el camino.
+  - `netErr.Timeout()`: Te dice si el fallo es un timeout
+    (merece la pena reintentar) frente a algo permanente como
+    "conexión rechazada" (reintentar no ayudará).
+  - `fmt.Println`: Informa del error y sale.
+
+<Warning title="Aserción de tipo vs errors.As">Una aserción de tipo directa como `err.(net.Error)` solo funciona si `err` es *exactamente* ese tipo. En el momento en que quien llama la envuelve con `fmt.Errorf("...: %w", err)`, la aserción falla en silencio y vuelves al manejo genérico. `errors.As` desenvuelve la cadena mediante el método `Unwrap() error` del error, así que sigue funcionando sin importar cuántas capas de contexto se hayan añadido por el camino.</Warning>
+
+[Ejercicio: manejo de errores TCP](../../exercises/part2/07-error-handling-tcp/main.go)
+
+---
+
+## Go en acción: mensajes de error personalizados
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+)
+
+func main() {
+	_, err := net.LookupHost("no-such-hostname.example")
+	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			fmt.Printf(
+				"DNS error for %q (not found=%v, timeout=%v)\n",
+				dnsErr.Name, dnsErr.IsNotFound, dnsErr.IsTimeout,
+			)
+		} else {
+			fmt.Printf("Could not resolve host: %v\n", err)
+		}
+	} else {
+		fmt.Println("Host resolved successfully!")
+	}
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `net.LookupHost`: Intenta resolver un nombre de host.
+  - `*net.DNSError`: El tipo concreto de error que devuelve el
+    resolver; lleva campos estructurados (`Name`, `IsNotFound`,
+    `IsTimeout`) en lugar de solo una cadena.
+  - `errors.As`: Extrae ese tipo concreto de la interfaz genérica
+    `error` para que puedas ramificar según *por qué* falló la
+    búsqueda, no solo *que* falló.
+
+[Ejercicio: manejo de errores DNS](../../exercises/part2/07-error-handling-dns/main.go)
+
+---
+
+## Go en acción: envolver y propagar errores
+
+Go 1.13+ introdujo el envoltorio de errores (error wrapping), así que puedes añadir contexto a los errores:
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+)
+
+func connect(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to %s: %w", addr, err)
+	}
+	defer conn.Close()
+	return nil
+}
+
+func main() {
+	err := connect("localhost:9999")
+	if err != nil {
+		fmt.Println("Connection error:", err)
+		if errors.Is(err, net.ErrClosed) {
+			fmt.Println("The connection was closed!")
+		}
+	}
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `fmt.Errorf(...%w...)`: Envuelve el error original con contexto.
+  - `errors.Is`: Comprueba tipos de error específicos.
+
+**¿Por qué envolver en lugar de devolver `err` sin más?** Un `return err`
+pelado pierde *dónde* ocurrió el fallo. `fmt.Errorf("...: %w", err)` añade
+una miga de pan mientras mantiene el error original accesible vía
+`errors.Is`/`errors.As`: cada capa de la pila de llamadas puede añadir la suya,
+así que el mensaje final se lee como un mini stack trace hecho de cadenas corrientes.
+
+<DeepDive title="Errores centinela vs tipos de error personalizados">Go tiene dos patrones habituales para la identidad de errores. Los **errores centinela** son valores a nivel de paquete como `io.EOF` o `net.ErrClosed`, creados una vez con `errors.New` y comparados con `errors.Is`: buenos cuando hay una sola "clase" significativa de fallo. Los **tipos de error personalizados** (un struct que implementa `Error() string`) llevan datos extra, como `*net.DNSError` arriba, y se extraen con `errors.As`. Usa un centinela cuando quien llama solo necesita saber *qué* error ocurrió; usa un tipo cuando además necesita *detalles sobre* él.</DeepDive>
+
+<Warning title="No compares errores envueltos con ==">`err == net.ErrClosed` se rompe en el instante en que ese error es envuelto por `fmt.Errorf("...: %w", err)` en cualquier punto de la cadena, porque envolver produce un valor totalmente nuevo con una identidad distinta. `errors.Is` sigue la cadena de `Unwrap()` y encuentra el centinela debajo de cualquier número de capas de envoltura: prefiérelo siempre frente a `==`.</Warning>
+
+### Go en acción: reintentar con backoff y errores envueltos
+
+Las llamadas de red reales a menudo fallan de forma *transitoria*: reintenta
+un número acotado de veces con una pausa breve, en lugar de rendirte de
+inmediato. Extendamos `connect` a un bucle de reintentos que mantenga
+visible cada intento mediante el envoltorio en lugar de descartarlo:
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"time"
+)
+
+func connect(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to %s: %w", addr, err)
+	}
+	defer conn.Close()
+	return nil
+}
+
+func connectWithRetry(addr string, attempts int) error {
+	var lastErr error
+	for i := 1; i <= attempts; i++ {
+		err := connect(addr)
+		if err == nil {
+			return nil
+		}
+		// Wrap again: each retry adds its own layer of context, so
+		// the final error tells the whole story of every attempt.
+		lastErr = fmt.Errorf("attempt %d/%d: %w", i, attempts, err)
+
+		var netErr net.Error
+		if errors.As(err, &netErr) && !netErr.Timeout() {
+			// Not a timeout (e.g. "connection refused"): retrying
+			// won't fix a server that isn't listening, but a bounded
+			// retry still helps if the server is mid-restart.
+			_ = netErr
+		}
+		time.Sleep(time.Duration(i) * 200 * time.Millisecond)
+	}
+	return lastErr
+}
+
+func main() {
+	err := connectWithRetry("localhost:9999", 3)
+	if err != nil {
+		fmt.Println("Connection error:", err)
+		if errors.Is(err, net.ErrClosed) {
+			fmt.Println("The connection was closed!")
+		}
+	}
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `connectWithRetry`: Llama a `connect` hasta `attempts` veces,
+    esperando un poco más tras cada fallo (`i * 200ms`).
+  - `fmt.Errorf("attempt %d/%d: %w", ...)`: Envuelve de nuevo el error
+    *previamente* envuelto, así que `errors.Is`/`errors.As` siguen viendo
+    hasta el `net.Error` original en el fondo de la cadena.
+  - El bucle siempre devuelve `lastErr` si todo falla: quien llama recibe
+    un error real e inspeccionable, nunca un silencioso "probablemente funcionó".
+
+[Ejercicio: manejo de errores TCP](../../exercises/part2/07-error-handling-tcp/main.go)
+
+---
+
+## Depurar aplicaciones de red en Go
+
+- **Imprime todo:** Usa `fmt.Println` para imprimir variables, errores y flujos de datos.
+- **Paquete log:** Usa `log.Printf` para mensajes más detallados con marcas de tiempo.
+- **panic:** Solo para errores realmente inesperados e irrecuperables (¡nunca para el flujo de control normal!).
+- **Go Playground:** Prueba y depura código en línea.
+- **Delve:** El depurador oficial de Go (`dlv debug`).
+- **net/http/pprof:** Perfilado integrado para cuellos de botella de rendimiento.
+- **Race Detector:** Ejecuta `go run -race` para cazar bugs de concurrencia.
+
+<DeepDive title="Usar las herramientas de verdad">- `dlv debug ./cmd/server` te da puntos de interrupción (`break main.go:42`), inspección de variables (`print err`) y ejecución paso a paso por goroutine (`goroutines`, `goroutine <n>`). - `go tool pprof http://localhost:6060/debug/pprof/profile` (con `net/http/pprof` importado por su efecto secundario) captura un perfil de CPU que puedes explorar con `top` y `web`. - `go run -race .` instrumenta cada acceso a memoria y reporta las goroutines y líneas exactas implicadas en una data race: ejecútalo en CI sobre cualquier cosa que toque estado compartido entre goroutines.</DeepDive>
+
+<DeepDive title="panic/recover entre goroutines">`recover` solo tiene efecto dentro de una función diferida, y solo captura un panic en la *misma goroutine* que se está desenrollando. Si una goroutine lanzada con `go` hace panic y nunca se recupera, ese panic **no** queda contenido: tumba todo el proceso y se lleva por delante a todas las demás goroutines. La solución es poner el par `defer`/`recover` dentro de la propia goroutine: ```go func safeGo(work func()) { go func() { defer func() { if r := recover(); r != nil { log.Printf("recovered from panic: %v", r) } }() work() }() } ``` Reserva `panic` para errores de programación que nunca deberían ocurrir en tiempo de ejecución (un invariante roto, un estado realmente imposible). Nunca lo uses para fallos normales y esperados como "conexión rechazada" o "archivo no encontrado": para eso está exactamente el valor de retorno `error`.</DeepDive>
+
+**Nota:**
+- El Go Playground es un programa Go real ejecutándose en un entorno aislado: útil para pruebas rápidas.
+- Los valores de error de Go son lo bastante ligeros como para devolverlos desde miles de goroutines sin pensarlo dos veces.
+
+---
+
+## Go en acción: logging y depuración
+
+```go
+package main
+
+import (
+	"log"
+	"net"
+)
+
+func main() {
+	ln, err := net.Listen("tcp", ":8081")
+	if err != nil {
+		log.Fatalf("Could not start server: %v", err)
+	}
+	log.Println("Server listening on :8081")
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Printf("Error accepting connection: %v", err)
+			continue
+		}
+		log.Printf("Accepted connection from %v", conn.RemoteAddr())
+		conn.Close()
+	}
+}
+```
+
+[Ejercicio: servidor TCP con logging](../../exercises/part2/07-logging-tcp-server/main.go)
+
+<Warning title="No te tragues el error de Close()">`conn.Close()` arriba ignora su valor de retorno: aceptable en una demo, arriesgado en un servidor real, ya que un `Close()` fallido en una conexión TCP puede significar que las escrituras en buffer nunca llegaron al par. Captúralo: `if cerr := conn.Close(); cerr != nil { log.Printf("close error: %v", cerr) }`. Más en general: nunca dejes que un error *registrado* se trate como *manejado* solo porque ya lo imprimiste. El logging no sustituye a propagar el fallo o actuar sobre él.</Warning>
+
+### Inténtalo tú: construye un dialer resiliente
+
+Combina las ideas de este capítulo en un solo programa:
+
+1. Escribe `dialWithRetry(addr string, attempts int, timeout
+   time.Duration) (net.Conn, error)` usando `net.DialTimeout`.
+2. Envuelve cada intento fallido con `fmt.Errorf("attempt %d: %w", i,
+   err)` para que el error final conserve toda la historia.
+3. Usa `errors.As` para detectar `net.Error`; sigue reintentando solo
+   mientras `Timeout()` sea true, y detente de inmediato ante un error permanente.
+4. Envuelve la llamada en una goroutine al estilo `safeGo` y confirma con
+   `go run -race` que los dialers concurrentes no tienen carreras.
+5. Registra cada intento, pero sigue *devolviendo* el error final: el
+   logging nunca sustituye a propagarlo a quien llama.
+
+Esto es lo que hacen los dialers de producción (drivers de bases de datos, clientes
+HTTP, consumidores de colas de mensajes) cada vez que conectan.
+
+---
+
+## Qué hace Go por debajo
+
+- Cada error en Go es solo un valor de tipo `error` (una interfaz). ¡Puedes crear tus propios tipos de error!
+- El runtime de Go no oculta los errores: si no los compruebas, puedes perderte pistas importantes.
+- Los errores de red pueden ser temporales (por ejemplo, timeouts) o permanentes (por ejemplo, conexión rechazada). Usa `net.Error` para comprobar timeouts y errores temporales.
+- El manejo explícito de errores de Go está diseñado para la fiabilidad en sistemas grandes y concurrentes: sin sorpresas, sin excepciones ocultas.
+- Los tipos de error personalizados pueden implementar `Unwrap() error` para que `errors.Is`/
+  `errors.As` los atraviesen, igual que hace `fmt.Errorf("...: %w", err)`
+  automáticamente.
+- Desde Go 1.20, `errors.Join(err1, err2, ...)` combina varios
+  errores en un solo valor que `errors.Is`/`errors.As` aún pueden
+  inspeccionar individualmente: práctico cuando cerrar varias conexiones
+  falla en más de un sitio a la vez.
+
+<Axiom>En Go, la ruta del error no es la ruta excepcional: es solo otro valor de retorno que estás obligado a mirar.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué `err == net.ErrClosed` a veces falla incluso cuando la conexión realmente se cerró?**
+Porque en el momento en que algo en la cadena de llamadas envuelve ese error con `fmt.Errorf("...: %w", err)`, el valor contra el que comparas con `==` es un envoltorio completamente nuevo, no el centinela original. `errors.Is` existe exactamente para esto: recorre la cadena de `Unwrap()` bajo cualquier número de capas de envoltura, así que sigue coincidiendo por mucho contexto que se haya añadido por el camino. Usa `errors.Is`/`errors.As` por defecto y trata las comparaciones directas con `==` o las aserciones de tipo sobre errores como un bug esperando a ocurrir.
+
+**¿Debería usar un error centinela o un tipo de error personalizado para mi propio paquete?**
+Depende de lo que necesite saber quien llama. Un centinela como `io.EOF` o `net.ErrClosed` basta cuando realmente solo hay una clase significativa de fallo y quien llama solo necesita detectar *que* ocurrió; un tipo struct personalizado, como `*net.DNSError` en el ejemplo de DNS de este capítulo, merece la ceremonia extra cuando quien llama también necesita detalles estructurados sobre *por qué*, como `IsTimeout` o `IsNotFound`.
+
+**Si una goroutine hace panic, ¿lo capturará mi `recover()` diferido en `main`?**
+No, y esto pilla a la gente constantemente: `recover` solo tiene efecto dentro de una función diferida en la *misma* goroutine que se está desenrollando. Un panic en una goroutine lanzada con `go` que nunca se recupera se lleva todo el proceso consigo, así que el par `defer`/`recover` tiene que vivir dentro de esa propia goroutine: mira el helper `safeGo` anterior en este capítulo para el patrón.
+
+**¿Cuándo debería usar `panic` en lugar de simplemente devolver un error?**
+Resérvalo para errores de programación e invariantes rotos que realmente nunca deberían ocurrir en ejecución, no para fallos normales y esperados como "conexión rechazada" o "host no encontrado". Para eso existe exactamente el valor de retorno `error`, y recurrir a `panic` allí solo le quita a quien llama la oportunidad de decidir qué hacer.
+
+**¿Cómo se relaciona reintentar con backoff, como `connectWithRetry`, con context y cancelación del siguiente capítulo?**
+El bucle de reintentos de este capítulo usa un número fijo de intentos y `time.Sleep` para esperar, lo que funciona pero no puede interrumpirse desde fuera una vez que empieza. El capítulo de context se construye sobre este mismo patrón pasando un `context.Context` por el bucle de reintentos para que quien llama pueda cancelarlo antes o acotar toda la operación con un deadline, en lugar de solo confiar en que el número de intentos y las duraciones de espera se eligieron bien.
+
+---

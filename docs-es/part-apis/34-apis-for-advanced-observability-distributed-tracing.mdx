@@ -1,0 +1,196 @@
+---
+id: "[6.34.0]"
+title: "APIs para observabilidad avanzada: trazado distribuido"
+---
+
+# APIs para observabilidad avanzada: trazado distribuido
+
+El capítulo anterior instrumentó bien un solo servicio: logs estructurados, métricas, health checks. Pero una petición a una API moderna rara vez se queda dentro de un solo servicio: pasa por un gateway, llama a tres servicios internos, uno de los cuales consulta una base de datos y otro llama a una API de terceros. Cuando esa petición es lenta, «revisar los logs» significa revisar logs en cuatro o cinco sitios distintos, sin forma obvia de saber siquiera qué líneas de log pertenecen a la misma petición. El trazado distribuido resuelve exactamente este problema, y este capítulo lo construye con OpenTelemetry, el estándar neutral respecto a proveedores que se ha convertido en la elección por defecto para los servicios en Go.
+
+## Qué es realmente una traza
+
+Una traza es un árbol de **spans** (cada span representa una unidad de trabajo: un handler HTTP, una consulta a la base de datos, una llamada saliente) con una hora de inicio, una duración y una relación padre-hijo con otros spans. Todos los spans que pertenecen a una misma petición lógica comparten un único **trace ID**, y así es como un backend de trazado (Jaeger, Tempo o el equivalente alojado de un proveedor) reconstruye la imagen completa: esta petición tocó el gateway, luego el servicio de pedidos, luego la base de datos, en este orden, tardando esto en cada paso.
+
+## Configurar el SDK de OpenTelemetry
+
+`go.opentelemetry.io/otel` es la API neutral respecto a proveedores; un paquete exportador aparte envía los spans recogidos a tu backend de trazado mediante OTLP (OpenTelemetry Protocol):
+
+```go
+package main
+
+import (
+	"context"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+)
+
+func initTracing(
+	ctx context.Context,
+	collectorEndpoint string,
+) (func(context.Context) error, error) {
+	exporter, err := otlptracehttp.New(ctx,
+		otlptracehttp.WithEndpoint(collectorEndpoint))
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := resource.New(ctx, resource.WithAttributes(
+		semconv.ServiceName("orders-api"),
+	))
+	if err != nil {
+		return nil, err
+	}
+
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exporter),
+		sdktrace.WithResource(res),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+
+	return tp.Shutdown, nil
+}
+```
+
+`otel.SetTextMapPropagator(propagation.TraceContext{})` es fácil de omitir y es la línea más importante para el trazado *distribuido* en concreto: configura cómo el contexto de traza se codifica en los headers HTTP salientes y se decodifica de los entrantes, usando el estándar de header `traceparent` de W3C, que es lo que permite que un trace ID sobreviva a un salto de un servicio al siguiente.
+
+## Instrumentar servidores y clientes HTTP
+
+`go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` envuelve ambos lados de una llamada HTTP para que los spans se creen y se propaguen automáticamente, sin escribir a mano la creación de spans en cada handler:
+
+```go
+import "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orders", ordersHandler)
+
+	wrapped := otelhttp.NewHandler(mux, "orders-api")
+	http.ListenAndServe(":8080", wrapped)
+}
+
+var tracedClient = &http.Client{
+	Transport: otelhttp.NewTransport(http.DefaultTransport),
+}
+
+func callInventoryService(ctx context.Context, productID string) error {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+		"http://inventory-service/check/"+productID, nil)
+	// propagates the trace context automatically
+	resp, err := tracedClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+```
+
+`otelhttp.NewHandler` extrae un header `traceparent` entrante (si está presente) y arranca un nuevo span hijo bajo él; `otelhttp.NewTransport` hace lo inverso a la salida, inyectando el contexto de traza del span actual en los headers de la petición saliente. Como ambos lados usan el mismo propagador, una petición que entra por el gateway y acaba llegando al servicio de inventario tres saltos después llega con el mismo trace ID intacto todo el camino: este es todo el mecanismo que hace que una traza distribuida sea distribuida.
+
+## Spans personalizados para lo que importa
+
+La auto-instrumentación cubre las fronteras HTTP; la lógica de negocio interesante dentro de un handler normalmente merece su propio span:
+
+```go
+import (
+	"context"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+)
+
+var tracer = otel.Tracer("orders-api")
+
+func processOrder(ctx context.Context, order Order) error {
+	ctx, span := tracer.Start(ctx, "processOrder")
+	defer span.End()
+
+	span.SetAttributes(attribute.String("order.id", order.ID))
+
+	if err := validateInventory(ctx, order); err != nil {
+		span.RecordError(err)
+		return err
+	}
+	return chargePayment(ctx, order)
+}
+```
+
+`span.RecordError` adjunta el error al propio span, que es lo que te permite filtrar una vista de traza a «muéstrame cada traza donde un span registró un error», en lugar de cruzar a mano marcas de tiempo contra un flujo de logs separado.
+
+## Correlacionar logs, métricas y trazas
+
+El verdadero beneficio del trazado no es solo la vista de la traza: es enlazarla con los logs y las métricas del capítulo anterior para que un ingeniero pueda moverse entre los tres desde un único punto de partida. Dos mecanismos lo hacen posible.
+
+**Logging consciente de la traza**: saca el trace y el span ID actuales del contexto y los adjunta a cada línea de log estructurado, de modo que una línea de log y un span de traza que referencian la misma petición se puedan encontrar por el mismo ID:
+
+```go
+import (
+	"context"
+	"log/slog"
+
+	"go.opentelemetry.io/otel/trace"
+)
+
+func logWithTrace(
+	ctx context.Context, logger *slog.Logger, msg string, args ...any,
+) {
+	span := trace.SpanFromContext(ctx)
+	sc := span.SpanContext()
+	args = append(args,
+		"trace_id", sc.TraceID().String(),
+		"span_id", sc.SpanID().String())
+	logger.InfoContext(ctx, msg, args...)
+}
+```
+
+**Exemplars**: una observación de un histograma de Prometheus puede llevar un exemplar, un único punto de datos de muestra etiquetado con el trace ID activo en el momento en que se registró. En lugar de ver solo «la latencia p99 se disparó a las 14:03», un dashboard con exemplars te deja hacer clic en ese punto concreto del histograma y saltar directamente a una de las trazas reales que lo produjeron:
+
+```go
+requestDuration.(prometheus.ExemplarObserver).ObserveWithExemplar(
+	time.Since(start).Seconds(),
+	prometheus.Labels{
+		"trace_id": trace.SpanContextFromContext(ctx).TraceID().String(),
+	},
+)
+```
+
+<DeepDive title="Los exemplars son un puente, no un reemplazo de ninguna de las dos señales">Una métrica responde «cuánto» y «con qué frecuencia» de forma barata, para todo el tráfico, con un coste de almacenamiento diminuto. Una traza responde «qué pasó exactamente, en orden» para una petición concreta, con un coste de almacenamiento por evento mucho mayor. Los exemplars conservan deliberadamente ambos: sigues agregando sobre la métrica barata para dashboards y alertas, y solo pagas el coste de extraer una traza completa cuando un punto de datos concreto merece la pena investigarse.</DeepDive>
+
+## Muestreo: no necesitas cada traza
+
+Capturar una traza completa de cada petición rara vez es necesario y puede salir caro con volúmenes de tráfico altos: el valor del trazado viene de tener suficientes trazas representativas para diagnosticar problemas, no de un registro exhaustivo de cada petición que alguna vez tuvo éxito rápido. `sdktrace.NewTracerProvider` acepta un sampler que decide, traza a traza, si realmente registrarla:
+
+```go
+tp := sdktrace.NewTracerProvider(
+	sdktrace.WithBatcher(exporter),
+	sdktrace.WithResource(res),
+	sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.1))),
+)
+```
+
+`TraceIDRatioBased(0.1)` muestrea aproximadamente el diez por ciento de las trazas nuevas, y `ParentBased` asegura que, si un servicio aguas arriba ya decidió muestrear una traza, los servicios aguas abajo respeten esa misma decisión en lugar de que cada servicio lance su propia moneda independiente: de lo contrario acabarías con fragmentos de una traza donde algunos servicios registraron spans y otros no, frustrando por completo el propósito de una traza conectada. Un refinamiento habitual es muestrear todas las trazas de error al 100 por cien independientemente de la tasa base, ya que las trazas que más necesitas son justo las que representan algo que salió mal.
+
+## Preguntas frecuentes
+
+**¿Necesito añadir un span a cada función para obtener trazas útiles?**
+No, y intentarlo enterraría la señal que de verdad te importa. `otelhttp.NewHandler` y `otelhttp.NewTransport` ya te dan un span en cada frontera HTTP gratis, lo cual normalmente basta para ver qué servicio se comió el tiempo. Recurre a una llamada manual a `tracer.Start` solo alrededor de la lógica de negocio sobre la que de otro modo tendrías que adivinar, como `processOrder` en este capítulo: un span alrededor de cada función auxiliar solo añade ruido a la vista de la traza sin aportar información.
+
+**¿Qué pasa si olvido `otel.SetTextMapPropagator(propagation.TraceContext{})`?**
+Cada servicio sigue generando spans sin problema, pero dejan de pertenecer a la misma traza. Sin un propagador compartido, una petición entrante recibe un trace ID nuevo en cada salto en lugar de continuar el de aguas arriba, así que tu backend de trazado muestra un montón de trazas desconectadas de un solo span en vez de una historia conectada, lo que frustra todo el objetivo del trazado distribuido.
+
+**Si activo el muestreo, ¿no pierdo justo la traza que necesitaré después?**
+Esa es la preocupación que `ParentBased(TraceIDRatioBased(0.1))` está diseñado para evitar en el caso común: decida lo que decida el servicio aguas arriba, los servicios aguas abajo lo respetan, así que una traza muestreada se mantiene entera en lugar de fragmentarse. El riesgo restante es la rara petición que termina en error después de quedar fuera del muestreo, y por eso los equipos suelen muestrear las trazas de error al 100 por cien independientemente de la tasa base, para que las trazas que más probablemente necesitarás nunca sean las que tiraste.
+
+**¿Son los exemplars solo una métrica más elegante, o un reemplazo del trazado?**
+Ninguna de las dos cosas: son un puntero de una señal a la otra. La métrica sigue haciendo el trabajo barato de mostrar «cuánto» y «con qué frecuencia» en todo el tráfico; el exemplar solo etiqueta una muestra con el trace ID que estaba activo cuando se registró, para que un pico en un histograma se convierta en un solo clic hacia la traza que lo explica, en lugar de un ejercicio separado de cruzar referencias contra marcas de tiempo.
+
+**¿En qué se diferencia el trazado de este capítulo del logging y las métricas del capítulo anterior?**
+Los logs y las métricas viven dentro de un solo servicio y describen lo que hizo ese servicio; una traza cruza fronteras de servicio y describe lo que hizo la petición entera, atando cada salto con un único trace ID. Las secciones de logs conscientes de la traza y de exemplars de este capítulo existen precisamente para coser las tres señales de nuevo, de modo que puedas empezar por cualquiera de ellas (una línea de log, un pico de métrica o una traza) y saltar directamente a las otras para la misma petición.
+
+<Axiom>Los logs de un solo servicio te dicen lo que hizo; una traza te dice lo que hizo la petición entera, y una vez que puedes saltar entre un pico de métrica, una traza y la línea de log exacta detrás de ella, «por qué va esto lento» deja de ser una investigación de varias horas y se convierte en un clic.</Axiom>

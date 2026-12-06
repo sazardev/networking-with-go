@@ -1,0 +1,434 @@
+---
+id: "[3.13.0]"
+title: "Aplicaciones de chat: diseño, protocolos e implementación en Go"
+---
+
+# Aplicaciones de chat: diseño, protocolos e implementación en Go
+
+> "Imagina una conversación grupal en la que todos pueden hablar y escuchar en tiempo real. ¡Las aplicaciones de chat son el caso de uso clásico de WebSockets y de las redes en tiempo real!"
+
+---
+
+## ¿Por qué construir una aplicación de chat?
+- **Comunicación en tiempo real:** los usuarios esperan entrega y recepción instantáneas de los mensajes.
+- **Multiusuario:** muchos clientes pueden unirse, enviar y recibir mensajes simultáneamente.
+- **Práctico:** el chat es la base de herramientas colaborativas, juegos, sistemas de soporte y mucho más.
+- **Aprendizaje:** construir una aplicación de chat te enseña sobre concurrencia, broadcast y diseño de protocolos.
+- **Un crisol de concurrencia:** el estado compartido, la contrapresión, el cierre ordenado y las fugas de recursos
+  aparecen todos en un servidor de chat, y por eso es un ejemplo didáctico tan popular.
+
+<Axiom>Un servidor de chat es un problema de sistemas distribuidos disfrazado de algo amigable: docenas de goroutines independientes compitiendo por ponerse de acuerdo en «quién dijo qué y en qué orden».</Axiom>
+
+---
+
+## Protocolos y arquitectura de chat
+- **Basado en WebSocket:** la mayoría de las aplicaciones de chat modernas usan WebSockets para mensajería bidireccional de baja latencia.
+- **Formato del mensaje:** normalmente JSON (por ejemplo, `{ "user": "Alice", "msg": "Hello!" }`).
+- **Broadcast:** el servidor recibe un mensaje y lo envía a todos los clientes conectados.
+- **Salas/canales:** los sistemas avanzados admiten varias salas de chat o mensajes privados.
+
+---
+
+## Arquitectura típica de un servidor de chat
+
+```mermaid
+flowchart TD
+    Client1((Client 1))
+    Client2((Client 2))
+    Client3((Client 3))
+    Server["WebSocket Chat Server"]
+    Client1 -- Connects --> Server
+    Client2 -- Connects --> Server
+    Client3 -- Connects --> Server
+    Server -- Broadcasts messages --> Client1
+    Server -- Broadcasts messages --> Client2
+    Server -- Broadcasts messages --> Client3
+```
+
+### ¿Por qué no simplemente iterar sobre cada conexión?
+
+El diagrama hace que el broadcast parezca trivial: entra un mensaje y se reparte a todos. Lo
+difícil es la *coordinación*: muchas goroutines (una por cliente) deben ponerse de acuerdo sobre
+un único conjunto consistente de «quién está conectado ahora mismo» mientras los clientes no
+dejan de entrar y salir. Go te da dos formas idiomáticas de resolverlo. La **opción A** es un
+`map[*Client]bool` a nivel de paquete protegido por un `sync.Mutex`: simple, pero cada goroutine
+que toque el mapa debe acordarse de bloquearlo, o tendrás una carrera de datos. La **opción B**
+es una única goroutine hub que posee el mapa de forma privada, accesible solo a través de
+channels (`register <- client`, `broadcast <- msg`); como una sola goroutine toca el mapa, una
+carrera es imposible por construcción. El servidor de ejemplo de abajo elige la opción A, así
+que este libro muestra ambos enfoques.
+
+<DeepDive title="Mutex vs. estado propiedad de un channel: ¿cuál deberías usar?">Un mapa protegido por mutex permanece pasivamente disponible para cualquier goroutine que quiera leerlo, lo que viene bien si un handler HTTP fuera del hub necesita responder «lista los usuarios actuales». Un hub propiedad de un channel mantiene toda la coordinación en un único bucle `for { select {} }` legible, convirtiendo «solo una goroutine toca estos datos» en una garantía estructural en lugar de una convención que recordar. Usa un mutex cuando el estado compartido sea simple y se lea desde muchos sitios; usa una goroutine hub cuando lo que quieras serializar en un solo lugar sean las *operaciones* (registrar, desregistrar, broadcast, cambios de sala).</DeepDive>
+
+<Axiom>Los locks protegen la memoria compartida; una goroutine hub elimina la compartición por completo al darle a una sola goroutine la propiedad exclusiva y un buzón. Elige la que elimine más bugs de tu diseño concreto, no la que esté más de moda.</Axiom>
+
+---
+
+## Go en acción: servidor de chat WebSocket mínimo (Gorilla)
+
+Este ejemplo muestra un servidor de chat mínimo usando `gorilla/websocket`. Todos los mensajes de cualquier cliente se hacen broadcast a todos los clientes conectados.
+
+### Cómo funciona (paso a paso):
+1. Los clientes se conectan a `/ws` y hacen upgrade a WebSocket.
+2. Cada cliente es gestionado por una goroutine.
+3. Cuando un cliente envía un mensaje, el servidor lo hace broadcast a todos los clientes.
+4. El servidor gestiona la entrada/salida de clientes y la entrega de mensajes.
+
+```mermaid
+sequenceDiagram
+    participant ClientA
+    participant ClientB
+    participant Server
+    ClientA->>Server: Connect (WebSocket)
+    ClientB->>Server: Connect (WebSocket)
+    ClientA->>Server: Send message
+    Server-->>ClientA: Broadcast message
+    Server-->>ClientB: Broadcast message
+    Note over Server: Handles all clients and broadcasts
+```
+
+Este servidor mantiene un `map[*Client]bool` protegido por `sync.Mutex` (la opción A de
+arriba), además de un `broadcast chan []byte` a nivel de paquete y una goroutine que recorre el
+mapa por cada mensaje entrante. Cada `Client` también posee un `send chan []byte` con buffer,
+drenado por su propia goroutine escritora. La goroutine original de la conexión solo *lee* del
+socket y empuja a `broadcast`: nunca escribe directamente en la conexión.
+
+<Warning title="Por qué el bucle de broadcast nunca llama a conn.WriteMessage por sí mismo">Tienta que la goroutine de broadcast llame directamente a `client.conn.WriteMessage(...)` para cada cliente. No lo hagas: un `*websocket.Conn` no es seguro para escrituras concurrentes, y si la propia goroutine de un cliente escribe a la vez, los frames pueden intercalarse y corromper la conexión. Enrutar cada mensaje saliente por un channel por cliente, drenado por exactamente una goroutine escritora, garantiza un único escritor por conexión.</Warning>
+
+<Warning title="Un envío bloqueante a un cliente lento detiene a todos">Un `client.send <- msg` sin buffer se bloquea indefinidamente con un solo cliente lento, y como el bucle de broadcast itera de forma secuencial, todos los *demás* clientes dejan de recibir también. Arréglalo con un channel **acotado** y un envío no bloqueante: `select { case client.send <- msg: default: /* drop */ }`. Un buffer lleno marca al cliente como demasiado lento, así que se le desconecta en lugar de congelar la sala. El tamaño del buffer es un parámetro real: demasiado pequeño provoca desconexiones falsas en ráfagas, demasiado grande desperdicia memoria.</Warning>
+
+<Warning title="Olvidar desregistrar un cliente filtra memoria para siempre">Un cliente que nunca se elimina del mapa (por error, desconexión o escritura fallida) se queda ahí para siempre en un servidor de larga duración, junto con sus goroutines lectora y escritora: una fuga silenciosa de memoria y goroutines, fácil de pasar por alto en desarrollo y dolorosa en producción. Elimina siempre el cliente dentro de un `defer`, justo después de registrarlo.</Warning>
+
+---
+
+## Ejemplo: servidor de chat WebSocket mínimo en Go (Gorilla)
+
+```go
+type Client struct {
+    conn *websocket.Conn
+    send chan []byte
+}
+
+var (
+    clients   = make(map[*Client]bool)
+    broadcast = make(chan []byte)
+    mu        sync.Mutex
+)
+
+func handleConnections(w http.ResponseWriter, r *http.Request) {
+    conn, err := upgrader.Upgrade(w, r, nil)
+    if err != nil {
+        log.Println("Upgrade error:", err)
+        return
+    }
+    client := &Client{conn: conn, send: make(chan []byte, 16)}
+    mu.Lock()
+    clients[client] = true
+    mu.Unlock()
+    defer func() {
+        mu.Lock()
+        delete(clients, client)
+        mu.Unlock()
+        conn.Close()
+    }()
+
+    go func() {
+        for msg := range client.send {
+            if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+                break
+            }
+        }
+    }()
+
+    for {
+        _, msg, err := conn.ReadMessage()
+        if err != nil {
+            break
+        }
+        broadcast <- msg
+    }
+}
+
+func handleBroadcast() {
+    for msg := range broadcast {
+        mu.Lock()
+        for client := range clients {
+            select {
+            case client.send <- msg:
+            default:
+                close(client.send) // client too slow: drop it
+                delete(clients, client)
+            }
+        }
+        mu.Unlock()
+    }
+}
+
+func main() {
+    http.HandleFunc("/ws", handleConnections)
+    go handleBroadcast()
+    fmt.Println("Chat server running at ws://localhost:8080/ws ...")
+    log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+Archivo completo y ejecutable: [`main.go`](../../exercises/part2/13-chat-server-gorilla/main.go).
+
+**Cómo usarlo:**
+1. Instala gorilla/websocket: `go get github.com/gorilla/websocket`
+2. Ejecuta el servidor: `go run exercises/part2/13-chat-server-gorilla/main.go`
+3. Conéctate con varias pestañas del navegador, `wscat` o tu propio cliente Go a `ws://localhost:8080/ws`.
+4. O ejecuta el cliente Go incluido: `go run exercises/part2/13-chat-client-gorilla/main.go`
+5. Escribe mensajes en cualquier cliente: todos los ven en tiempo real.
+
+**Entendiendo el código:**
+- Cada conexión de cliente tiene su propia goroutine lectora y su propia goroutine escritora.
+- Todos los mensajes entrantes se empujan a un único channel `broadcast`.
+- La goroutine de broadcast recorre el mapa de clientes y empuja al channel de cada cliente con
+  un `select` no bloqueante que descarta a los clientes que no pueden seguir el ritmo.
+- Al desconectarse, un cliente se elimina del mapa y se cierra su channel, dejando que su
+  goroutine escritora salga limpiamente, lo que evita una fuga de goroutines.
+
+---
+
+## Ejemplo avanzado: chat WebSocket con nombre de usuario y marca de tiempo (Gorilla)
+
+En este ejemplo, cada usuario elige un nombre de usuario antes de conectarse. Los mensajes
+enviados incluyen el nombre del remitente y la hora a la que se enviaron, lo que hace que el chat
+se sienta más realista y útil.
+
+### Cómo funciona:
+1. Se pide al cliente un nombre de usuario antes de conectarse.
+2. Al enviar un mensaje, el cliente envía un objeto JSON con el nombre de usuario y el texto.
+3. El servidor añade una marca de tiempo y reemite el mensaje a todos los clientes conectados.
+4. Cada cliente ve los mensajes anotados con el nombre del remitente y la hora.
+
+```mermaid
+sequenceDiagram
+    participant UserA
+    participant UserB
+    participant Server
+    UserA->>Server: Connect (sends username)
+    UserB->>Server: Connect (sends username)
+    UserA->>Server: {"user": "Ana", "msg": "Hello!"}
+    Server-->>UserA: {"user": "Ana", "msg": "Hello!", "time": "10:01"}
+    Server-->>UserB: {"user": "Ana", "msg": "Hello!", "time": "10:01"}
+    UserB->>Server: {"user": "Luis", "msg": "Hello Ana!"}
+    Server-->>UserA: {"user": "Luis", "msg": "Hello Ana!", "time": "10:02"}
+    Server-->>UserB: {"user": "Luis", "msg": "Hello Ana!", "time": "10:02"}
+```
+
+### Archivos del ejercicio
+- [Servidor de chat avanzado (Gorilla)](../../exercises/part2/13-chat-server-advanced-gorilla/main.go)
+- [Cliente de chat avanzado (Gorilla)](../../exercises/part2/13-chat-client-advanced-gorilla/main.go)
+
+### Cómo usarlo
+1. Instala gorilla/websocket: `go get github.com/gorilla/websocket`
+2. Ejecuta el servidor: `go run exercises/part2/13-chat-server-advanced-gorilla/main.go`
+3. Ejecuta el cliente: `go run exercises/part2/13-chat-client-advanced-gorilla/main.go`
+4. Introduce un nombre de usuario cuando el cliente te lo pida.
+5. Escribe mensajes y míralos aparecer con tu nombre y la hora en cada cliente conectado.
+
+### Formato del mensaje
+El cliente y el servidor intercambian JSON:
+```json
+{
+  "user": "Ana",
+  "msg": "Hello!",
+  "time": "2025-06-22T10:01:00"
+}
+```
+- `user`: nombre del remitente
+- `msg`: texto del mensaje
+- `time`: hora de envío (formato ISO 8601)
+
+### Explicación del código
+- El servidor espera el nombre de usuario de cada cliente como primerísimo mensaje, un
+  handshake ligero antes de que empiece el bucle de lectura normal.
+- Cada mensaje entrante se sella con la hora actual del servidor y se reemite; el
+  cliente lo muestra como `[time] user: message`.
+- El código completo y comentado vive en los archivos del ejercicio enlazados arriba.
+
+<Warning title="Nunca confíes en el nombre de usuario que te envía un cliente">Este handshake usa tal cual cualquier cadena que envíe el cliente como nombre visible. Un cliente con bugs o malicioso podría enviar una cadena vacía, miles de caracteres o caracteres de control/HTML que rompan el renderizado si el mensaje se muestra alguna vez en un navegador sin escapar. Como mínimo, recorta los espacios, impón una longitud máxima y rechaza todo lo que no sea texto imprimible antes de guardar o hacer broadcast de un nombre de usuario.</Warning>
+
+<DeepDive title="Presencia e indicadores de escritura">Una vez que tienes un handshake de nombre de usuario, dos funciones habituales de chat salen casi gratis. La **presencia** («quién está en línea») es solo el conjunto actual de claves del mapa de clientes, difundido cada vez que alguien entra o sale; mira la siguiente sección. Los **indicadores de escritura** son una variación del mismo flujo: el cliente envía `{"type": "typing", "user": "Ana"}` cuando empieza a escribir (y otra vez cuando para o se agota el timeout), y el servidor lo reemite como cualquier otro mensaje: no hace falta infraestructura nueva.</DeepDive>
+
+---
+
+## Extendiendo el ejemplo: mensajes de sistema de entrada/salida
+
+Una sala de chat se siente más viva cuando la gente ve llegar y marcharse a los demás. Es la
+siguiente función natural para el ejemplo avanzado, y solo toca código que ya tienes: la struct
+`Message` y la preparación y limpieza del handler de conexión.
+
+```go
+// A flag marking system events (joins, leaves) for rendering.
+type Message struct {
+    User   string `json:"user"`
+    Text   string `json:"msg"`
+    Time   string `json:"time"`
+    System bool   `json:"system,omitempty"`
+}
+
+// After the handshake succeeds, before the read loop:
+broadcast <- Message{
+    User:   username,
+    Text:   username + " joined the chat",
+    Time:   time.Now().Format(time.RFC3339),
+    System: true,
+}
+
+// Deferred right after registering, so it always runs:
+defer func() {
+    clientsMu.Lock()
+    delete(clients, client)
+    clientsMu.Unlock()
+
+    broadcast <- Message{
+        User:   username,
+        Text:   username + " left the chat",
+        Time:   time.Now().Format(time.RFC3339),
+        System: true,
+    }
+}()
+```
+
+El lado del cliente solo comprueba el campo `System` y renderiza esos mensajes con un estilo
+distinto (atenuados, centrados, sin la opción de «responder») en lugar de como una burbuja de
+chat normal.
+
+<Axiom>La diferencia entre un broadcaster de eco de juguete y una aplicación de chat está casi toda en los bordes (entradas, salidas, clientes lentos, entrada inválida), no en el camino feliz de «envía un mensaje y todos lo reciben».</Axiom>
+
+---
+
+## Escalar más allá de un solo proceso
+
+Todo en este capítulo ejecuta un solo hub en un solo proceso: correcto para aprender y para
+despliegues pequeños, pero con un techo duro: un cliente en el *proceso A* nunca podrá recibir
+un broadcast del *proceso B*, porque el mapa y los channels del hub solo existen en la memoria
+de un proceso.
+
+<DeepDive title="De un hub en proceso a un bus de mensajes compartido">Los sistemas de chat en producción con varias instancias lo resuelven sustituyendo el channel `broadcast` en proceso por un bus de mensajes compartido y externo: Redis Pub/Sub, NATS o un topic de Kafka. Cada instancia sigue ejecutando su propio hub local exactamente como se describe aquí; el único cambio es que además se suscribe al bus compartido y republica en él, de modo que un mensaje del cliente de la instancia A llega también a los clientes de la instancia B. Queda más allá del alcance de este libro, pero la clave es que el patrón *compone*: federas el diseño del hub para escalar, no lo descartas.</DeepDive>
+
+---
+
+## Inténtalo tú mismo
+
+Elige uno de los servidores de ejercicio de este capítulo y extiéndelo con una de las
+siguientes ideas. Cada una es un cambio pequeño y autocontenido que ejercita una lección real
+de concurrencia:
+
+- **Añade mensajes de sistema de entrada/salida** al servidor básico (no avanzado), adaptando el
+  patrón mostrado arriba a su broadcast simple de `[]byte` en lugar de la struct `Message`.
+- **Haz configurable el tamaño del buffer del cliente** y experimenta: conecta un cliente, deja
+  de leer de él y observa con qué rapidez se le desconecta con distintos tamaños de buffer.
+- **Escribe un test unitario para la lógica de broadcast**, independiente de cualquier
+  conexión de red real, usando un hub en memoria como el de abajo:
+
+```go
+type Client struct {
+    send chan []byte
+}
+
+type Hub struct {
+    clients    map[*Client]bool
+    register   chan *Client
+    unregister chan *Client
+    broadcast  chan []byte
+}
+
+func newHub() *Hub {
+    return &Hub{
+        clients:    make(map[*Client]bool),
+        register:   make(chan *Client),
+        unregister: make(chan *Client),
+        broadcast:  make(chan []byte),
+    }
+}
+
+func (h *Hub) run() {
+    for {
+        select {
+        case c := <-h.register:
+            h.clients[c] = true
+        case c := <-h.unregister:
+            if _, ok := h.clients[c]; ok {
+                delete(h.clients, c)
+                close(c.send)
+            }
+        case msg := <-h.broadcast:
+            for c := range h.clients {
+                select {
+                case c.send <- msg:
+                default:
+                    delete(h.clients, c)
+                    close(c.send)
+                }
+            }
+        }
+    }
+}
+```
+
+```go
+func TestHubBroadcast(t *testing.T) {
+    h := newHub()
+    go h.run()
+
+    c1 := &Client{send: make(chan []byte, 4)}
+    c2 := &Client{send: make(chan []byte, 4)}
+    h.register <- c1
+    h.register <- c2
+
+    h.broadcast <- []byte("hello")
+
+    for _, c := range []*Client{c1, c2} {
+        select {
+        case msg := <-c.send:
+            if string(msg) != "hello" {
+                t.Fatalf("got %q, want %q", msg, "hello")
+            }
+        case <-time.After(time.Second):
+            t.Fatal("timed out waiting for broadcast")
+        }
+    }
+}
+```
+
+Este `Hub` es el diseño de la «opción B» de antes: una sola goroutine posee el mapa, así que el
+test nunca necesita un mutex, un socket real ni un servidor en marcha; solo `go test`, y por eso
+diseñar pensando en la testabilidad a menudo te empuja hacia estado propiedad de un channel en
+los límites de los componentes.
+
+---
+
+## Preguntas frecuentes
+
+**¿Debería mi servidor de chat usar un mapa protegido por mutex o un hub propiedad de un channel?**
+Depende de qué estilo de coordinación te dé más seguridad para tu diseño. Un `map[*Client]bool` protegido por mutex (la opción A, usada en el ejemplo mínimo con Gorilla) sigue siendo legible pasivamente desde cualquier sitio, lo que viene bien si un handler HTTP externo necesita responder «quién está en línea ahora mismo». Una goroutine hub (la opción B, usada en los tests de «Inténtalo tú mismo») hace que la regla «solo una goroutine toca este estado» sea estructural en lugar de algo que cada llamador deba recordar respetar. Usa el hub cuando quieras esa garantía gratis, y el mutex cuando la simplicidad y la legibilidad desde fuera importen más.
+
+**¿Por qué el bucle de broadcast empuja a un channel por cliente en lugar de simplemente llamar a `conn.WriteMessage` para todos?**
+Porque un `*websocket.Conn` no es seguro para escrituras concurrentes, y la propia goroutine escritora de un cliente podría estar escribiendo en la misma conexión en ese mismo instante. Canalizar cada mensaje saliente por un channel `send` por cliente, drenado por exactamente una goroutine escritora por conexión, garantiza que nunca haya más de un escritor tocando un socket dado: la misma regla del capítulo anterior de WebSockets, solo que ahora con muchos clientes en lugar de uno.
+
+**Un cliente lento parece congelar toda la sala de chat, ¿por qué?**
+Pasa cuando `client.send <- msg` es un envío bloqueante o sin buffer dentro de un bucle que itera sobre todos los clientes secuencialmente: un cliente atascado bloquea esa iteración, así que los clientes que vienen después en el mapa tampoco reciben el mensaje. El arreglo de este capítulo es un channel acotado con un envío no bloqueante (`select { case client.send <- msg: default: }`), de modo que un buffer lleno solo marca a ese cliente como demasiado lento y lo desconecta en lugar de estancar el broadcast para todos los demás.
+
+**Olvidé eliminar un cliente del mapa al desconectarse: ¿qué se rompe realmente?**
+La entrada del cliente, su goroutine lectora y su goroutine escritora se quedan vivas para siempre, porque nada avisa al bucle de broadcast ni al runtime de que esa conexión ya no existe: una fuga silenciosa de memoria y goroutines que es invisible en ejecuciones cortas de desarrollo pero se acumula sin pausa en un servidor de larga duración. El arreglo del capítulo es desregistrar siempre dentro de un `defer`, colocado inmediatamente después del registro, para que la limpieza se ejecute sin importar cómo termine la conexión (cierre limpio, error o escritura fallida).
+
+**Mi aplicación de chat funciona de maravilla en un servidor, ¿por qué los clientes de dos instancias distintas no ven los mensajes de los demás?**
+Porque el mapa de clientes y el channel `broadcast` del hub solo existen en la memoria de ese proceso: un mensaje publicado en el channel de la instancia A no tiene forma de llegar a los clientes de la instancia B. Escalar más allá de un solo proceso significa sustituir el channel en proceso por un bus externo compartido como Redis Pub/Sub, NATS o Kafka: cada instancia sigue ejecutando su propio hub local exactamente como se muestra en este capítulo, pero además se suscribe al bus compartido y republica a través de él, así que el mismo diseño simplemente se federa hacia fuera en lugar de rehacerse desde cero.
+
+## Puntos clave
+- Las aplicaciones de chat son un desafío clásico de redes en tiempo real: perfectas para aprender concurrencia, broadcast y diseño de protocolos.
+- Usa WebSockets para mensajería bidireccional de baja latencia.
+- Gestiona clientes y broadcasts con goroutines y channels en Go, ya sea mediante un
+  mapa protegido por mutex o un hub propiedad de un channel: elige según cuánta de la lógica
+  de coordinación quieras serializada en un solo lugar.
+- Dale a cada conexión exactamente una goroutine escritora, alimentada por un channel con
+  buffer, para que las escrituras concurrentes nunca corrompan el socket y un cliente lento
+  nunca bloquee al resto.
+- Desregistra siempre los clientes al desconectarse, dentro de un `defer`, para evitar fugas
+  de memoria y de goroutines en un servidor de larga duración.
+- Para producción, añade autenticación, salas, historial de mensajes, presencia y un bus de
+  mensajes compartido si necesitas escalar entre varias instancias de servidor.

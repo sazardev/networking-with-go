@@ -1,0 +1,186 @@
+---
+id: "[5.16.0]"
+title: "IDS/IPS: conceptos e implementaciones en Go"
+---
+
+# IDS/IPS: conceptos e implementaciones en Go
+
+> "Una alarma antirrobo solo te avisa de que se rompió una ventana. Un guardia que cierra la puerta de golpe antes de que el intruso entre es un trabajo completamente distinto. Los sistemas de detección de intrusiones (IDS) observan e informan; los sistemas de prevención de intrusiones (IPS) observan y actúan. La mayoría de los despliegues reales necesitan ambos."
+
+---
+
+## Qué hacen realmente IDS e IPS
+
+Un **sistema de detección de intrusiones (IDS)** inspecciona el tráfico de red o la actividad del host, lo compara con patrones maliciosos conocidos o con líneas base estadísticas y lanza una alerta cuando algo parece ir mal. Es pasivo por diseño: nunca toca el tráfico que inspecciona, lo que lo hace seguro de desplegar, pero implica que un humano (o la automatización que venga después) tiene que actuar sobre lo que encuentra.
+
+Un **sistema de prevención de intrusiones (IPS)** hace el mismo análisis pero se coloca en línea, en la ruta directa del tráfico, de modo que puede descartar un paquete, reiniciar una conexión o bloquear una dirección de origen antes de que ocurra el daño. Ese poder conlleva riesgo: un falso positivo en un IDS produce una alerta ruidosa, pero un falso positivo en un IPS puede tumbar la conexión de un cliente legítimo.
+
+La mayoría de las pilas de seguridad en producción ejecutan ambos roles en paralelo, a menudo sobre el mismo motor de detección subyacente (Suricata y Snort pueden operar en modo IDS o IPS según cómo se conecten a la red).
+
+---
+
+## Enfoques de detección
+
+La **detección basada en firmas** compara el tráfico con una base de datos de patrones de ataque conocidos, secuencias de bytes de exploits o nombres de dominio maliciosos. Es precisa y rápida, pero ciega ante cualquier cosa novedosa hasta que se escribe una firma.
+
+La **detección basada en anomalías** construye una línea base estadística del comportamiento "normal" (tasas de conexión, tamaños de paquete, mezcla de protocolos) y marca las desviaciones. Puede atrapar ataques de día cero y herramientas nunca vistas, pero también produce más falsos positivos, ya que "inusual" no siempre significa "malicioso".
+
+La **detección heurística y de comportamiento** se sitúa entre las dos: reglas que codifican conocimiento experto sobre el comportamiento de los ataques en lugar de patrones de bytes exactos, como "más de N intentos de conexión desde un host en T segundos parece un escaneo".
+
+<DeepDive title="Dónde encaja IDS/IPS en la pila">El IDS/IPS basado en red (NIDS/NIPS) inspecciona el tráfico en puntos de paso obligado como una puerta de enlace o un puerto span y ve todo lo que cruza ese enlace, pero nada que se quede local en un host. El IDS/IPS basado en host (HIDS/HIPS) se ejecuta en el propio endpoint, vigilando llamadas al sistema, integridad de archivos y logs locales, y atrapa actividad que nunca toca el cable. Son capas complementarias, no competidoras, de la misma estrategia de defensa en profundidad que se trató antes en el libro.</DeepDive>
+
+---
+
+## Ubicación y modos de fallo
+
+La colocación en línea (IPS) significa que cada paquete debe pasar por el dispositivo, así que se convierte a la vez en un control de seguridad y en un posible punto único de fallo o cuello de botella. La colocación fuera de banda (IDS), normalmente alimentada por un puerto espejo del switch o un tap de red, añade cero latencia y cero riesgo de disponibilidad, a costa de solo poder alertar, nunca bloquear, en tiempo real.
+
+<Warning title="Ajustar antes de confiar">Un IPS recién desplegado en modo bloqueo, con firmas por defecto y sin ajuste al tráfico real de tu entorno, es una causa habitual de caídas autoinfligidas. La práctica estándar es ejecutar primero los nuevos conjuntos de reglas en modo solo detección, revisar durante días o semanas el volumen de alertas contra el tráfico real y solo entonces promover a bloqueo activo las reglas bien entendidas y de bajo ruido.</Warning>
+
+---
+
+## Implementación en Go
+
+El paquete `net` de Go te da todo lo necesario para construir el mecanismo central detrás de un IDS/IPS simple basado en anomalías: rastrear los intentos de conexión por dirección de origen dentro de una ventana de tiempo deslizante y, cuando un origen cruza un umbral, tratarlo como un probable escáner y rechazar más conexiones. Este es exactamente el tipo de heurística basada en tasa que los productos comerciales usan para atrapar escaneos de puertos e intentos de fuerza bruta antes de sumergirse en una inspección de paquetes más profunda.
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"time"
+)
+
+// ConnectionMonitor tracks recent connection attempts per source IP and
+// decides whether a new attempt should be allowed. This is the core
+// building block of a rate-based, anomaly-driven IDS/IPS.
+type ConnectionMonitor struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	blocked  map[string]bool
+	window   time.Duration
+	maxConns int
+}
+
+func NewConnectionMonitor(window time.Duration, maxConns int) *ConnectionMonitor {
+	return &ConnectionMonitor{
+		attempts: make(map[string][]time.Time),
+		blocked:  make(map[string]bool),
+		window:   window,
+		maxConns: maxConns,
+	}
+}
+
+// Alert is the structured event emitted when a source crosses the
+// threshold - the kind of record a SIEM would ingest downstream.
+type Alert struct {
+	SourceIP  string    `json:"source_ip"`
+	Attempts  int       `json:"attempts"`
+	Window    string    `json:"window"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// Allow records a new attempt from ip and reports whether it should be
+// permitted. Once an IP crosses maxConns attempts inside window, it is
+// blocked outright - the "prevention" half of the design.
+func (m *ConnectionMonitor) Allow(ip string, logger *slog.Logger) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.blocked[ip] {
+		return false
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-m.window)
+	kept := m.attempts[ip][:0]
+	for _, t := range m.attempts[ip] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, now)
+	m.attempts[ip] = kept
+
+	if len(kept) > m.maxConns {
+		m.blocked[ip] = true
+		alert := Alert{
+			SourceIP:  ip,
+			Attempts:  len(kept),
+			Window:    m.window.String(),
+			Timestamp: now,
+		}
+		payload, _ := json.Marshal(alert)
+		logger.Warn("possible scan detected, blocking source",
+			"alert", string(payload))
+		return false
+	}
+	return true
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	monitor := NewConnectionMonitor(10*time.Second, 5)
+
+	ln, err := net.Listen("tcp", ":9000")
+	if err != nil {
+		logger.Error("listen failed", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("IDS/IPS demo listening", "addr", ln.Addr().String())
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		if !monitor.Allow(host, logger) {
+			conn.Close()
+			continue
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			c.Write([]byte("connection accepted\n"))
+		}(conn)
+	}
+}
+```
+
+Cada conexión aceptada pasa primero por `monitor.Allow`. Bajo carga normal, una o dos conexiones desde una dirección dada se quedan muy por debajo del umbral y fluyen sin tocarse. Un escáner que martillea el listener con docenas de intentos en la misma ventana cruza `maxConns`, queda registrado como una alerta JSON estructurada vía `log/slog`, y cada intento posterior desde esa dirección se cierra de inmediato sin llegar siquiera al handler: un IPS mínimo pero funcional.
+
+Los productos reales apilan mucho más sobre esta idea: inspección profunda de paquetes contra bases de datos de firmas, parsers conscientes del protocolo que entienden HTTP o DNS lo suficiente como para detectar peticiones malformadas, y correlación entre muchos sensores. Pero el limitador de tasa de ventana deslizante de arriba es la misma primitiva fundamental, y a menudo es la primera línea de defensa antes de que se ejecute cualquiera de ese análisis más pesado.
+
+---
+
+## Preguntas frecuentes
+
+**Si el IPS puede bloquear ataques automáticamente, ¿por qué alguien seguiría usando un IDS?**
+Porque bloquear es un privilegio que se gana, no un valor por defecto en el que debas confiar el primer día. Un IDS situado fuera de banda en un puerto espejo nunca puede tumbar una conexión legítima, por muy equivocado que sea su juicio, lo que lo convierte en el lugar seguro para aprender cómo es tu tráfico real antes de permitir que un dispositivo se coloque en línea con autoridad para descartar paquetes.
+
+**Nuestro flamante despliegue de IPS acaba de bloquear la conexión de un cliente. ¿Qué hicimos mal?**
+Casi con certeza pasó directamente a modo bloqueo con firmas por defecto y sin ventana de ajuste, que es exactamente el error que señala la advertencia de ajuste de este capítulo. La solución no es abandonar el IPS, sino devolverlo a modo solo detección, observar durante días o semanas el volumen de alertas contra tu tráfico real y solo promover a bloqueo activo las reglas que demuestren ser de bajo ruido.
+
+**¿Por qué el monitor de conexiones del ejemplo en Go bloquea una fuente de forma permanente al cruzar el umbral, en lugar de simplemente frenarla?**
+Porque toda la estrategia de un escáner depende de la velocidad y el volumen: docenas de intentos dentro de una ventana corta no es algo que un usuario normal haría por accidente. Una vez que `Allow` ve que un origen cruza `maxConns` dentro de la ventana deslizante, tratar cada intento posterior como hostil y rechazarlo sin más es la defensa más barata posible, y refleja cómo las heurísticas reales de IPS basadas en tasa atrapan escaneos de puertos mucho antes de que se ejecute cualquier inspección profunda de paquetes.
+
+**¿Puede la detección basada en anomalías reemplazar por completo la detección basada en firmas?**
+En la práctica, no. Las firmas te dan coincidencias rápidas, precisas y de bajo ruido para ataques que ya se conocen, mientras que la detección de anomalías existe específicamente para atrapar el día cero o la herramienta nunca vista que aún no tiene firma. La mayoría de las pilas en producción ejecutan ambas juntas, sobre el mismo motor, porque cada una cubre el punto ciego de la otra.
+
+**¿Cómo se conecta la colocación NIDS/HIDS con las ideas de segmentación del capítulo anterior?**
+La segmentación controla qué rutas puede siquiera tomar el tráfico entre zonas; IDS/IPS decide qué hacer con el tráfico que ya tiene permiso para fluir por esas rutas. Un sensor de red en un punto de paso obligado entre segmentos puede ver todo lo que cruza esa frontera, mientras que un sensor basado en host recoge actividad local (como un proceso que se lanza de forma extraña) que nunca cruza una frontera de segmento, así que nunca llega a un sensor de red.
+
+---
+
+## Resumen
+
+- IDS detecta y alerta; IPS detecta y bloquea en línea. Elige (o combina) según cuánto riesgo de interrupción por falsos positivos puedas tolerar.
+- La detección basada en firmas es precisa pero reactiva; la detección basada en anomalías generaliza pero necesita ajuste.
+- La colocación en red (en línea vs. fuera de banda) y la colocación en host (NIDS vs. HIDS) son decisiones complementarias, no una u otra.
+- Un rastreador de tasa de conexiones con ventana deslizante, fácil de construir con la biblioteca estándar de Go, captura la esencia de cómo funcionan muchas heurísticas de IPS del mundo real.
+
+El detector basado en tasa que construimos aquí es una sola señal entre muchas. El siguiente capítulo pasa a SIEM y análisis de logs: la capa que correlaciona alertas como esta, procedentes de IDS/IPS y de cada otro sensor de la pila, en una imagen coherente de lo que realmente ocurre en una flota en lugar de un listener a la vez.

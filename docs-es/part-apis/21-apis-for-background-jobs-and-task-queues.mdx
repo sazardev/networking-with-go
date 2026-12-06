@@ -1,0 +1,187 @@
+---
+id: "[6.21.0]"
+title: "APIs para trabajos en segundo plano y colas de tareas"
+---
+
+# APIs para trabajos en segundo plano y colas de tareas
+
+Hay trabajo que es demasiado lento para hacerlo dentro de una petición HTTP. Enviar un correo de confirmación, generar una factura en PDF, redimensionar una imagen subida o llamar a una API de terceros inestable puede tardar desde un segundo hasta varios minutos, mucho más de lo que un cliente debería esperar una respuesta. La solución estándar es hacer que el manejador de la petición haga lo mínimo necesario, delegue el resto del trabajo a una **cola de tareas** y responda de inmediato. Este capítulo construye ese patrón en Go usando `hibiken/asynq`, una biblioteca de colas de tareas respaldada por Redis que es una de las más usadas en el ecosistema Go (cumpliendo un rol similar al de Sidekiq en Ruby o Celery en Python).
+
+## ¿Por qué no usar simplemente una goroutine?
+
+El atajo tentador es `go sendEmail(order)` justo dentro del manejador. Funciona hasta que el proceso se reinicia a mitad de la tarea y el correo nunca se envía, en silencio, o hasta que llegan diez mil peticiones a la vez y generan diez mil goroutines sin control compitiendo por la misma API de destino. Una cola de tareas de verdad te da tres cosas que una goroutine sola no: durabilidad (el trabajo sobrevive a un reinicio del proceso porque está persistido, no solo en memoria), reintento con backoff (un trabajo fallido se reintenta automáticamente en lugar de desaparecer) y concurrencia controlada (un pool fijo de workers, no un abanico sin límite).
+
+## Definir y encolar una tarea
+
+Con `asynq`, una tarea es un nombre de tipo más un payload. El único trabajo del manejador de la API es serializar el payload y encolarlo; nunca ejecuta la lógica de la tarea directamente:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/hibiken/asynq"
+)
+
+const TypeEmailDelivery = "email:deliver"
+
+type EmailPayload struct {
+	OrderID string `json:"order_id"`
+	To      string `json:"to"`
+}
+
+var asynqClient *asynq.Client
+
+func initQueue(redisAddr string) {
+	asynqClient = asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr})
+}
+
+func createOrderHandler(w http.ResponseWriter, r *http.Request) {
+	order := saveOrderSomehow(r) // your normal order-creation logic
+
+	payload, _ := json.Marshal(EmailPayload{OrderID: order.ID, To: order.Email})
+	task := asynq.NewTask(TypeEmailDelivery, payload)
+
+	_, err := asynqClient.Enqueue(task,
+		asynq.MaxRetry(5),
+		asynq.Timeout(30*time.Second),
+		asynq.Queue("default"),
+	)
+	if err != nil {
+		http.Error(w,
+			"could not queue email", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, order)
+}
+```
+
+El manejador de la petición regresa en cuanto `Enqueue` tiene éxito, normalmente unos pocos milisegundos, ya que no es más que una escritura a Redis. La entrega real del correo ocurre en otro lugar completamente distinto, con su propio calendario y su propia política de reintentos.
+
+## El proceso worker
+
+Los workers corren como un proceso separado (o un pool separado de goroutines en el mismo binario durante el desarrollo), consumiendo de la cola y despachando a las funciones manejadoras registradas por tipo de tarea:
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+
+	"github.com/hibiken/asynq"
+)
+
+func handleEmailDelivery(ctx context.Context, t *asynq.Task) error {
+	var p EmailPayload
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
+		return err // non-retriable if you wrap with asynq.SkipRetry
+	}
+	return sendEmail(p.To, p.OrderID) // returning an error triggers a retry
+}
+
+func main() {
+	srv := asynq.NewServer(
+		asynq.RedisClientOpt{Addr: "localhost:6379"},
+		asynq.Config{Concurrency: 10},
+	)
+
+	mux := asynq.NewServeMux()
+	mux.HandleFunc(TypeEmailDelivery, handleEmailDelivery)
+
+	if err := srv.Run(mux); err != nil {
+		log.Fatalf("worker failed: %v", err)
+	}
+}
+```
+
+`Concurrency: 10` limita cuántas tareas procesa este worker en paralelo, un límite duro que el enfoque ingenuo de una goroutine por petición no te da. Si `handleEmailDelivery` devuelve un error distinto de nil, `asynq` reintenta la tarea más tarde con backoff exponencial, hasta el `MaxRetry` configurado cuando se encoló la tarea, y después la mueve a un estado "archived" al estilo dead-letter.
+
+## Diseñar la API en torno al trabajo asíncrono
+
+Una vez que el trabajo es asíncrono, el contrato de respuesta de tu API tiene que cambiar para coincidir. Devolver `201 Created` para el pedido está bien, pero si el cliente necesita saber cuándo se envió realmente el correo, necesitas una forma de consultar el estado: ya sea un `GET /orders/{id}` que incluya un campo `notification_status` actualizado por el worker, o un webhook disparado cuando la tarea se completa (tema de un próximo capítulo). Lo que no deberías hacer es obligar al cliente a consultar la cola de tareas directamente; la cola es un detalle interno de implementación, no parte de la superficie pública de tu API.
+
+<DeepDive title="La idempotencia importa más con colas que sin ellas">Como una tarea puede reintentarse, `handleEmailDelivery` podría ejecutarse dos veces para el mismo pedido si el primer intento tuvo éxito pero el worker se cayó antes de confirmarlo a Redis. Diseña los manejadores de tareas de modo que ejecutarlos dos veces sea seguro: comprueba si el correo ya estaba marcado como enviado antes de enviarlo de nuevo, igual que diseñarías un receptor de webhooks.</DeepDive>
+
+## Tareas programadas y periódicas
+
+`asynq` también soporta tareas diferidas y periódicas sin un sistema cron aparte:
+
+```go
+// reminder email tomorrow
+_, err := asynqClient.Enqueue(task, asynq.ProcessIn(24*time.Hour))
+```
+
+Para trabajos recurrentes (informes nocturnos, calentamientos de caché cada hora), el planificador complementario de `asynq` (`asynq.NewScheduler`) acepta una expresión cron y encola una tarea con ese calendario, lo que normalmente es más simple que correr un binario `cron` separado junto a tu API.
+
+<Axiom>Una buena API responde rápido; un buen sistema termina el trabajo: una cola de tareas es cómo consigues ambas cosas sin mentirle al cliente sobre cuál acaba de ocurrir.</Axiom>
+
+<Warning title="No encoles lo que no has validado">Encola solo después de haber validado la petición y estar seguro de que el trabajo debe ocurrir: una cola sin validación de esquema a la entrada se convierte en una cola llena de payloads basura que los workers no pueden procesar, descubiertos solo cuando empiezan a fallar a las 2 de la madrugada.</Warning>
+
+## Vigilar la profundidad de la cola, no solo la salud de los workers
+
+Que un proceso worker se reporte a sí mismo como saludable no te dice nada sobre si el trabajo realmente se está haciendo a tiempo: si las tareas llegan más rápido de lo que los workers pueden procesarlas, la cola se acumula en silencio mientras cada worker individual parece perfectamente bien. `asynq` incluye un tipo `Inspector` específicamente para consultar el estado de la cola, que es lo que debería sondear un endpoint de monitoreo o un dashboard en lugar de adivinar solo con las métricas del lado del worker:
+
+```go
+import "github.com/hibiken/asynq"
+
+func queueHealthHandler(inspector *asynq.Inspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info, err := inspector.GetQueueInfo("default")
+		if err != nil {
+			http.Error(
+				w, "could not inspect queue",
+				http.StatusInternalServerError,
+			)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{
+			"pending": info.Pending,
+			"active":  info.Active,
+			"retry":   info.Retry,
+			"archived": info.Archived,
+		})
+	}
+}
+```
+
+Un conteo de `Pending` que sube de forma constante durante varios minutos es la señal fiable más temprana de que necesitas más capacidad de workers, mucho antes de que los usuarios empiecen a notar correos retrasados o exportaciones estancadas: trátalo igual que tratarías una métrica de latencia creciente en un endpoint síncrono, porque funcionalmente es el mismo problema, solo desplazado a otra parte del sistema.
+
+## Dead letters y recuperación manual
+
+Una vez que una tarea agota sus intentos de `MaxRetry`, `asynq` la mueve al estado archived en lugar de descartarla: esa es tu cola de dead letters, y existe específicamente para que un fallo sistémico (un proveedor de correo externo caído durante una hora) no pierda en silencio todas las tareas afectadas. Construir un pequeño endpoint para listar y reencolar manualmente las tareas archivadas convierte "perdimos algunos correos y no sabemos cuáles" en un arreglo operativo de dos minutos:
+
+```go
+func retryArchivedHandler(inspector *asynq.Inspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		taskID := r.PathValue("id")
+		if err := inspector.RunTask("default", taskID); err != nil {
+			http.Error(
+				w, "could not requeue task",
+				http.StatusInternalServerError,
+			)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+```
+
+## Preguntas frecuentes
+
+**¿Por qué no lanzar simplemente `go sendEmail(order)` dentro del manejador y saltarse la cola por completo?**
+Funciona justo hasta que el proceso se reinicia a mitad de la tarea, momento en el que ese correo nunca se envía, en silencio, porque solo existió en memoria. Una cola de tareas de verdad como `asynq` persiste el trabajo en Redis, lo reintenta automáticamente con backoff si falla, y limita la concurrencia a un pool fijo de workers en lugar de dejar que diez mil peticiones generen diez mil goroutines sin control.
+
+**¿Cuál es la diferencia entre que una tarea llegue a `MaxRetry` y que termine "archived"?**
+`MaxRetry` es el techo de reintentos automáticos con backoff exponencial; una vez que una tarea agota ese techo, `asynq` la mueve al estado archived en lugar de descartarla. Archived es efectivamente la cola de dead letters: un lugar al que van a parar las tareas para que un fallo sistémico, como que un proveedor de correo esté caído durante una hora, no pierda en silencio todos los trabajos afectados.
+
+**Mis workers se reportan todos como saludables, pero los correos llegan tarde: ¿qué me estoy perdiendo?**
+Que un worker se reporte como saludable solo significa que su proceso está vivo, no que esté al día con el volumen entrante. En su lugar, vigila el conteo de `Pending` de la cola a través del `Inspector` de `asynq`: un conteo de pendientes que sube de forma constante es la señal fiable más temprana de que necesitas más capacidad de workers, mucho antes de que los usuarios noten el retraso.
+
+**¿Debería mi API dejar que los clientes consulten directamente la cola de tareas para revisar su trabajo?**
+No: la cola es un detalle interno de implementación, no parte de la superficie pública de tu API. Expón el estado de la tarea a través de tu propio recurso, como un campo `notification_status` en `GET /orders/{id}`, o notifica al cliente mediante un webhook cuando la tarea se complete, en lugar de dejar que los clientes hurguen en `asynq` mismo.

@@ -1,0 +1,157 @@
+---
+id: "[6.15.0]"
+title: "Soluciones preconstruidas y boilerplates de API"
+---
+
+# Soluciones preconstruidas y boilerplates de API
+
+Cada capítulo hasta ahora ha construido cosas a partir de piezas pequeñas — un mux, una cadena de middleware, una comprobación de JWT — a propósito, para que la mecánica quede visible. En proyectos reales no siempre quieres empezar desde un `main.go` vacío. Este capítulo recorre las soluciones preconstruidas del ecosistema Go: generadores de proyectos, estructuras estándar y las librerías que suelen cubrir los huecos alrededor del enrutamiento (ORMs, inyección de dependencias, herramientas de CLI) para que sepas qué existe antes de decidir si echar mano de ello.
+
+---
+
+## Estructura estándar de un proyecto
+
+No hay una única estructura oficial de proyecto Go como la hay en otros ecosistemas, pero `golang-standards/project-layout` en GitHub documenta las convenciones de facto en las que converge la mayoría de los servicios Go medianos y grandes:
+
+```
+myapi/
+  cmd/
+    myapi/
+      main.go        # entry point, wires everything together
+  internal/
+    api/              # HTTP handlers
+    store/             # data access
+    config/            # configuration loading
+  go.mod
+  go.sum
+```
+
+El directorio `internal/` lo hace cumplir el propio compilador de Go: a los paquetes bajo `internal/` solo puede importarlos código cuya raíz esté en el directorio padre de ese `internal/`, lo que es una forma simple e integrada de evitar que los detalles de implementación se filtren hacia una superficie de API pública si algún día publicas esto también como librería.
+
+<DeepDive title="cmd/ para varios binarios">El patrón `cmd/<nombre>/main.go` existe justamente para proyectos que producen más de un binario desde el mismo módulo — por ejemplo, un servidor de API y un proceso worker separado, ambos importando código compartido de `internal/`. Para un servicio de un solo binario, `cmd/myapi/main.go` puede sentirse como un anidamiento innecesario, pero no cuesta nada y deja la puerta abierta si más adelante aparece un segundo binario.</DeepDive>
+
+---
+
+## Generadores de proyectos
+
+En lugar de copiar una estructura a mano, herramientas como `go-blueprint` (`github.com/Melkeydev/go-blueprint`) generan un punto de partida funcional de forma interactiva:
+
+```sh
+go install github.com/Melkeydev/go-blueprint@latest
+go-blueprint create
+```
+
+Te guía con preguntas — qué framework (librería estándar, Gin, Fiber, Echo, Chi), qué driver de base de datos, si incluir archivos de Docker Compose — y genera un proyecto funcional con esas elecciones ya conectadas entre sí. Vale la pena echar mano de esto cuando empiezas un servicio genuinamente nuevo y, de otro modo, pasarías la primera hora solo conectando el mismo boilerplate que ya escribiste una docena de veces.
+
+---
+
+## ORMs y constructores de consultas
+
+Todos los ejemplos hasta ahora han usado un mapa en memoria como almacenamiento para mantener el foco en la capa HTTP, pero las APIs reales necesitan una base de datos real. Dos enfoques comunes en Go:
+
+- **`gorm.io/gorm`**: un ORM completo — los struct tags definen tu esquema, y él genera las consultas, las migraciones y las asociaciones por ti.
+
+```go
+type Product struct {
+	ID    uint    `gorm:"primaryKey"`
+	Name  string
+	Price float64
+}
+
+db.Create(&Product{Name: "Keyboard", Price: 49.99})
+var products []Product
+db.Where("price < ?", 50).Find(&products)
+```
+
+- **`entgo.io/ent`**: un ORM basado en generación de código de Facebook/Meta, donde describes tu esquema en código Go y él genera un cliente totalmente tipado, incluido el recorrido de relaciones al estilo de grafos.
+
+- **`sqlx` (`github.com/jmoiron/sqlx`)**: una capa más delgada sobre `database/sql` que añade el escaneo a structs sin esconder SQL detrás del constructor de consultas de un ORM — un buen punto medio cuando quieres escribir SQL de verdad pero evitar el boilerplate de `rows.Scan(&a, &b, &c)` en cada consulta.
+
+Cuál encaja depende de cuánto quieres que la forma de la base de datos dirija tus tipos Go (ORM) frente a escribir SQL directamente y mapear los resultados (`sqlx`). Ninguna elección es incorrecta; los equipos suelen optar por `sqlx` o `database/sql` puro cuando las consultas son complejas y ajustadas a mano, y por `gorm`/`ent` cuando los modelos cargados de CRUD dominan el código.
+
+---
+
+## Inyección de dependencias
+
+A medida que un servicio crece, conectar a mano en `main.go` un store, un cliente de caché, un logger y varios handlers se vuelve inmanejable. `google/wire` genera ese cableado en tiempo de compilación a partir de un conjunto de funciones «provider», en lugar de hacer reflexión en tiempo de ejecución:
+
+```go
+func provideStore() *Store { return NewStore() }
+func provideAPI(s *Store) *API { return &API{store: s} }
+
+// wire.go (build-tagged, not compiled into the real binary)
+func InitializeAPI() *API {
+	wire.Build(provideStore, provideAPI)
+	return nil
+}
+```
+
+Ejecutar `wire` genera un `wire_gen.go` real con el código de construcción concreto escrito explícitamente — sin magia en tiempo de ejecución, solo menos cableado manual. Para servicios más pequeños, las funciones constructor simples llamadas directamente desde `main` suelen ser más claras que adoptar un framework de DI; `wire` se gana su lugar cuando el grafo de dependencias tiene suficientes ramas como para que el cableado a mano se vuelva propenso a errores.
+
+---
+
+## Herramientas CLI complementarias
+
+La mayoría de los proyectos de API acaban necesitando una CLI complementaria: ejecutar migraciones, sembrar datos, generar un token de administrador. `github.com/spf13/cobra` es la elección estándar, y mueve herramientas como `kubectl` y el generador de sitios estáticos Hugo:
+
+```go
+var rootCmd = &cobra.Command{Use: "myapi"}
+
+var migrateCmd = &cobra.Command{
+	Use:   "migrate",
+	Short: "Run database migrations",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runMigrations()
+	},
+}
+
+func main() {
+	rootCmd.AddCommand(migrateCmd)
+	rootCmd.Execute()
+}
+```
+
+Esto te da `myapi migrate`, `myapi seed` o `myapi serve` como subcomandos claramente separados que comparten el mismo código y la misma configuración que el propio servidor de API.
+
+---
+
+## Otros frameworks que vale la pena conocer
+
+Gin y Fiber, cubiertos en capítulos dedicados, no son las únicas opciones. `github.com/labstack/echo` es un framework veterano basado en `net/http` con una API y una filosofía cercanas a las de Gin — rutas agrupadas, cadenas de middleware, ayudantes para JSON — y vale la pena considerarlo si el equipo existente de un proyecto ya tiene experiencia con Echo; rara vez hay una razón técnica fuerte para preferir uno u otro en una API CRUD típica. Sea cual sea el framework que un generador de boilerplate use por defecto, los patrones CRUD de capítulos anteriores se trasladan directamente, porque todos convergen en la misma forma: un router, una firma de handler y un codificador JSON.
+
+---
+
+## Un punto de partida mínimo y honesto
+
+Juntando las piezas de este capítulo, una estructura razonable para el «día uno» de una nueva API en Go se ve así:
+
+```
+myapi/
+  cmd/myapi/main.go       # calls internal/api.NewServer(cfg) and starts it
+  internal/api/           # net/http, Gin, or Fiber handlers (chapters 4-6)
+  internal/store/         # sqlx or gorm-backed persistence
+  internal/config/        # env-based configuration loading
+  docker-compose.yml       # local Postgres/Redis for development
+  Dockerfile                # multi-stage build (covered in a later chapter)
+  go.mod / go.sum
+```
+
+<Axiom>El trabajo de un boilerplate es quitar la configuración repetitiva, no quitar el entendimiento: úsalo para ahorrarte la primera tarde, no para evitar aprender qué hace realmente cada pieza.</Axiom>
+
+## Preguntas frecuentes
+
+**Si `internal/` es solo una convención en el resto del ecosistema Go, ¿por qué aquí se dice que está «impuesta»?**
+Porque, a diferencia de la mayoría de las convenciones de estructura, esta no es un acuerdo de caballeros: el propio compilador de Go se niega a permitir que código fuera del padre de un directorio `internal/` importe nada de dentro. Renombra ese directorio a `pkg/` o `lib/` y pierdes la garantía por completo; llámalo `internal/` y la toolchain te vigila la superficie de API gratis.
+
+**¿Debería usar `gorm` o `ent` por defecto ya que son ORMs completos, o es `sqlx` un punto de partida más seguro?**
+Ninguno es un valor por defecto seguro y universal: depende de si tu modelo de datos está cargado de CRUD o de consultas. Si la mayoría de tus tablas se mapean limpiamente a structs y quieres que las migraciones se generen por ti, `gorm` o `ent` se ganan su lugar; en el momento en que las consultas se vuelven complejas y ajustadas a mano, pelear con el constructor de consultas de un ORM cuesta más de lo que costaría el estilo `rows.Scan` un poco más manual de `sqlx`.
+
+**¿Es adoptar `google/wire` excesivo para una API pequeña con solo un store y un par de handlers?**
+Normalmente sí. Las funciones constructor simples llamadas directamente desde `main` son más claras para grafos de dependencias pequeños, y `wire` solo empieza a rentabilizarse cuando hay suficientes ramas en el grafo como para que el cableado a mano se vuelva genuinamente propenso a errores. Echar mano de un framework de DI antes de tener ese problema solo añade un paso de build y un archivo `wire_gen.go` que explicarle a la siguiente persona que abra el proyecto.
+
+**¿Elegir la opción Gin de `go-blueprint` en lugar de Fiber o la librería estándar encierra el proyecto en los patrones de ese framework para siempre?**
+En realidad no: la conclusión del capítulo es que, sea cual sea el framework que un generador use por defecto, la forma subyacente es la misma: un router, una firma de handler y un codificador JSON. Los patrones CRUD de capítulos anteriores se trasladan entre Gin, Fiber, Echo y `net/http` puro con solo diferencias cosméticas, así que la elección del generador es mucho menos permanente de lo que parece el primer día.
+
+Ya empieces desde un generador como `go-blueprint` o hagas crecer esta estructura a mano según lo necesite tu proyecto, el objetivo es el mismo: una estructura que escala de un proyecto de fin de semana a un servicio en producción sin una reescritura disruptiva en el medio.
+
+A continuación pasamos a mantener sana una API en funcionamiento: monitoreo de rendimiento y observabilidad.

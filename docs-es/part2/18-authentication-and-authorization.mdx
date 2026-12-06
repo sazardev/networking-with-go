@@ -1,0 +1,276 @@
+---
+id: "[3.18.0]"
+title: "Autenticación y autorización: teoría de seguridad e implementación en Go"
+---
+
+# Autenticación y autorización: teoría de seguridad e implementación en Go
+
+> «El portero de un club hace dos trabajos distintos: revisa tu identificación para confirmar que eres quien dices ser (autenticación) y consulta la lista de invitados para decidir si *esa persona* puede entrar a la sala VIP (autorización). Confundir ambos trabajos es como surgen los bugs de seguridad: verificar quién es alguien no te dice nada sobre lo que tiene permitido hacer.»
+
+---
+
+## Autenticación vs. autorización
+
+Cada handler HTTP que has escrito desde el capítulo de HTTP ha confiado implícitamente en cada petición. Cuando una aplicación importa de verdad (cuentas de usuario, datos privados, funciones de pago), necesita responder dos preguntas distintas en cada petición:
+
+- **Autenticación (authn):** ¿Quién hace esta petición? Probar la identidad: una contraseña, un token, un certificado de cliente.
+- **Autorización (authz):** ¿Tiene permiso esta identidad para hacer *esta cosa en concreto*? Comprobar permisos, roles o propiedad.
+
+Una petición puede estar autenticada (sabemos que es Alice) y aun así no estar autorizada (Alice no es admin). Mantener estas comprobaciones como dos cosas separadas, en dos lugares distintos del código, hace que ambas sean más fáciles de razonar y de testear.
+
+### Esquemas de autenticación comunes
+
+- **Basic Auth:** Nombre de usuario y contraseña enviados (codificados en base64, no cifrados) en cada petición. Sencillo, pero solo seguro sobre TLS.
+- **API keys:** Un token secreto de larga vida que identifica a quien llama, normalmente enviado como header.
+- **Bearer tokens:** Un token (a menudo un JWT o un token de sesión opaco) enviado en un header `Authorization: Bearer <token>`, normalmente emitido tras un paso de login.
+- **mTLS (TLS mutuo):** Cliente y servidor presentan certificados durante el handshake TLS, autenticándose mutuamente en la capa de transporte, antes de que se intercambie ningún dato de aplicación. Se cubre en profundidad en el siguiente capítulo.
+
+<DeepDive title="OAuth 2.0 y OpenID Connect">Los bearer tokens de arriba asumen que tu propio servidor emite y verifica sus propios tokens. **OAuth 2.0** resuelve un problema relacionado pero distinto: dejar que un usuario conceda a una aplicación *de terceros* acceso limitado a sus datos en *otro* servicio, sin entregar a esa aplicación su contraseña. El usuario se autentica con el servicio dueño de los datos, que a cambio emite a la app de terceros un token de acceso con alcance limitado. **OpenID Connect** añade la identidad encima: estandariza un ID token, casi siempre un JWT, que le dice al cliente quién es el usuario. «Iniciar sesión con Google» en el sitio de otra persona es ambas cosas a la vez.</DeepDive>
+
+<Axiom>La autenticación responde «quién eres»; la autorización responde «qué puedes hacer»; un token es una respuesta portátil y a prueba de manipulación a la primera pregunta que un servidor puede comprobar sin volver a preguntarla.</Axiom>
+
+---
+
+## Implementación en Go: Basic Auth HTTP
+
+El tipo `Request` de `net/http` parsea el header `Authorization` por ti:
+
+```go
+func basicAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || !validCredentials(user, pass) {
+			w.Header().Set(
+				"WWW-Authenticate", `Basic realm="restricted"`,
+			)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Es el mismo patrón de envoltura con middleware que se usa para logging y otras preocupaciones transversales: una función que recibe un `http.Handler` y devuelve uno nuevo, permitiéndote poner la autenticación delante de cualquier handler sin tocar su lógica.
+
+<Warning title="Nunca compares secretos con ==">Comparar contraseñas o tokens con `==` filtra información de timing que un atacante puede aprovechar para adivinar el valor byte a byte. Usa `crypto/subtle.ConstantTimeCompare` para cualquier comparación de secretos.</Warning>
+
+```go
+import "crypto/subtle"
+
+func validCredentials(user, pass string) bool {
+	expectedUser := []byte("admin")
+	expectedPass := []byte(storedPasswordHash) // never store plaintext
+	return subtle.ConstantTimeCompare([]byte(user), expectedUser) == 1 &&
+		subtle.ConstantTimeCompare([]byte(pass), expectedPass) == 1
+}
+```
+
+<Warning title="Basic Auth no tiene un logout real">Los navegadores cachean las credenciales de Basic Auth durante la sesión y las reenvían automáticamente al mismo realm, así que no hay forma limpia de «cerrar sesión» salvo cerrar el navegador o cambiar la contraseña: no hay sesión del lado del servidor que invalidar. Sumado a que las credenciales viajan en cada petición (base64 es codificación, no cifrado), trata Basic Auth como algo solo para TLS y resérvalo para llamadas máquina a máquina, no para flujos de login orientados a usuarios.</Warning>
+
+---
+
+## Hashear contraseñas correctamente
+
+Nunca guardes contraseñas en texto plano, y nunca las hashees con un hash rápido de propósito general como SHA-256 a secas: está *diseñado* para ser rápido, que es justo lo que abarata el brute force de una base de datos de contraseñas robada. Las contraseñas necesitan un hash lento, con sal y adaptativo. La biblioteca estándar no incluye uno, así que la respuesta aceptada del ecosistema Go es `golang.org/x/crypto/bcrypt`, mantenida por el equipo de Go como una extensión de la biblioteca estándar:
+
+```go
+import "golang.org/x/crypto/bcrypt"
+
+func hashPassword(plain string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	return string(hash), err
+}
+
+func checkPassword(hash, plain string) bool {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+```
+
+`bcrypt` incrusta automáticamente una sal aleatoria en su salida y tarda deliberadamente milisegundos en calcularse: ese coste es precisamente el objetivo.
+
+<Warning title="bcrypt trunca en silencio a partir de 72 bytes">`bcrypt.GenerateFromPassword` solo mira los primeros 72 bytes de su entrada; todo lo que venga después se ignora en silencio en vez de rechazarse. Rara vez importa con contraseñas típicas, pero una función de «pega tu passphrase completa» puede acabar validando solo un prefijo de lo que escribió el usuario, debilitando la contraseña efectiva sin devolver ningún error. Si necesitas admitir entrada de longitud arbitraria de forma segura, hashela primero con SHA-256 y pasa ese digest de longitud fija a bcrypt, o cambia a `golang.org/x/crypto/argon2`, que no tiene ese límite.</Warning>
+
+<DeepDive title="Elegir un cost factor y alternativas a bcrypt">`bcrypt.DefaultCost` (10) aproximadamente duplica el tiempo de hashing por incremento: cada `+1` duplica tanto el coste de brute force del atacante como el tiempo de CPU de tu servidor por login. La recomendación actual de OWASP se inclina por `argon2id` (`golang.org/x/crypto/argon2`) para sistemas nuevos, ya que es ajustable en coste de memoria además de en coste de tiempo, resistiendo mejor el cracking con GPU y ASIC que el diseño de bcrypt, limitado a CPU. Aun así bcrypt sigue siendo razonable: probado en batalla, sin ruptura práctica conocida y sin más ajuste que el cost factor.</DeepDive>
+
+---
+
+## Autenticación basada en tokens
+
+Para APIs, un patrón común emite un token firmado tras el login, que el cliente envía en cada petición posterior en lugar de reenviar las credenciales. No necesitas una biblioteca JWT de terceros para entender o construir el mecanismo central: un token firmado es solo un payload más una firma HMAC que demuestra que no fue manipulado:
+
+<Warning title="Nunca hardcodees el secreto de firma">`secretKey` de abajo es un string literal por brevedad del ejemplo: en código real eso es un bug de seguridad crítico. Cualquiera con acceso de lectura al código fuente (o a un binario decompilado) puede falsificar tokens válidos para cualquier usuario. Carga los secretos de firma desde una variable de entorno o un gestor de secretos, genéralos con `crypto/rand` con una longitud adecuada para el hash (al menos 32 bytes aleatorios para HMAC-SHA256) y rótalos periódicamente, lo que implica que el verificador debe aceptar tanto la clave actual como la inmediatamente anterior durante una ventana de rotación.</Warning>
+
+```go
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+var secretKey = []byte("server-only-secret-key") // load from env/secrets
+
+func issueToken(userID string) string {
+	payload := fmt.Sprintf(
+		"%s|%d", userID, time.Now().Add(1*time.Hour).Unix())
+	mac := hmac.New(sha256.New, secretKey)
+	mac.Write([]byte(payload))
+	sig := base64.URLEncoding.EncodeToString(mac.Sum(nil))
+	return base64.URLEncoding.EncodeToString([]byte(payload)) + "." + sig
+}
+
+// revocationList lets a still-unexpired token be invalidated immediately
+// — on logout, or when a token is suspected compromised — something a
+// self-contained signature check alone can never do: a valid signature
+// only proves the token wasn't tampered with, not that it's still wanted.
+type revocationList struct {
+	mu      sync.Mutex
+	revoked map[string]time.Time // signature -> time of revocation
+}
+
+func newRevocationList() *revocationList {
+	return &revocationList{revoked: make(map[string]time.Time)}
+}
+
+func (r *revocationList) revoke(sig string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.revoked[sig] = time.Now()
+}
+
+func (r *revocationList) isRevoked(sig string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, revoked := r.revoked[sig]
+	return revoked
+}
+
+func verifyToken(
+	token string, revoked *revocationList,
+) (userID string, ok bool) {
+	parts := strings.SplitN(token, ".", 2)
+	if len(parts) != 2 {
+		return "", false
+	}
+	payloadBytes, err := base64.URLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", false
+	}
+
+	mac := hmac.New(sha256.New, secretKey)
+	mac.Write(payloadBytes)
+	expectedSig := base64.URLEncoding.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expectedSig), []byte(parts[1])) {
+		// signature mismatch — token was tampered with or forged
+		return "", false
+	}
+	if revoked.isRevoked(parts[1]) {
+		return "", false // valid signature, but explicitly logged out
+	}
+
+	fields := strings.SplitN(string(payloadBytes), "|", 2)
+	if len(fields) != 2 {
+		return "", false
+	}
+	var expiry int64
+	if _, err := fmt.Sscanf(fields[1], "%d", &expiry); err != nil {
+		return "", false
+	}
+	if time.Now().Unix() > expiry {
+		return "", false // expired
+	}
+	return fields[0], true
+}
+```
+
+Estructuralmente es la misma idea que implementa un JWT: un payload más una firma que el servidor puede verificar sin una ida y vuelta a la base de datos, ya que la firma misma demuestra que el payload no fue alterado. Se usa `hmac.Equal` (no `==`) por la misma razón de tiempo constante que en la comparación de contraseñas de arriba. Fíjate también en que la versión original de `verifyToken` ignoraba el error de `fmt.Sscanf` y nunca comprobaba `len(fields)`, lo que significa que un payload malformado podía hacer panic en `fields[1]` o parsear en silencio una expiración falsa como `0`: ambas cosas están corregidas arriba.
+
+<DeepDive title="Cómo se corresponde esto con un JWT real">Un JSON Web Token real usa la misma forma de tres partes (header, payload, firma, codificadas en base64url y separadas por puntos), pero formaliza el payload como un objeto JSON de *claims* en lugar de un string delimitado por barras: `iss` (emisor), `sub` (sujeto), `exp` (expiración, un timestamp Unix), `aud` (audiencia), más cualquier claim personalizado. El header también indica el algoritmo de firma (`HS256`, `RS256`, ...), una trampa bien conocida de JWT: los verificadores ingenuos que confían en el algoritmo indicado en un token proporcionado por el atacante, en lugar de fijar el esperado en el servidor, pueden ser engañados para aceptar un token firmado con un algoritmo más débil o ausente (el ataque «`alg: none`»). Bibliotecas como `github.com/golang-jwt/jwt` lo manejan correctamente; un verificador hecho a mano debe hardcodear el algoritmo esperado en lugar de confiar en el header del propio token.</DeepDive>
+
+<Warning title="Permite un poco de desfase de reloj, pero no ninguno">Comparar `time.Now().Unix() > expiry` con tolerancia cero significa que un token puede rechazarse antes de tiempo solo porque el reloj del servidor que verifica va ligeramente adelantado respecto al del emisor: algo que ocurre de verdad cuando los hosts no están perfectamente sincronizados. Los verificadores de producción suelen permitir un pequeño margen (unos segundos). El error opuesto, un margen demasiado grande, alarga cuánto tiempo sigue siendo usable un token expirado o revocado, así que mantenlo pequeño.</Warning>
+
+<Axiom>Una firma demuestra que un token no fue alterado; no dice nada sobre si el token sigue siendo deseado: para eso están la revocación y la expiración.</Axiom>
+
+---
+
+## Implementación en Go: middleware de autorización
+
+Una vez autenticada una petición, la autorización es una comprobación aparte: normalmente comparar el rol de la identidad autenticada con lo que requiere la acción solicitada:
+
+```go
+type contextKey string
+
+const userIDKey contextKey = "userID"
+
+func requireRole(
+	role string, revoked *revocationList, next http.Handler,
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		userID, ok := verifyToken(token, revoked)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !userHasRole(userID, role) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userIDKey, userID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+**Pruébalo tú mismo:** amplía el middleware de arriba hasta convertirlo en un servidor de autenticación completo: un handler `/login` que compruebe una contraseña y emita un JWT, este middleware `requireAuth` protegiendo una ruta protegida y una comprobación `requireRole` encima para un endpoint solo para admins. Todavía no hay un archivo de ejercicio incluido para este capítulo, así que constrúyelo con las piezas de arriba.
+
+Adjuntar el ID del usuario autenticado al `context.Context` de la petición (el mismo tipo de contexto usado para cancelación antes en el libro) permite a los handlers posteriores recuperar «quién hace esta petición» sin volver a parsear el token, usando `r.Context().Value(userIDKey)`.
+
+Fíjate en los códigos de estado distintos: `401 Unauthorized` significa «no sé quién eres», mientras que `403 Forbidden` significa «sé quién eres, y la respuesta es no»: un reflejo directo de la separación authn/authz a nivel HTTP.
+
+<DeepDive title="Por qué contextKey es su propio tipo">`userIDKey` es un tipo con nombre (`contextKey`), no un `string` pelado. Las claves de `context.WithValue` se comparan por tipo y por valor, así que una clave `"userID"` de tipo string podría colisionar en silencio con un paquete no relacionado que guarde un valor bajo ese mismo string: una fuente difícil de depurar de valores de contexto que se sobrescriben entre sí. Un tipo pequeño no exportado por paquete es el idioma estándar para evitar esa colisión.</DeepDive>
+
+<Warning title="Un middleware ausente es un bypass silencioso">`requireRole` solo protege una ruta si cada handler de esa ruta está envuelto con él. Un endpoint nuevo que olvide envolver su handler queda accesible para cualquiera, sin ningún error ni línea de log que señale el fallo: el fallo es silencioso por omisión, no por una comprobación fallida. Prefiere aplicar la autorización a nivel de router (grupos de rutas completos) antes que acordarte handler por handler, y considera una ruta catch-all de denegación por defecto para que una ruta sin coincidencia falle cerrada en lugar de colarse sin autenticar.</Warning>
+
+---
+
+## Pruébalo tú mismo: logout y jerarquías de roles
+
+- **Conecta el logout.** Añade un handler que extraiga la firma del token y llame a `revoked.revoke(sig)`, y luego confirma que una petición posterior con ese token se rechaza aunque no haya expirado.
+- **Escribe un test table-driven.** Usando `net/http/httptest`, prueba `requireRole` con cuatro casos: sin token, token expirado, rol incorrecto, éxito: los fallos de authn y authz deben devolver códigos de estado distintos.
+- **Añade una jerarquía de roles.** Sustituye la comprobación de un solo string en `userHasRole` por una lista ordenada (`"viewer" < "editor" < "admin"`) para que `requireRole("editor", ...)` también acepte a quien llama con `"admin"`.
+- **Simula desfase de reloj.** Atrasa la noción de «ahora» de un test unos segundos más allá de `expiry` y confirma que tu margen (el deep dive de arriba) se comporta como esperas en el límite.
+
+---
+
+## Preguntas frecuentes
+
+**Si un token tiene una firma válida, ¿por qué el código sigue comprobando una lista de revocación?**
+Porque una firma solo demuestra que el payload no fue manipulado: no dice nada sobre si el token sigue siendo deseado, que es justo lo que señala el axioma de cierre de la sección de tokens. Por eso `verifyToken` comprueba `revoked.isRevoked(parts[1])` incluso después de que pase la comprobación HMAC: un usuario que cierra sesión debe dejar de ser de confianza de inmediato, no solo cuando su token, aún sin expirar, finalmente caduque por su cuenta.
+
+**¿Por qué el capítulo se molesta en hacer a mano un token HMAC en lugar de recurrir directamente a una biblioteca JWT desde el principio?**
+Para que el mecanismo quede a la vista: un token firmado es de verdad solo un payload más una firma que el servidor puede recalcular y comparar, sin necesidad de una ida y vuelta a la base de datos. Una vez claro eso, el deep dive de JWT muestra cómo un JWT real tiene la misma forma de tres partes, base64url y separada por puntos, solo que con el payload formalizado como claims JSON como `sub` y `exp`, y un header que indica el algoritmo de firma.
+
+**¿Debería alguna vez comparar una contraseña o un token enviados con `==`?**
+No: `==` sobre secretos filtra información de timing que un atacante puede explotar para adivinar un valor byte a byte, ya que una discrepancia en el primer byte retorna una fracción más rápido que una discrepancia en el último. Este capítulo usa `crypto/subtle.ConstantTimeCompare` para las credenciales de Basic Auth y `hmac.Equal` para la firma del token precisamente para cerrar ese canal lateral.
+
+**¿Por qué bcrypt en lugar de simplemente hashear contraseñas con SHA-256?**
+Porque SHA-256 está diseñado para ser rápido, y rápido es exactamente la propiedad que abarata el brute force de una base de datos de contraseñas robada. `bcrypt.GenerateFromPassword` es deliberadamente lento y adaptativo, incrusta su propia sal y sigue estando probado en batalla sin ruptura práctica conocida, aunque el deep dive del capítulo señala `argon2id` como la elección actual de OWASP para sistemas nuevos, ya que también puede ajustarse en coste de memoria.
+
+**¿Cuál es la diferencia real entre una respuesta 401 y una 403, y por qué importa?**
+`401 Unauthorized` significa que el servidor no sabe quién hace la petición: la autenticación falló o nunca se intentó. `403 Forbidden` significa que el servidor sabe exactamente quién eres y ha decidido que la respuesta sigue siendo no: la autorización falló. Devolver el equivocado difumina la separación authn/authz sobre la que está construido todo el capítulo, y por eso `requireRole` en este capítulo devuelve deliberadamente códigos de estado distintos para esas dos rutas de fallo.
+
+---
+
+## Puntos clave
+
+- La autenticación prueba la identidad; la autorización decide qué puede hacer esa identidad. Mantén las comprobaciones separadas.
+- Usa `crypto/subtle.ConstantTimeCompare` o `hmac.Equal` para cualquier comparación de secretos: nunca `==`.
+- Hashea las contraseñas con un algoritmo adaptativo y con sal como bcrypt: nunca con un hash rápido de propósito general.
+- Los tokens firmados (basados en HMAC, o una biblioteca JWT completa) permiten a un servidor verificar la identidad de quien llama sin consultar la base de datos en cada petición.
+- Una firma por sí sola no puede expresar «sesión cerrada»: combina tokens de vida corta con una comprobación de revocación para todo lo que necesite invalidación inmediata.
+- `401` vs. `403` no es una elección estilística: comunica qué mitad de la separación authn/authz falló.

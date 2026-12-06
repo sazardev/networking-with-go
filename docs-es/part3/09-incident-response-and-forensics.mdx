@@ -1,0 +1,126 @@
+---
+id: "[5.9.0]"
+title: "Respuesta a incidentes y forense"
+---
+
+# Respuesta a incidentes y forense
+
+> "Un pentest pregunta «¿puede alguien entrar?» de antemano. La respuesta a incidentes pregunta «alguien entró, ¿y ahora qué?» después. Ambos importan, pero solo uno de ellos ocurre en el peor día de tu semana."
+
+---
+
+## De la prevención a la respuesta
+
+Todo lo anterior en la Parte 3 ha tratado de reducir las probabilidades y el impacto de un ataque: modelar amenazas, cerrar vectores de ataque comunes, escanear en busca de debilidades, probar defensas. **La respuesta a incidentes (IR)** es lo que ocurre cuando, a pesar de todo eso, algo malo sucede igualmente: un host comprometido, datos exfiltrados, una caída inexplicable que resulta ser maliciosa. Ninguna cantidad de prevención hace innecesaria la IR; solo reduce la frecuencia con la que la necesitas.
+
+---
+
+## El ciclo de vida de la respuesta a incidentes
+
+El modelo NIST, ampliamente enseñado, divide la respuesta a incidentes en cuatro fases:
+
+<DeepDive title="Las cuatro fases de la IR">**Preparación** — todo lo que se hace antes de un incidente: logging habilitado y retenido, monitorización en marcha, un plan de IR escrito, contactos y rutas de escalamiento conocidos de antemano. **Detección y análisis** — notar que algo realmente va mal y averiguar qué es: qué sistemas, qué acceso, cuál es el alcance probable. **Contención, erradicación y recuperación** — detener la hemorragia (aislar los hosts afectados), eliminar la causa (revocar credenciales robadas, quitar el malware, cerrar el punto de entrada) y restaurar la operación normal. **Actividad posterior al incidente** — la revisión de lecciones aprendidas: qué permitió que esto pasara, qué debería cambiar y actualizar la fase de preparación para la próxima vez.</DeepDive>
+
+Fíjate que el ciclo se cierra sobre sí mismo: una buena revisión posterior al incidente fortalece directamente la preparación para el siguiente, y por eso las organizaciones maduras tratan cada incidente, por pequeño que sea, como una oportunidad para mejorar en lugar de solo una emergencia que sobrellevar.
+
+---
+
+## Evidencia de red: qué mirar
+
+Para incidentes específicamente orientados a la red, algunas categorías de evidencia se repiten constantemente:
+
+- **Capturas de paquetes** — una captura completa o filtrada (Capítulo 5.5) alrededor del período de tiempo sospechoso puede mostrar exactamente qué se envió y recibió, lo que a menudo es el único registro inequívoco de lo que realmente ocurrió en el cable.
+- **Logs de NetFlow/conexiones** — incluso sin el contenido completo de los paquetes, los registros de quién habló con quién, cuándo y cuántos datos se movieron pueden revelar un patrón de exfiltración de datos o una conexión inesperada de interno a externo.
+- **Logs de aplicaciones y del sistema** — los intentos de autenticación, los logs de errores y los logs de acceso a menudo muestran las primeras señales de una intrusión, mucho antes de que se convierta en una caída evidente.
+- **Logs de consultas DNS** — el malware con frecuencia se comunica con un dominio de mando y control antes de hacer cualquier otra cosa; los logs de DNS pueden detectarlo incluso cuando el payload en sí está cifrado.
+
+---
+
+## Cadena de custodia
+
+Si un incidente podría desembocar en acciones legales, disciplina laboral o reporte regulatorio, el manejo de la evidencia importa tanto como su descubrimiento. **Cadena de custodia** significa poder demostrar, sin saltos, quién recolectó cada pieza de evidencia, cuándo, cómo se almacenó y que no se alteró en el camino. En la práctica esto significa: calcular el hash de los archivos capturados de inmediato (para que cualquier modificación posterior sea detectable), registrar quién accedió a la evidencia y cuándo, y preferir copias de solo lectura antes que trabajar directamente contra un sistema vivo y mutable.
+
+<Warning title="El manejo de evidencia tiene peso legal">Cómo recolectas y almacenas la evidencia durante un incidente puede determinar si será utilizable más tarde: en una investigación interna, un procedimiento legal o una divulgación regulatoria. En caso de duda, involucra a asesoría legal y, si está disponible, a alguien con formación específica en forense digital antes de alterar cualquier cosa en un sistema potencialmente comprometido.</Warning>
+
+---
+
+## Un pequeño ejemplo en Go: marcar líneas de log sospechosas
+
+Las herramientas reales de IR van desde plataformas SIEM (cubiertas en un capítulo posterior) hasta suites forenses hechas a propósito, pero la idea subyacente de coincidencia de patrones es lo bastante simple para esbozarla directamente: una pequeña herramienta de triaje que marca las líneas de log que coinciden con patrones sospechosos conocidos, para que una persona revisora concentre la atención donde es más probable que importe:
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// suspiciousPatterns is a deliberately small, illustrative list; a real
+// triage tool would draw from a much larger, maintained rule set.
+var suspiciousPatterns = []string{
+	"Failed password",
+	"authentication failure",
+	"unexpected EOF",
+	"root login",
+}
+
+func triage(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open log: %w", err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := scanner.Text()
+		for _, pattern := range suspiciousPatterns {
+			if strings.Contains(line, pattern) {
+				fmt.Printf("line %d: matched %q: %s\n",
+					lineNum, pattern, line)
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: triage <logfile>")
+		os.Exit(1)
+	}
+	if err := triage(os.Args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+```
+
+Esto es intencionalmente simple: un pipeline de detección real usaría logs estructurados, correlacionaría varias fuentes y puntuaría en lugar de solo coincidir subcadenas, pero el bucle central (leer, comparar contra patrones conocidos como malos, exponer para su revisión) es la misma forma que subyace a herramientas mucho más sofisticadas.
+
+---
+
+## Forense vs. respuesta
+
+**La respuesta a incidentes** trata de restaurar una operación normal y segura tan rápido como sea razonablemente posible. **La forense** trata de entender, con tanto detalle verificado como sea posible, exactamente qué pasó: a veces después de los hechos, a veces en paralelo con la respuesta. Los dos objetivos pueden tirar en direcciones diferentes: la respuesta quiere aislar y reconstruir un host comprometido de inmediato; la forense quiere preservarlo exactamente tal cual para su análisis. Un plan de IR maduro decide de antemano cómo equilibrar esa tensión en lugar de improvisarla en vivo, en mitad del incidente.
+
+---
+
+## Preguntas frecuentes
+
+**Si encuentro un host comprometido, ¿no debería simplemente desenchufarlo de inmediato?**
+No necesariamente, y esta es exactamente la tensión que describe la sección anterior: cortar la energía de inmediato puede destruir evidencia volátil como procesos en ejecución y conexiones de red que solo existen en memoria, mientras que dejarlo encendido arriesga que el atacante lo note y siga borrando sus huellas. Un plan de IR maduro resuelve esta disyuntiva de antemano (aislar primero a nivel de red, capturar la memoria antes de apagar, o lo que encaje con la organización) en lugar de que alguien adivine bajo presión durante el incidente real.
+
+**¿Por qué molestarse en calcular hashes de los archivos de evidencia si nadie los ha tocado?**
+Calcular el hash justo después de la recolección no se trata de desconfiar de quien recolecta: se trata de poder demostrar, más tarde, que nada cambió después de ese momento, que es toda la sustancia de la cadena de custodia. Sin un hash tomado en el momento de la recolección, no hay forma de demostrarle a un tribunal, a un regulador o incluso a tu propio equipo legal que el archivo que presentas es idéntico al que realmente estaba en el sistema comprometido.
+
+**¿Puede la herramienta de triaje de logs de este capítulo reemplazar un SIEM real?**
+No, y no es lo que intenta: es una ilustración deliberadamente pequeña de la idea central de coincidencia de patrones (leer una línea, comprobarla contra patrones conocidos como malos, exponerla para una persona) que escala a herramientas mucho más sofisticadas. Un pipeline de detección real correlaciona logs estructurados de muchas fuentes y puntúa los hallazgos en lugar de solo coincidir subcadenas en un solo archivo, pero el bucle subyacente es genuinamente la misma forma.
+
+**¿Cómo se relaciona la respuesta a incidentes con el pentesting del capítulo anterior?**
+Son imágenes espejo apuntadas al mismo riesgo desde direcciones opuestas: un pentest pregunta «¿podría alguien entrar?» en condiciones controladas y autorizadas, mientras que la IR responde «alguien entró, ¿y ahora qué?» de verdad. Un informe de pentest bien llevado a menudo se convierte en insumo de la fase de preparación para la IR: saber de antemano qué caminos es probable que tome un atacante hace más rápidas la detección y la contención cuando finalmente ocurre un incidente real.

@@ -1,0 +1,364 @@
+---
+id: "[3.14.0]"
+title: "Aplicaciones de transferencia de archivos: protocolos e implementación en Go"
+---
+
+# Aplicaciones de transferencia de archivos: protocolos e implementación en Go
+
+> "Enviar un mensaje de chat es como pasar una nota por el aula. Enviar un archivo es como pasar una caja entera de documentos: tienes que decir qué tan grande es la caja, asegurarte de que nada se caiga por el camino y confirmar que el destinatario recibió hasta la última página. Eso es la transferencia de archivos."
+
+---
+
+## De los mensajes a los archivos
+
+En el capítulo de la aplicación de chat, cada mensaje era pequeño y autocontenido: una línea de texto, enviada y mostrada casi al instante. La transferencia de archivos introduce un conjunto nuevo de problemas que los mensajes de texto pequeños nunca exponen:
+
+- **Tamaño:** Un archivo puede tener unos pocos bytes o varios gigabytes. No siempre puedes asumir que cabe en una sola llamada a `Read`, ni siquiera en memoria.
+- **Framing:** TCP te entrega un flujo de bytes sin un concepto incorporado de "dónde termina un archivo". Tu protocolo tiene que decirlo explícitamente.
+- **Integridad:** Un byte perdido o corrupto en un mensaje de chat es una molestia menor. Un byte perdido en un ejecutable o en un backup de base de datos puede ser catastrófico.
+- **Progreso y reanudación:** Las transferencias grandes toman tiempo, y los usuarios esperan ver el progreso y, idealmente, reanudar tras un fallo en lugar de empezar de nuevo.
+
+Nada de esto requiere un protocolo nuevo desde cero. Requiere ser deliberado con el *framing* (cómo sabe el receptor cuánto leer) y reutilizar herramientas que Go ya te da: `io.Copy`, `io.Reader`/`io.Writer`, y el paquete `net` que vienes usando desde el capítulo de TCP.
+
+---
+
+## Un vistazo a protocolos reales de transferencia de archivos
+
+- **FTP (File Transfer Protocol):** Uno de los protocolos de internet más antiguos, con conexiones separadas de control y datos. Sigue existiendo, pero su falta de cifrado incorporado y sus incómodos modos activo/pasivo han empujado a la mayoría de los sistemas hacia alternativas.
+- **SFTP:** Transferencia de archivos sobre SSH: cifrada, autenticada y con una sola conexión. Común en herramientas de operaciones.
+- **Subidas/descargas por HTTP:** Como HTTP ya resolvió el framing (`Content-Length`, codificación de transferencia chunked) y es universalmente soportado, `PUT`/`POST` en HTTP plano y las subidas multipart se han convertido en la forma de facto en que la mayoría de las aplicaciones mueven archivos hoy.
+- **Protocolos TCP personalizados:** Para herramientas internas, sincronización peer-to-peer o cualquier cosa sensible al rendimiento, los equipos suelen construir un pequeño protocolo de framing personalizado sobre TCP crudo, exactamente lo que ya tenemos las herramientas para construir.
+
+Vamos a implementar dos de estos enfoques: un protocolo TCP personalizado mínimo, y una transferencia basada en HTTP usando `net/http` de la biblioteca estándar.
+
+---
+
+## Diseñar un protocolo de framing simple
+
+La idea central del framing: antes de enviar los bytes del archivo, envía un header pequeño de formato fijo que describa lo que viene. Un header mínimo funcional es:
+
+```
+[8 bytes: file size, big-endian uint64][file name length: 2 bytes]
+[file name][file bytes...]
+```
+
+Una vez que el receptor lee el header, sabe exactamente cuántos bytes esperar después, y puede dejar de leer (o escribir a disco) en el punto preciso: sin ambigüedad sobre dónde termina el archivo.
+
+<DeepDive title="¿Por qué no simplemente leer hasta EOF?">Leer hasta que la conexión se cierre solo funciona si abres una conexión *nueva* por archivo y la cierras justo después. Está bien para una herramienta pequeña, pero echa por tierra la reutilización de conexiones y hace imposible multiplexar varios archivos sobre una sola conexión. Enviar una longitud explícita por delante es el mismo principio que HTTP usa con `Content-Length`.</DeepDive>
+
+---
+
+## Implementación en Go: un protocolo TCP personalizado de transferencia de archivos
+
+**Servidor** (acepta una conexión, lee el header y luego transmite el cuerpo del archivo a disco):
+
+```go
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+)
+
+func handleConn(conn net.Conn) {
+	defer conn.Close()
+
+	// 1. Read the 8-byte size prefix.
+	var size uint64
+	if err := binary.Read(conn, binary.BigEndian, &size); err != nil {
+		fmt.Println("failed to read size:", err)
+		return
+	}
+
+	// 2. Read the 2-byte name length, then the name itself.
+	var nameLen uint16
+	if err := binary.Read(conn, binary.BigEndian, &nameLen); err != nil {
+		fmt.Println("failed to read name length:", err)
+		return
+	}
+	nameBuf := make([]byte, nameLen)
+	if _, err := io.ReadFull(conn, nameBuf); err != nil {
+		fmt.Println("failed to read name:", err)
+		return
+	}
+	name := string(nameBuf)
+
+	// 3. Create the destination file and copy exactly `size` bytes into it.
+	out, err := os.Create("received_" + name)
+	if err != nil {
+		fmt.Println("failed to create file:", err)
+		return
+	}
+	defer out.Close()
+
+	// io.CopyN stops after exactly `size` bytes, protecting us from a
+	// misbehaving or malicious client sending more than it declared.
+	written, err := io.CopyN(out, conn, int64(size))
+	if err != nil && err != io.EOF {
+		fmt.Println("transfer error:", err)
+		return
+	}
+	fmt.Printf("received %q (%d bytes)\n", name, written)
+}
+
+func main() {
+	ln, err := net.Listen("tcp", ":9100")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("file server listening on :9100")
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go handleConn(conn)
+	}
+}
+```
+
+[Ejercicio: servidor de transferencia de archivos TCP](../../exercises/part2/14-tcp-file-transfer-server/main.go)
+
+<Warning title="Las goroutines sin límite son una fuga de recursos esperando a ocurrir">`for { conn, _ := ln.Accept(); go handleConn(conn) }` crea una goroutine por conexión sin límite superior. Cada goroutine mantiene un descriptor de archivo y una pila, así que una ráfaga de conexiones (o un cliente abriendo miles a propósito) puede agotar la memoria o los descriptores de archivo antes de que ninguna transferencia individual se comporte mal. Los servidores en producción limitan la concurrencia con un channel con buffer usado como semáforo (`sem := make(chan struct{}, maxConns)`, luego `sem <- struct{}{}` antes de manejar y `<-sem` al terminar) o con un pool de workers que saca conexiones de una cola.</Warning>
+
+**Cliente** (envía un archivo local con el header correspondiente):
+
+```go
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// dialWithRetry attempts to connect up to attempts times, backing off
+// between failures. A bare net.Dial in production code is often too
+// fragile: a server still starting up, a brief network blip, or a load
+// balancer mid-failover can all cause a single dial to fail even though
+// the destination is reachable moments later.
+func dialWithRetry(
+	addr string, attempts int, backoff time.Duration,
+) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		conn, err := dialer.Dial("tcp", addr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		time.Sleep(backoff * time.Duration(i+1))
+	}
+	return nil, fmt.Errorf("after %d attempts: %w", attempts, lastErr)
+}
+
+func sendFile(path, addr string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	conn, err := dialWithRetry(addr, 3, 500*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	name := filepath.Base(path)
+
+	// Write the header: size, then name length, then name.
+	size := uint64(info.Size())
+	if err := binary.Write(conn, binary.BigEndian, size); err != nil {
+		return err
+	}
+	nameLen := uint16(len(name))
+	if err := binary.Write(conn, binary.BigEndian, nameLen); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte(name)); err != nil {
+		return err
+	}
+
+	// io.Copy streams the file in chunks — it never loads the whole
+	// file into memory, so this works the same for a 1 KB file or a 10 GB one.
+	sent, err := io.Copy(conn, f)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("sent %d bytes\n", sent)
+	return nil
+}
+
+func main() {
+	if err := sendFile(os.Args[1], "localhost:9100"); err != nil {
+		fmt.Println("error:", err)
+		os.Exit(1)
+	}
+}
+```
+
+[Ejercicio: cliente de transferencia de archivos TCP](../../exercises/part2/14-tcp-file-transfer-client/main.go)
+
+<Warning title="Nunca confíes en el tamaño declarado">Un cliente malicioso o con bugs puede mentir sobre el prefijo de tamaño. `io.CopyN` limita cuánto lee el servidor, pero el código en producción también debería imponer un tamaño máximo de archivo y validar el nombre del archivo (rechazar `../` path traversal) antes de escribir a disco.</Warning>
+
+<DeepDive title="¿Cuánto lee io.Copy a la vez?">`io.Copy` no mueve el archivo completo en una sola syscall. Internamente asigna un buffer de 32 KB (a menos que el origen o el destino implemente una ruta más rápida; mira la nota sobre zero-copy más adelante en este capítulo) y hace un bucle: lee hasta 32 KB, lo escribe, repite. Por eso el uso de memoria se mantiene plano sin importar el tamaño del archivo, y por eso `io.CopyN` es simplemente el mismo bucle con un contador que se detiene una vez copiado el número de bytes pedido. Si 32 KB es muy poco para tu carga de trabajo (muchas lecturas pequeñas agregan overhead de syscalls) o demasiado (quieres granularidad de progreso más fina), `io.CopyBuffer` te permite pasar tu propio buffer.</DeepDive>
+
+<Axiom>El framing es una promesa sobre *cuánto*, no sobre *cuándo*: el receptor nunca tiene que adivinar dónde termina un archivo si el emisor lo dice de antemano.</Axiom>
+
+---
+
+## Implementación en Go: transferencia de archivos por HTTP
+
+Como HTTP ya se encarga del framing, las subidas y descargas a menudo no necesitan casi ningún trabajo de protocolo personalizado: solo el servidor estándar `net/http` y el parseo de formularios `multipart` que viste al trabajar con payloads JSON y XML.
+
+**Manejador de subida:**
+
+```go
+func uploadHandler(w http.ResponseWriter, r *http.Request) {
+	// 32 MB is the memory ceiling for parsed form parts; larger files
+	// spill over to temporary disk files automatically.
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		http.Error(w, "bad upload", http.StatusBadRequest)
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "missing file field", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	dst, err := os.Create("uploads/" + filepath.Base(header.Filename))
+	if err != nil {
+		http.Error(w, "server error", http.StatusInternalServerError)
+		return
+	}
+	defer dst.Close()
+
+	written, err := io.Copy(dst, file)
+	if err != nil {
+		http.Error(w, "write failed", http.StatusInternalServerError)
+		return
+	}
+	fmt.Fprintf(w, "uploaded %d bytes as %s\n", written, header.Filename)
+}
+```
+
+**Manejador de descarga**, usando `http.ServeFile`, que establece `Content-Length`, respeta las peticiones `Range` para descargas reanudables y transmite directamente desde disco:
+
+```go
+func downloadHandler(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.URL.Query().Get("name"))
+	http.ServeFile(w, r, filepath.Join("uploads", name))
+}
+```
+
+[Ejercicio: subida/descarga de archivos por HTTP](../../exercises/part2/14-http-file-transfer/main.go)
+
+Vale la pena detenerse en `http.ServeFile`: ya implementa peticiones condicionales (`If-Modified-Since`) y peticiones de rango de bytes, que es exactamente el mecanismo en el que se apoyan las descargas reanudables: un cliente que se desconectó en el byte 4.000.000 puede pedir `Range: bytes=4000000-` y continuar en lugar de reiniciar.
+
+---
+
+## Reporte de progreso e integridad
+
+Para una barra de progreso, envuelve el reader subyacente con un tipo pequeño que cuente los bytes a medida que pasan: a `io.Copy` no le importa qué tipo de `io.Writer` o `io.Reader` le des, siempre que satisfaga la interfaz:
+
+```go
+type progressWriter struct {
+	total, written int64
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.written += int64(len(b))
+	fmt.Printf("\rprogress: %d/%d bytes", p.written, p.total)
+	return len(b), nil
+}
+```
+
+Pasa `io.MultiWriter(dst, &progressWriter{total: size})` a `io.Copy` y cada chunk escrito a disco también actualiza el contador de progreso.
+
+Para la integridad, calcula un checksum mientras copias usando `io.MultiWriter` con un hash de `crypto/sha256`, luego compara el digest hexadecimal que calculó el emisor con el que termina teniendo el receptor: una forma barata de detectar corrupción sin un protocolo más pesado.
+
+---
+
+## Rendimiento: por qué io.Copy puede ser más rápido de lo que parece
+
+`io.Copy` comprueba si su origen implementa `io.WriterTo` o si su
+destino implementa `io.ReaderFrom` antes de caer al bucle genérico de
+buffer de 32 KB. `*os.File` implementa `WriteTo`, y en Linux
+`*net.TCPConn` implementa `ReadFrom` llamando a la syscall `sendfile(2)`
+por debajo. Cuando ambos extremos coinciden (copiar directamente de un archivo a una
+conexión TCP cruda, como hace el cliente de este capítulo), el kernel puede mover
+bytes desde la caché de páginas del archivo directamente al buffer del socket sin
+copiarlos nunca a la memoria de espacio de usuario de tu proceso. Esa es la misma
+optimización detrás de la eficiencia de `http.ServeFile` para descargas grandes.
+
+<Warning title="Las barras de progreso y los checksums desactivan la ruta rápida">En el momento en que envuelves el destino en `io.MultiWriter(dst, &progressWriter{...})` o en un hash `crypto/sha256`, `io.Copy` ya no puede entregar la conexión a `sendfile`: un `MultiWriter` es un `io.Writer` plano, no un `ReaderFrom`, así que cada byte tiene que pasar por espacio de usuario para ser contado o hasheado. Es un tradeoff real, no un bug: elige la velocidad zero-copy para transferencias confiables y ya verificadas, o paga el costo de copia cuando necesites progreso en vivo o verificación de integridad en el cable.</Warning>
+
+<DeepDive title="Comprobar la ruta rápida por ti mismo">Puedes confirmar este comportamiento trazando syscalls: ejecuta el cliente de transferencia de archivos TCP bajo `strace -e trace=sendfile,read,write ./client bigfile.bin` en Linux y compara un `io.Copy(conn, f)` simple contra uno envuelto en `io.MultiWriter`. La versión sin envolver muestra llamadas a `sendfile` moviendo chunks grandes; la envuelta muestra en cambio muchos pares `read`/`write` más pequeños.</DeepDive>
+
+---
+
+## Pruébalo tú mismo: reanudar una transferencia interrumpida
+
+El protocolo TCP personalizado de este capítulo siempre empieza una transferencia desde el byte
+cero, incluso si un intento anterior ya escribió la mayor parte del archivo a disco.
+Extiéndelo para soportar reanudación:
+
+1. Agrega un tercer campo al header (un `offset` de 8 bytes) que envíe el
+   cliente para decirle al servidor «empieza a escribir (o leer, para descargas) en
+   esta posición de byte» en lugar de siempre cero.
+2. En el cliente, antes de conectar, haz `os.Stat` de cualquier archivo parcialmente
+   recibido que haya quedado de un intento previo y usa su tamaño como offset.
+3. En el servidor, abre el archivo de destino con `os.OpenFile` usando
+   `os.O_WRONLY|os.O_CREATE` (no `os.Create`, que trunca), luego
+   `Seek` al offset antes de llamar a `io.CopyN` para los bytes restantes
+   (`size - offset`).
+4. Haz que el cliente posicione su reader de archivo local (`f.Seek(offset, io.SeekStart)`)
+   más allá de los bytes ya enviados, para que solo transmita el resto.
+
+Esta es la misma idea detrás del header `Range` de HTTP y las descargas reanudables
+vía `http.ServeFile`: simplemente lo estás implementando a mano para el protocolo
+personalizado en lugar de obtenerlo gratis de `net/http`.
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué no simplemente leer del socket hasta que llegue a EOF en lugar de construir un header?**
+Eso solo funciona si cierras la conexión justo después de cada archivo, lo que tira a la basura la reutilización de conexiones y hace imposible enviar más de un archivo por el mismo socket. Enviar un tamaño explícito por delante (el mismo principio detrás de `Content-Length` de HTTP) deja que el receptor sepa exactamente dónde termina el archivo, así la conexión puede seguir abierta para la siguiente transferencia en lugar de depender de un cierre para señalar «listo».
+
+**Mi servidor TCP personalizado de archivos se arrastra o se cae bajo una ráfaga de conexiones, ¿por qué?**
+El patrón `for { conn, _ := ln.Accept(); go handleConn(conn) }` mostrado en este capítulo crea una goroutine por conexión sin techo, y cada una mantiene un descriptor de archivo y una pila. Una ráfaga de conexiones, accidental o maliciosa, puede agotar la memoria o los descriptores de archivo mucho antes de que ninguna transferencia individual se comporte mal. La solución es limitar la concurrencia explícitamente, por ejemplo con un channel con buffer usado como semáforo (`sem <- struct{}{}` antes de manejar, `<-sem` al terminar).
+
+**¿Por qué envolver mi copia en una barra de progreso hizo que la transferencia fuera notablemente más lenta?**
+Porque desactiva silenciosamente la ruta rápida zero-copy. `io.Copy` normalmente detecta que `*net.TCPConn` implementa `ReaderFrom` y le pasa el trabajo a la syscall `sendfile(2)` del kernel, moviendo bytes directamente desde la caché de páginas del archivo al buffer del socket sin tocar el espacio de usuario. En el momento en que envuelves el destino en `io.MultiWriter(dst, &progressWriter{...})` o en un hash `crypto/sha256`, ese destino vuelve a ser un `io.Writer` plano, así que cada byte tiene que pasar por tu proceso para ser contado o hasheado. Es un tradeoff real: velocidad bruta para transferencias confiables, o el costo de copia cuando necesitas progreso en vivo o verificación de integridad.
+
+**¿Debería confiar en el tamaño y el nombre de archivo que un cliente envía en el header?**
+No: trata ambos como entrada hostil. `io.CopyN` limita cuántos bytes lee el servidor al tamaño declarado, pero un cliente aún puede mentir sobre ese tamaño o enviar un nombre que contenga `../` para intentar path traversal fuera del directorio de subida previsto. El código en producción necesita una comprobación explícita de tamaño máximo de archivo y debe sanear el nombre de archivo (como hacen los handlers HTTP de este capítulo con `filepath.Base`) antes de tocar el sistema de archivos.
+
+**¿Cómo se relaciona reanudar una transferencia interrumpida en el protocolo personalizado con el header `Range` de HTTP?**
+Son la misma idea implementada en capas distintas. `http.ServeFile` obtiene descargas reanudables gratis porque ya respeta peticiones `Range: bytes=4000000-` y `Content-Length`. El protocolo TCP personalizado de este capítulo no tiene ese mecanismo incorporado, así que el ejercicio «Pruébalo tú mismo» recorre cómo agregar un campo `offset` manual al header y posicionar tanto el reader de archivo del cliente como el archivo de destino del servidor en esa posición: esencialmente haciendo a mano lo que `net/http` ya te da.
+
+## Puntos clave
+
+- La transferencia de archivos es un problema de framing: el receptor siempre debe saber exactamente cuántos bytes pertenecen al archivo.
+- `io.Copy`, `io.CopyN` e `io.ReadFull` son los caballos de batalla: transmiten datos sin cargar archivos enteros en memoria.
+- HTTP ya resuelve la mayor parte de esto por ti: subidas multipart para enviar, `http.ServeFile` para devolver (incluidas las peticiones de rango para descargas reanudables).
+- Valida siempre los tamaños declarados y los nombres de archivo antes de confiar en ellos: un servidor de transferencia de archivos es un blanco principal para ataques de path traversal y agotamiento de recursos.

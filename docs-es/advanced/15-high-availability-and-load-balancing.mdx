@@ -1,0 +1,214 @@
+---
+id: "[4.15.0]"
+title: "Alta disponibilidad y balanceo de carga"
+---
+
+# Alta disponibilidad y balanceo de carga
+
+> "Un concierto con una sola entrada es un cuello de botella y un riesgo de incendio. Un buen recinto tiene varias puertas, personal que redirige a la gente a la fila más corta y un plan para lo que pasa si una puerta se atasca. La alta disponibilidad es el plan para la puerta atascada; el balanceo de carga es el personal que dirige las filas."
+
+## Dos problemas relacionados pero distintos
+
+Es fácil confundir la alta disponibilidad y el balanceo de carga porque la misma pieza de infraestructura suele hacer ambas cosas, pero responden a preguntas distintas:
+
+- **La alta disponibilidad (HA)** pregunta: si un componente falla, ¿sigue funcionando el sistema? Se trata de redundancia, detección de fallos y failover.
+- **El balanceo de carga** pregunta: dados varios backends sanos, ¿cómo repartimos bien el trabajo entre ellos? Se trata de rendimiento y equidad, no de fallos.
+
+Un balanceador de carga que nunca comprueba la salud de los backends no está dando HA: enviará tráfico tan felizmente a un servidor muerto. Una configuración de HA con un solo backend activo no es balanceo de carga: es solo failover. Los sistemas de producción reales necesitan ambas cosas, combinadas por capas.
+
+## Algoritmos de balanceo de carga
+
+La mayoría de los balanceadores de carga eligen entre un pequeño conjunto de estrategias bien conocidas:
+
+- **Round robin**: las peticiones van a los backends en rotación fija. Sencillo y justo cuando las peticiones cuestan más o menos lo mismo.
+- **Menos conexiones**: envía la siguiente petición al backend que tenga menos conexiones activas en ese momento. Mejor cuando el coste de las peticiones varía.
+- **Ponderado**: como round robin o menos conexiones, pero los backends con más capacidad reciben proporcionalmente más tráfico.
+- **Hashing consistente**: las peticiones se enrutan según el hash de alguna clave (IP del cliente, ID de sesión), así que el mismo cliente tiende a caer en el mismo backend: útil para sticky sessions o para la localidad de caché, y minimiza la redistribución cuando se añaden o quitan backends.
+
+## Implementación en Go: un balanceador de carga con reverse proxy
+
+El paquete `net/http/httputil` de la biblioteca estándar incluye `ReverseProxy`, una maquinaria real y apta para producción para reenviar peticiones HTTP a un backend. Construir un balanceador de carga encima significa elegir a qué backend entregar cada petición. Esta es la versión endurecida para producción de la misma idea del caso de estudio del capítulo 3.24: la misma forma de round-robin atómico, ahora acompañada de los health checks en segundo plano y la maquinaria de failover que necesita un despliegue real.
+
+### Pool de backends con health checks
+
+```go
+package main
+
+import (
+	"net"
+	"net/http/httputil"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Backend struct {
+	URL     *url.URL
+	Proxy   *httputil.ReverseProxy
+	healthy atomic.Bool
+}
+
+type LoadBalancer struct {
+	backends []*Backend
+	counter  atomic.Uint64 // round-robin cursor
+}
+
+func NewLoadBalancer(rawURLs []string) (*LoadBalancer, error) {
+	lb := &LoadBalancer{}
+	for _, raw := range rawURLs {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		b := &Backend{URL: u, Proxy: httputil.NewSingleHostReverseProxy(u)}
+		// assume healthy until the checker says otherwise
+		b.healthy.Store(true)
+		lb.backends = append(lb.backends, b)
+	}
+	return lb, nil
+}
+
+// Next returns the next healthy backend using round robin, skipping unhealthy ones.
+func (lb *LoadBalancer) Next() *Backend {
+	n := uint64(len(lb.backends))
+	for i := uint64(0); i < n; i++ {
+		idx := (lb.counter.Add(1) - 1) % n
+		b := lb.backends[idx]
+		if b.healthy.Load() {
+			return b
+		}
+	}
+	return nil // no healthy backends
+}
+```
+
+### Health checks en segundo plano
+
+Una goroutine aparte sondea cada backend periódicamente y cambia su flag de salud: esto es lo que convierte un balanceador de carga normal en parte de una configuración de HA, porque es lo que permite al sistema enrutar automáticamente alrededor de un backend muerto:
+
+```go
+func (lb *LoadBalancer) startHealthChecks(interval, timeout time.Duration) {
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			for _, b := range lb.backends {
+				go checkBackend(b, timeout)
+			}
+		}
+	}()
+}
+
+func checkBackend(b *Backend, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", b.URL.Host)
+	if err != nil {
+		b.healthy.Store(false)
+		return
+	}
+	conn.Close()
+	b.healthy.Store(true)
+}
+```
+
+Una comprobación a nivel TCP como esta solo confirma que el puerto acepta conexiones; una comprobación más exhaustiva haría una petición HTTP a un endpoint `/healthz` dedicado, para que también se detecte un backend que acepta conexiones pero no puede servir tráfico de verdad (por ejemplo, porque perdió su conexión a la base de datos).
+
+### Servir peticiones
+
+```go
+package main
+
+import (
+	"net/http"
+)
+
+func (lb *LoadBalancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	backend := lb.Next()
+	if backend == nil {
+		http.Error(w, "no healthy backends", http.StatusServiceUnavailable)
+		return
+	}
+	backend.Proxy.ServeHTTP(w, r)
+}
+
+func main() {
+	lb, err := NewLoadBalancer([]string{
+		"http://127.0.0.1:9001",
+		"http://127.0.0.1:9002",
+		"http://127.0.0.1:9003",
+	})
+	if err != nil {
+		panic(err)
+	}
+	lb.startHealthChecks(5*time.Second, 2*time.Second)
+	http.ListenAndServe(":8080", lb)
+}
+```
+
+Este es un balanceador de carga L7 (capa de aplicación) completo y funcional: `atomic.Uint64` nos da un cursor round-robin sin locks seguro para peticiones concurrentes, `atomic.Bool` le da a cada backend un flag de salud sin locks, y `httputil.ReverseProxy` se encarga del reenvío real de la petición, incluido el streaming del cuerpo de la respuesta de vuelta al cliente.
+
+## Failover y elección de líder
+
+El balanceo de carga reparte bien el trabajo *sin estado*, pero algunos componentes — una base de datos primaria, un planificador de trabajos — solo pueden tener una instancia activa a la vez. Para esos, la HA significa **failover**: detectar que la instancia activa murió y promover una standby.
+
+El patrón más simple es un **heartbeat**: la instancia standby comprueba periódicamente si la primaria es alcanzable, y toma el control si no lo es durante un periodo de gracia:
+
+```go
+func watchPrimary(primaryAddr string, checkEvery time.Duration, onFailover func()) {
+	misses := 0
+	const maxMisses = 3
+
+	ticker := time.NewTicker(checkEvery)
+	defer ticker.Stop()
+	for range ticker.C {
+		conn, err := net.DialTimeout("tcp", primaryAddr, 2*time.Second)
+		if err != nil {
+			misses++
+			if misses >= maxMisses {
+				onFailover()
+				return
+			}
+			continue
+		}
+		conn.Close()
+		misses = 0
+	}
+}
+```
+
+Exigir varias comprobaciones fallidas consecutivas (`maxMisses`) antes de hacer failover evita el "flapping": tratar un solo paquete perdido como una caída total y disparar una promoción innecesaria y disruptiva.
+
+<DeepDive title="Cerebro dividido">Si una partición de red hace que la primaria y la standby no puedan verse entre sí, pero ambos siguen siendo alcanzables por los clientes, un esquema de failover ingenuo puede acabar con dos nodos que creen ser la primaria: un "split-brain" (cerebro dividido) que puede corromper datos. Los sistemas reales (etcd, ZooKeeper, Consul) lo resuelven con un protocolo de consenso que exige que una mayoría de nodos esté de acuerdo antes de aceptar un failover, en lugar de dejar que una sola standby decida unilateralmente.</DeepDive>
+
+## Dónde encajan la HA de L4 y a nivel de DNS
+
+Todo lo anterior opera en la capa 7 (HTTP). Las pilas de producción a menudo añaden HA por debajo de eso también: **VRRP/keepalived** permite que dos máquinas compartan una IP virtual, con una activa y otra en standby en la capa de red; el balanceo de carga y el failover **basados en DNS** (TTLs cortos, respuestas DNS con health check) alejan a los clientes de una región muerta por completo antes de que se intente una sola petición HTTP. Go no suele implementar estos protocolos por sí mismo — los maneja el sistema operativo o infraestructura dedicada —, pero entender dónde se sitúan respecto al balanceador L7 de arriba es importante: una topología de producción real normalmente combina por capas la redundancia a nivel de DNS, de L4 y de L7, y cada una atrapa fallos que las otras dejan pasar.
+
+## Preguntas frecuentes
+
+**Si mi balanceador de carga hace round-robin de peticiones entre backends, ¿no me da eso ya alta disponibilidad?**
+No, y esta es la confusión que el capítulo empieza desenredando. El round robin por sí solo seguirá enviando tan felizmente una fracción de las peticiones a un backend que está muerto, porque nada en el round robin puro comprueba nunca la salud. Son `startHealthChecks` y el flag de salud `atomic.Bool` los que convierten el `LoadBalancer` en algo consciente de la HA: `Next()` se salta explícitamente cualquier backend cuyo flag diga que no está sano, y ese salto es la garantía de disponibilidad real.
+
+**¿Por qué usar un dial TCP en `checkBackend` en lugar de una petición HTTP al backend?**
+Sobre todo por simplicidad en el ejemplo, pero vale la pena fijarse en la limitación que el capítulo señala directamente: una comprobación a nivel TCP solo demuestra que el puerto acepta conexiones, no que la aplicación que está detrás pueda servir tráfico de verdad. Un backend que perdió su conexión a la base de datos seguirá aceptando un handshake TCP tan felizmente mientras cada petición real que sirve falla, y por eso las comprobaciones en producción normalmente apuntan a un endpoint `/healthz` dedicado.
+
+**¿Por qué `watchPrimary` espera tres comprobaciones fallidas consecutivas en lugar de hacer failover con la primera?**
+Porque un solo paquete perdido no es lo mismo que una caída, y tratarlo así convierte el jitter normal de la red en una promoción disruptiva e innecesaria: el clásico problema del "flapping". Exigir `maxMisses` fallos consecutivos antes de llamar a `onFailover()` es un compromiso deliberado: añade un poco de latencia de detección a cambio de no promover una standby cada vez que se pierde un heartbeat.
+
+**¿Puedo simplemente añadir más standbys al patrón de `watchPrimary` para que el failover sea más seguro?**
+No sin más de lo que se muestra aquí. Varias standbys vigilando la misma primaria de forma independiente es exactamente cómo ocurre el split-brain: una partición de red puede dejar a dos nodos convencidos de que el otro es inalcanzable, y cada uno se promueve a sí mismo unilateralmente. El DeepDive sobre el split-brain es explícito en que esto necesita un protocolo de consenso que exija el acuerdo de una mayoría — sistemas como etcd, ZooKeeper o Consul — en lugar de dejar que una sola standby decida por su cuenta.
+
+**¿Dónde encajan VRRP y el failover basado en DNS si ya tengo este balanceador L7 funcionando?**
+Se sitúan por debajo, no en lugar de él. El balanceador basado en `ReverseProxy` de este capítulo solo ayuda una vez que una petición ya llega a tu capa HTTP; VRRP/keepalived maneja el failover en la capa de red moviendo una IP virtual entre máquinas, y el failover basado en DNS puede alejar a los clientes de toda una región muerta antes de que se intente siquiera una petición HTTP. Una topología de producción real combina las tres — DNS, L4 y L7 — para que cada una atrape los fallos que las otras dejan pasar.
+
+## Puntos clave
+
+- La alta disponibilidad (sobrevivir a los fallos) y el balanceo de carga (repartir la carga) están relacionados pero son distintos; los sistemas en producción necesitan ambos.
+- `net/http/httputil.ReverseProxy` es maquinaria real de la biblioteca estándar, suficiente para construir un balanceador de carga L7 funcional.
+- Los atómicos sin locks (`atomic.Uint64`, `atomic.Bool`) encajan de forma natural con los contadores de ruta caliente y los flags de salud que un balanceador de carga toca en cada petición.
+- Los health checks en segundo plano son lo que hace que un balanceador de carga sea consciente de la HA en lugar de hacer round-robin a ciegas hacia backends muertos.
+- El failover necesita un periodo de gracia para evitar el flapping, y el failover multi-nodo necesita consenso para evitar el split-brain.

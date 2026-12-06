@@ -1,0 +1,409 @@
+---
+id: "[2.6.0]"
+title: "Slices, arrays y mapas"
+---
+
+# Slices, arrays y mapas
+
+Repasa cada ejemplo de código del capítulo anterior y aparece un patrón
+que probablemente no te detuviste a cuestionar: `[]Rectangle`, `[]T` y,
+dentro de unos capítulos, cosas como `map[string]int` apareciendo con la
+misma naturalidad con la que alguna vez aparecieron `int` o `string`. Los
+has estado leyendo por instinto, como leerías una frase en un idioma que
+apenas empiezas a aprender: lo bastante cerca para adivinar el
+significado, no lo bastante cerca para notar lo que pasa de verdad por
+debajo. Esa brecha es exactamente la que cierra este capítulo, y vale la
+pena cerrarla bien, porque los slices y los mapas participan en más bugs
+de Go del mundo real, y más preguntas de entrevista de Go, que,
+posiblemente, cualquier otro par de características del lenguaje.
+
+> Un array es un estante construido para sostener exactamente doce cajas,
+> parte permanente del propio plano del estante. Un slice es una ventana
+> que alguien recortó en ese estante: te muestra algunas de las cajas, se
+> puede redimensionar para mostrar más o menos y, de manera inquietante,
+> a veces dos ventanas completamente distintas están mirando exactamente
+> las mismas cajas sin que ninguna de las dos sepa que la otra existe.
+
+## Arrays: fijos, rara vez se usan directamente
+
+La longitud de un array es parte de su tipo, fija en tiempo de compilación:
+
+```go
+var nums [5]int
+nums[0] = 10
+fmt.Println(nums) // [10 0 0 0 0]
+
+primes := [5]int{2, 3, 5, 7, 11}
+fmt.Println(len(primes)) // 5
+```
+
+`[5]int` y `[10]int` son dos tipos completamente distintos: no puedes
+asignar uno al otro, y una función escrita para aceptar `[5]int` rechaza
+un `[10]int` en tiempo de compilación, aunque ambos sean «arrays de int».
+Esa rigidez es justo la razón por la que los arrays aparecen poco en
+código Go idiomático fuera de unos pocos lugares especializados (buffers
+de tamaño fijo, hashes criptográficos como `[32]byte`, tipos de
+coordenadas como `[3]float64`): casi en todo lo demás, echas mano de un
+slice.
+
+Los arrays también se copian por valor, igual que los tipos básicos del
+Capítulo 2 y los structs del Capítulo 4:
+
+```go
+a := [3]int{1, 2, 3}
+b := a
+b[0] = 99
+fmt.Println(a, b) // [1 2 3] [99 2 3] — b is a fully independent copy
+```
+
+<Warning title="Pasar un array a una función copia todo entero">A diferencia de un slice, pasar un array como argumento de una función copia cada uno de sus elementos: un parámetro `[10000]int` copia diez mil enteros en cada llamada, en silencio. Esto sorprende a quien viene de lenguajes donde las cosas que se parecen a arrays siempre se pasan por referencia. Si quieres que una función vea o modifique los datos originales del llamador, pásale un slice o un puntero al array, no el array.</Warning>
+
+Los arrays de la misma longitud y tipo de elemento son comparables con
+`==`, que compara cada elemento: otra cosa que los slices no pueden hacer
+en absoluto, como verás enseguida.
+
+## Slices: el verdadero caballo de batalla de Go
+
+Un slice parece un array al que se le quitó la longitud del tipo (`[]int`
+en lugar de `[5]int`), pero por debajo es un tipo de valor
+fundamentalmente distinto: un pequeño header que guarda un puntero a
+algún array subyacente, una longitud y una capacidad.
+
+```go
+nums := []int{10, 20, 30}
+fmt.Println(len(nums)) // 3
+```
+
+```go
+grid := make([]int, 3)    // length 3, all zero: [0 0 0]
+buf := make([]int, 0, 10) // length 0, capacity 10 — room to grow, no realloc
+```
+
+<DeepDive title="Qué es un slice en realidad, por debajo">Un valor de tipo slice es un struct de tres palabras: un puntero al primer elemento que puede ver dentro de un array de respaldo, una longitud (cuántos elementos reporta en este momento) y una capacidad (cuántos elementos existen en el array de respaldo desde ese puntero en adelante, incluidos los que el slice no muestra ahora). `len(s)` y `cap(s)` leen directamente esos dos últimos campos. Por eso pasar un slice a una función es barato: copias tres palabras, no los datos subyacentes; y por eso también dos slices pueden compartir el mismo array de respaldo mientras discrepan sobre cuánto de él exponen en un momento dado.</DeepDive>
+
+Rebanar un slice (o array) existente con `s[low:high]` produce un nuevo
+header de slice que apunta al *mismo* array de respaldo, empieza en `low`
+y termina justo antes de `high`:
+
+```go
+letters := []string{"a", "b", "c", "d", "e"}
+middle := letters[1:4]
+fmt.Println(middle) // [b c d]
+```
+
+<Axiom>Un slice no es una copia de los datos: es una ventana hacia los datos. Dos slices pueden verse completamente independientes mientras comparten en silencio cada byte que te muestran.</Axiom>
+
+## Hacer crecer un slice: append y la trampa del aliasing
+
+`append` agrega elementos a un slice y devuelve un slice (posiblemente
+nuevo) que los incluye:
+
+```go
+nums := []int{1, 2, 3}
+nums = append(nums, 4)
+fmt.Println(nums) // [1 2 3 4]
+```
+
+Fíjate en la reasignación: `nums = append(nums, 4)` es obligatorio, no
+estilo opcional. Si la capacidad actual del slice tiene espacio para el
+nuevo elemento, `append` lo escribe directamente en el array de respaldo
+existente y devuelve un slice con el mismo puntero, solo que con mayor
+longitud. Si no hay espacio, `append` reserva un array de respaldo nuevo
+y más grande, copia todo allí y devuelve un slice que apunta a ese nuevo
+array. Ignorar el valor de retorno descarta en silencio el elemento
+agregado en el segundo caso, y es un bug real y fácil de escribir:
+
+```go
+func addOne(s []int) {
+	s = append(s, 1) // reassigns the LOCAL s, caller's slice is unchanged
+}
+
+nums := []int{1, 2, 3}
+addOne(nums)
+fmt.Println(nums) // [1 2 3] — the 1 never made it back to the caller
+```
+
+Ese comportamiento que depende de la capacidad es el origen de uno de
+los gotchas más famosos de Go: dos slices que comparten un array de
+respaldo pueden empezar a interferir entre sí en silencio en el momento
+en que uno de ellos hace append dentro de su capacidad existente.
+
+```go
+base := make([]int, 3, 5) // len 3, cap 5 — two spare slots
+base[0], base[1], base[2] = 1, 2, 3
+
+a := base[0:2]        // [1 2], shares base's backing array
+a = append(a, 99)     // fits in base's spare capacity — writes in place
+
+fmt.Println(base) // [1 2 99] — base[2] got silently overwritten!
+fmt.Println(a)    // [1 2 99]
+```
+
+`append(a, 99)` no necesitaba reservar nada nuevo, porque el array
+subyacente de `a` (que es el array de `base`) tenía un hueco libre justo
+después de donde `a` termina: así que `append` lo usó, y ese hueco
+resultó ser `base[2]`, que hace un momento contenía `3`. Nada en este
+programa es Go con bugs: cada regla se siguió exactamente como está
+documentada, y aun así `base` cambió tras una llamada que solo mencionaba
+a `a`.
+
+<Warning title="Dos slices que comparten un array de respaldo son un peligro silencioso, no un error">Ni rebanar un slice existente ni hacer append sobre el resultado produce jamás una advertencia del compilador, un panic en tiempo de ejecución ni ninguna otra señal visible de que dos slices podrían estar aliasando la misma memoria. Las únicas defensas son la disciplina (no mantener vivos dos slices solapados del mismo array de respaldo entre appends que no controlas del todo) y la expresión de slice de tres índices que viene a continuación, que limita la capacidad de un sub-slice para que nunca pueda crecer hacia memoria que otro slice está usando.</Warning>
+
+## Expresiones de slice completas: limitar la capacidad a propósito
+
+Un tercer índice, `s[low:high:max]`, fija no solo la longitud del nuevo
+slice (`high - low`, igual que la forma de dos índices) sino también su
+capacidad (`max - low`). Limitar la capacidad de esta manera obliga al
+*siguiente* `append` sobre ese slice a reservar siempre un array de
+respaldo nuevo en lugar de, quizá, reutilizar memoria compartida:
+
+```go
+base := make([]int, 3, 5)
+base[0], base[1], base[2] = 1, 2, 3
+
+a := base[0:2:2]      // len 2, cap 2 — no spare room borrowed from base
+a = append(a, 99)     // capacity is full, so this allocates a NEW array
+
+fmt.Println(base) // [1 2 3] — completely untouched this time
+fmt.Println(a)    // [1 2 99] — its own independent backing array
+```
+
+<DeepDive title="Cuándo tomar de verdad la forma de tres índices">Casi todo el código Go nunca necesita `s[low:high:max]`: la forma de dos índices es más simple y la trampa del aliasing anterior es rara en la práctica, ya que la mayoría de los slices no sobreviven a la función que los creó. Toma la forma de tres índices específicamente cuando estés entregando un sub-slice de un buffer más grande a código que no controlas (o que no quieres auditar) y necesites una garantía dura de que sus llamadas a `append` nunca puedan filtrarse a tus propios datos.</DeepDive>
+
+## Copiar slices explícitamente con copy
+
+Cuando necesitas una copia realmente independiente en lugar de una vista
+con otra capacidad, la función incorporada `copy` copia elementos de un
+slice origen a un slice destino, hasta la longitud del más corto de los
+dos:
+
+```go
+src := []int{1, 2, 3}
+dst := make([]int, len(src))
+n := copy(dst, src)
+dst[0] = 99
+fmt.Println(src, dst, n) // [1 2 3] [99 2 3] 3
+```
+
+`copy` devuelve el número de elementos realmente copiados, algo que vale
+la pena revisar siempre que `dst` pueda ser más corto que `src`: si no,
+una copia parcial pasa en silencio, sin error y sin panic.
+
+## Slices nil vs. slices vacíos
+
+Un slice declarado pero sin asignar es `nil`, no simplemente vacío; pero,
+algo poco común en Go, un slice `nil` sigue siendo perfectamente seguro
+para leer y para hacer append:
+
+```go
+var s []int
+fmt.Println(s == nil, len(s), cap(s)) // true 0 0
+s = append(s, 1) // works fine — allocates a backing array on first use
+```
+
+| | `var s []int` | `s := []int{}` | `s := make([]int, 0)` |
+|---|---|---|---|
+| ¿Es `nil`? | Sí | No | No |
+| `len(s)` | 0 | 0 | 0 |
+| ¿Seguro para `append`? | Sí | Sí | Sí |
+| Se codifica a JSON como | `null` | `[]` | `[]` |
+
+<Warning title="nil vs. vacío importa más en los límites de una API">Internamente, `len(s) == 0` es casi siempre la comprobación correcta: tanto un slice nil como uno vacío la pasan igual, y ambos son seguros para recorrer con range o para append. La distinción se vuelve visible (y a veces crítica) en el momento en que un slice cruza un límite al que le importa la diferencia, lo más común `encoding/json`: un slice `nil` se serializa como `null`, mientras que uno vacío pero no nil se serializa como `[]`, una diferencia real para cualquier consumidor de la API que espere recibir un array.</Warning>
+
+## Mapas: búsquedas clave-valor
+
+Un mapa asocia claves de un tipo con valores de otro y, igual que los
+slices, es parte del lenguaje en lugar de estar atornillado como un tipo
+de biblioteca:
+
+```go
+ages := map[string]int{
+	"alice": 30,
+	"bob":   25,
+}
+ages["carol"] = 40
+fmt.Println(ages["alice"]) // 30
+```
+
+Buscar una clave que no existe devuelve el valor cero del tipo del valor,
+en silencio; por eso existe exactamente la forma de dos valores, para
+distinguir «presente con valor cero» de «realmente ausente»:
+
+```go
+count, ok := ages["dave"]
+if !ok {
+	fmt.Println("dave not found")
+}
+fmt.Println(count) // 0 — the int zero value, whether or not ok was true
+```
+
+`delete(m, key)` elimina una clave y no hace nada (no es un error) si la
+clave nunca estuvo presente:
+
+```go
+delete(ages, "bob")
+```
+
+<Warning title="Escribir en un mapa nil hace panic; leer de él, no">Un mapa declarado pero sin asignar, `var m map[string]int`, es `nil`. Leer de él funciona exactamente como con un mapa vacío (`m["x"]` devuelve el valor cero, `ok` es `false`), pero escribir en él, `m["x"] = 1`, hace panic de inmediato con `assignment to entry in nil map`. Inicializa siempre un mapa en el que piensas escribir, ya sea con un literal (`map[string]int{}`) o con `make(map[string]int)`, antes de la primera escritura.</Warning>
+
+## El orden de iteración de los mapas es aleatorio a propósito
+
+Recorrer un mapa con range visita sus entradas, pero en un orden que el
+lenguaje se niega explícitamente a garantizar; y, desde Go 1, el runtime
+aleatoriza activamente ese orden en cada iteración, a propósito:
+
+```go
+for key, value := range ages {
+	fmt.Println(key, value) // order changes between runs, and even
+	                          // between two loops in the same run
+}
+```
+
+<Axiom>Go no dejó el orden de los mapas sin especificar por pereza: el runtime lo aleatoriza activamente, específicamente para que nadie pueda escribir por accidente código que dependa de un orden que la especificación nunca prometió. Un bug que solo aparece «a veces» es mucho más caro de encontrar que uno que aparece siempre; aleatorizar el orden de iteración convierte un bug raro y dependiente del entorno en uno que atraparás en las pruebas casi de inmediato.</Axiom>
+
+<DeepDive title="Por qué esto se trata como una propiedad de seguridad y no solo como una cuestión de estilo">Antes de que el runtime de Go empezara a aleatorizar deliberadamente la iteración de mapas, se demostró que varios servicios del mundo real filtraban información mediante canales laterales de tiempo u orden ligados a los internos del hash map: un atacante que pudiera influir en qué claves se insertaban a veces podía inferir cosas sobre la disposición interna de un mapa. El orden de iteración aleatorizado cierra esa clase de problema por diseño, a nivel del lenguaje, en lugar de dejarlo a que cada programador se acuerde. Si necesitas un orden específico, extrae las claves a un slice y ordena ese slice explícitamente: nunca confíes en que el orden de range sobre un mapa signifique algo.</DeepDive>
+
+## Los mapas se comportan como referencias y no son comparables
+
+Pasar un mapa a una función pasa el mismo header que pasaría un slice: un
+pequeño puntero interno a los datos reales del mapa; por eso las
+mutaciones dentro de la función son visibles para el llamador, a
+diferencia de un argumento struct o array:
+
+```go
+func addEntry(m map[string]int) {
+	m["z"] = 100 // visible to the caller — no return value needed
+}
+
+scores := map[string]int{}
+addEntry(scores)
+fmt.Println(scores) // map[z:100]
+```
+
+A diferencia de los arrays y de la mayoría de los structs, los mapas no
+se pueden comparar con `==` en absoluto (excepto con `nil`): el
+compilador lo rechaza directamente:
+
+```go
+a := map[string]int{"x": 1}
+b := map[string]int{"x": 1}
+// a == b // compile error: invalid operation: a == b (map can only be
+//           compared to nil)
+```
+
+Para comparar contenido de verdad, usa `maps.Equal` (Go 1.21+, del
+paquete `maps` de la biblioteca estándar) o `reflect.DeepEqual` en código
+más antiguo:
+
+```go
+import "maps"
+
+fmt.Println(maps.Equal(a, b)) // true — same keys, same values
+```
+
+## Los paquetes slices y maps de la biblioteca estándar
+
+Go 1.21 agregó los paquetes `slices` y `maps` a la biblioteca estándar,
+construidos enteramente sobre los genéricos que conociste en el Capítulo
+4, para las operaciones del día a día que de otro modo escribirías a
+mano como un bucle, una y otra vez:
+
+```go
+import "slices"
+
+nums := []int{5, 2, 8, 1}
+slices.Sort(nums)
+fmt.Println(nums)                     // [1 2 5 8]
+fmt.Println(slices.Contains(nums, 8)) // true
+fmt.Println(slices.Max(nums))         // 8
+```
+
+```go
+import "maps"
+
+ages := map[string]int{"alice": 30, "bob": 25}
+for k := range ages {
+	fmt.Println(k) // still unordered — range doesn't change that
+}
+```
+
+<DeepDive title="maps.Keys y maps.Values necesitan Go 1.23+">El paquete `maps` llegó en Go 1.21 con `Clone`, `Copy`, `DeleteFunc`, `Equal` y `EqualFunc`: útil, pero todavía sin `Keys` ni `Values`. Go 1.23 agregó range-over-func y, junto con ello, `maps.Keys(m)`/`maps.Values(m)`, que devuelven un `iter.Seq` que puedes poner directamente en un bucle `for ... range`: `for k := range maps.Keys(ages) { ... }`. Si tu toolchain es 1.23 o más nuevo, esa forma funciona y se lee algo más limpia que el simple `for k := range ages` de arriba; eso sí, no la uses en un toolchain más antiguo.</DeepDive>
+
+<DeepDive title="Por qué estos paquetes importan más allá de la comodidad">Antes de Go 1.21, cada codebase escribía sus propios helpers `Contains`/`Sort`/`Equal` por tipo de elemento, o recurría a `sort.Slice` con un closure de comparación escrito a mano. `slices` y `maps` son la biblioteca estándar por fin ofreciendo una versión correcta, bien probada y genérica de cada uno: el mismo razonamiento de la nota del Capítulo 4 sobre que `slices`/`maps` suelen ser el primer lugar al que acudir para un comportamiento genérico en lugar de escribirlo tú mismo.</DeepDive>
+
+## Arrays, slices y mapas de un vistazo
+
+| | Array | Slice | Mapa |
+|---|---|---|---|
+| Tamaño | Fijo, parte del tipo | Dinámico, crece con `append` | Dinámico |
+| Valor cero | Todos los elementos en cero | `nil` (seguro para leer/append) | `nil` (seguro para leer, NO para escribir) |
+| Al pasarlo a una función | Una copia completa | Un header pequeño (datos compartidos) | Un header pequeño (datos compartidos) |
+| Comparable con `==` | Sí, elemento por elemento | No — error de compilación | No — error de compilación (excepto con `nil`) |
+| Orden de iteración | Orden por índice, garantizado | Orden por índice, garantizado | Aleatorio a propósito |
+
+### Inténtalo tú mismo
+
+Reproduce el bug de aliasing de este capítulo y luego corrígelo de dos
+maneras distintas:
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	base := make([]int, 3, 5)
+	base[0], base[1], base[2] = 1, 2, 3
+
+	a := base[0:2]
+	a = append(a, 99)
+
+	fmt.Println("base:", base)
+	fmt.Println("a:", a)
+}
+```
+
+1. Ejecútalo tal cual y confirma que `base` muestra `[1 2 99]`: la
+   sobrescritura silenciosa que describimos antes en este capítulo.
+2. Corrígelo con una expresión de slice completa: cambia `a := base[0:2]`
+   por `a := base[0:2:2]`, vuelve a ejecutar y confirma que ahora `base`
+   está intacto.
+3. Corrígelo de una segunda manera distinta: vuelve a `a := base[0:2]`,
+   pero construye `a` como una copia independiente con `make` y `copy`.
+   Confirma que con este enfoque también `base` queda intacto.
+4. **Bonus:** escribe un pequeño `map[string][]int` (un mapa cuyos
+   valores son slices), haz append a uno de sus valores de slice en un
+   bucle e imprime el mapa después para confirmar que la mutación es
+   visible, ya que los valores de un mapa son valores Go ordinarios,
+   pero un valor slice guardado en uno se comporta exactamente como
+   cualquier otro slice.
+
+## Preguntas frecuentes
+
+**¿Por qué Go tiene arrays y slices en vez de un solo tipo flexible?**
+Los arrays existen sobre todo para darle a los slices algo a lo que apuntar, y para los casos raros (hashes de tamaño fijo, tipos de coordenadas pequeños y fijos) donde un tamaño garantizado y fijo en tiempo de compilación es en sí mismo el objetivo. En el código del día a día, si no estás seguro de cuál quieres, quieres un slice: los arrays son la excepción, no lo predeterminado.
+
+**¿Es `append` inseguro de usar sin reasignar el resultado?**
+Inseguro no es exactamente la palabra, pero su resultado es muy fácil de descartar incorrectamente. `append` puede o no devolver un slice que apunta a memoria nueva, y el lenguaje no te da forma de saber cuál pasó con solo mirar la llamada; así que `s = append(s, x)` es la única forma correcta en todos los casos, y el `append(s, x)` que parece más corto descarta en silencio el nuevo elemento siempre que hubo crecimiento de verdad.
+
+**¿Por qué no puedo comparar dos slices o dos mapas con `==`?**
+Porque no hay una única definición obviamente correcta de «igual» que el compilador pueda elegir automáticamente por ti: ¿deberían ser iguales dos slices que comparten array de respaldo pero tienen longitudes distintas? ¿Debería importar el orden de las claves de un mapa? Go esquiva la ambigüedad negándose a compilar `==` sobre estos tipos y te entrega herramientas explícitas (`slices.Equal`, `maps.Equal` o un bucle escrito a mano) para que definas la igualdad con tus propios criterios.
+
+**Si el orden de un mapa es aleatorio, ¿cómo imprimo su contenido en un orden predecible para logs o pruebas?**
+Copia las claves a un slice, ordena ese slice y recorre con range el slice ordenado en lugar del mapa directamente: `keys := make([]string, 0, len(m))`, agrega cada clave, `slices.Sort(keys)` y luego busca cada una en `m` mientras la imprimes. Es un patrón tan común que debería volverse casi automático una vez que un test intermitente que asumía el orden del mapa te haya quemado.
+
+**¿Todo lo de este capítulo aplica igual a los strings, ya que son algo así como un slice de bytes?**
+En su mayoría sí para lectura: un string se puede rebanar con `s[low:high]` y comparte memoria con su origen igual que un slice; pero los strings son inmutables, así que no hay mutación estilo `append` ni peligro de escritura por aliasing del que preocuparse. La sutileza de indexar por rune vs. por byte del Capítulo 2 es el gotcha más grande con strings en particular; la mecánica de rebanado aquí es la misma idea de fondo, solo que sin el riesgo de mutación.
+
+### Hacia dónde va esto a partir de aquí
+
+Cada uno de estos tres tipos ha asumido en silencio algo de fondo que es
+fácil dar por sentado una vez que lo has interiorizado: que un slice
+conoce su propia longitud, que una búsqueda en un mapa o encuentra algo o
+no, que `append` y `delete` hacen exactamente lo que promete su nombre
+sin un modo de fallo oculto que revisar. El próximo capítulo rompe a
+propósito una suposición mucho más grande: la de qué pasa cuando una
+operación puede fallar de plano. Go no tiene excepciones, lo que
+significa que el fallo se tiene que manejar de otra manera, y esa «otra
+manera» resulta ser una de las decisiones más opinadas y más discutidas
+de todo el lenguaje.

@@ -1,0 +1,197 @@
+---
+id: "[6.20.0]"
+title: "APIs para bases de datos de grafos y NoSQL"
+---
+
+# APIs para bases de datos de grafos y NoSQL
+
+No todas las APIs se sientan delante de una base de datos relacional. Cuando tus datos se parecen a una red de relaciones (quién sigue a quién, qué productos se compraron juntos), o a documentos de estructura laxa (perfiles de usuario con campos opcionales, registros de eventos), forzarlos dentro de filas y joins te cuesta más de lo que te aporta. Este capítulo explora cómo construir APIs en Go sobre dos formas de NoSQL muy distintas: un almacén de documentos (MongoDB) y una base de datos de grafos (Neo4j), además del almacén de estructuras en memoria que aparece por todas partes como actor de apoyo (Redis).
+
+## Almacenes de documentos: MongoDB
+
+MongoDB guarda documentos similares a JSON (BSON por debajo), lo que se mapea de forma natural a los structs de Go: rara vez necesitas una capa de traducción al estilo ORM. El driver oficial es `go.mongodb.org/mongo-driver/mongo`:
+
+```go
+package main
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+type Product struct {
+	ID    string   `bson:"_id"`
+	Name  string   `bson:"name"`
+	Price float64  `bson:"price"`
+	Tags  []string `bson:"tags,omitempty"`
+}
+
+var products *mongo.Collection
+
+func initMongo(ctx context.Context, uri string) error {
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
+	if err != nil {
+		return err
+	}
+	products = client.Database("catalog").Collection("products")
+	return nil
+}
+
+func getProduct(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	id := r.PathValue("id")
+	var p Product
+	err := products.FindOne(ctx, bson.M{"_id": id}).Decode(&p)
+	if err == mongo.ErrNoDocuments {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+```
+
+Fíjate en las etiquetas de struct `bson` que reflejan las de `json`: los documentos de MongoDB aceptan campos opcionales por diseño, y por eso mismo el campo `Tags` usa `omitempty`: un producto sin etiquetas simplemente omite el campo en lugar de guardar un array vacío o un placeholder null. Esta flexibilidad es el principal atractivo de MongoDB para APIs cuya forma de recurso evoluciona con el tiempo (añadir un campo opcional nuevo no requiere una migración).
+
+<Warning title="Un esquema flexible no es lo mismo que no tener esquema">Que MongoDB no imponga un esquema al escribir no significa que tu API deba saltarse la validación. Decodifica en un struct tipado, valida explícitamente los campos obligatorios y considera la propia validación de JSON Schema de MongoDB en la colección si varios servicios escriben en ella.</Warning>
+
+## Bases de datos de grafos: Neo4j
+
+Los grafos brillan cuando las *relaciones* son la parte interesante de la consulta: «amigos de amigos a quienes les gustan los mismos tres artistas» es doloroso con joins de SQL y natural en un recorrido de grafo. El lenguaje de consultas de Neo4j, Cypher, lo expresa directamente, y el driver oficial de Go (`github.com/neo4j/neo4j-go-driver/v5/neo4j`) lo envuelve en una API de sesiones:
+
+```go
+import "github.com/neo4j/neo4j-go-driver/v5/neo4j"
+
+func recommendFriends(
+	ctx context.Context,
+	driver neo4j.DriverWithContext,
+	userID string,
+) ([]string, error) {
+	session := driver.NewSession(ctx, neo4j.SessionConfig{
+		AccessMode: neo4j.AccessModeRead,
+	})
+	defer session.Close(ctx)
+
+	txFunc := func(tx neo4j.ManagedTransaction) (any, error) {
+		res, err := tx.Run(ctx, `
+		MATCH (me:User {id: $id})-[:FOLLOWS]->(:User)-[:FOLLOWS]->(fof:User)
+		WHERE NOT (me)-[:FOLLOWS]->(fof) AND me <> fof
+		RETURN DISTINCT fof.id AS id LIMIT 10`,
+			map[string]any{"id": userID})
+		if err != nil {
+			return nil, err
+		}
+		var ids []string
+		for res.Next(ctx) {
+			id, _ := res.Record().Get("id")
+			ids = append(ids, id.(string))
+		}
+		return ids, res.Err()
+	}
+
+	result, err := session.ExecuteRead(ctx, txFunc)
+	if err != nil {
+		return nil, err
+	}
+	return result.([]string), nil
+}
+```
+
+La capa de API alrededor de esto es deliberadamente fina: tu handler HTTP valida el ID de usuario entrante, llama a `recommendFriends` y serializa el slice como JSON. La lógica interesante («amigo de un amigo, aún no seguido») vive por completo en la consulta Cypher, no en bucles de Go. Esa es la forma general de las APIs respaldadas por grafos: empujar el recorrido de relaciones hacia la base de datos y mantener la capa de Go centrada en el manejo de peticiones y la serialización.
+
+<DeepDive title="Las sesiones no son conexiones">`driver.NewSession` no abre una conexión TCP nueva cada vez: el driver agrupa las conexiones internamente, y las sesiones son objetos baratos y de vida corta que creas por unidad de trabajo y cierras cuanto antes. Mantener una sesión abierta entre varias peticiones no relacionadas anula el pooling y puede dejar a otras goroutines sin conexiones.</DeepDive>
+
+## Redis: el actor de reparto
+
+Redis rara vez es el sistema de registro de una API, pero aparece constantemente como caché, almacén de sesiones o contador para limitar la tasa de peticiones. El cliente `github.com/redis/go-redis/v9` es el estándar de facto:
+
+```go
+import "github.com/redis/go-redis/v9"
+
+var rdb = redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+
+func getCachedProduct(ctx context.Context, id string) (string, error) {
+	val, err := rdb.Get(ctx, "product:"+id).Result()
+	if err == redis.Nil {
+		return "", nil // cache miss, caller should hit the database
+	}
+	return val, err
+}
+
+func cacheProduct(ctx context.Context, id, jsonPayload string) error {
+	return rdb.Set(ctx, "product:"+id, jsonPayload, 5*time.Minute).Err()
+}
+```
+
+El patrón cache-aside que esto implica (consultar Redis, ir a la base de datos si falla, escribir el resultado de vuelta en Redis con un TTL) es el patrón caballo de batalla detrás de la mayoría de APIs que necesitan baja latencia de lectura sin mantener cada registro en memoria de forma permanente.
+
+## Diseñar la capa de API, no solo la consulta
+
+Elijas el backend que elijas, aplica la misma disciplina: tus handlers HTTP no deberían filtrar a la respuesta tipos de error o sintaxis de consulta específicos de la base de datos. Traduce `mongo.ErrNoDocuments` y una consulta Cypher que devuelve cero filas al mismo `404 Not Found`; traduce fallos de conexión y timeouts de consulta a un `503 Service Unavailable` en lugar de un `500` con un stack trace. Los clientes de tu API no deberían necesitar saber si el «no encontrado» vino de un documento ausente, un nodo de grafo ausente o una clave ausente: el contrato REST debería verse idéntico sin importar lo que haya debajo.
+
+## Paginación sin un ID de fila monotónico
+
+Las APIs relacionales a menudo paginan con `OFFSET`/`LIMIT` o un cursor de ID numérico, pero ninguno de los dos encaja limpiamente con los ObjectID de MongoDB ni con los identificadores internos de nodo de un grafo, y `OFFSET` en particular se degrada mal a escala porque la base de datos sigue teniendo que recorrer cada documento omitido. La paginación basada en cursores usando un campo por el que ya ordenas evita ambos problemas:
+
+```go
+func listProducts(
+	ctx context.Context, afterID string, limit int64,
+) ([]Product, error) {
+	filter := bson.M{}
+	if afterID != "" {
+		filter["_id"] = bson.M{"$gt": afterID}
+	}
+	sortBy := bson.D{{Key: "_id", Value: 1}}
+	opts := options.Find().SetSort(sortBy).SetLimit(limit)
+
+	cursor, err := products.Find(ctx, filter, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	var results []Product
+	err = cursor.All(ctx, &results)
+	return results, err
+}
+```
+
+La siguiente petición del cliente simplemente pasa el último `_id` que recibió como `afterID`: la consulta se convierte en «dame la siguiente página después de este documento concreto», que sigue siendo rápida sin importar cuán profundo haya paginado el cliente en la colección, a diferencia de `OFFSET`, que se vuelve más lento cuanto más avanzas.
+
+## Los modelos de consistencia son parte del contrato de la API
+
+Las bases de datos relacionales usan por defecto consistencia fuerte dentro de una transacción; muchos sistemas NoSQL cambian eso por disponibilidad y tolerancia a particiones, y tu API necesita ser honesta con los clientes sobre qué garantía aplica realmente. Una lectura de un replica set de MongoDB con la preferencia de lectura por defecto puede devolver datos ligeramente obsoletos de un secundario; el clúster causal de Neo4j ofrece un mecanismo de «bookmark» precisamente para que un cliente pueda pedir «al menos tan reciente como mi última escritura» cuando importa:
+
+```go
+session := driver.NewSession(ctx, neo4j.SessionConfig{
+	Bookmarks: neo4j.BookmarksFromRawValues(lastKnownBookmark),
+})
+```
+
+Si tu API permite que un cliente vuelva a leer de inmediato datos que acaba de escribir (una expectativa común tras un `POST`), verifica que la ruta de lectura realmente ofrezca esa garantía en lugar de darlo por hecho: este es justo el tipo de detalle que funciona bien en pruebas locales contra un único nodo y falla de forma intermitente en un clúster de producción.
+
+<Axiom>La forma de la base de datos debería cambiar cómo consultas, no cómo responde tu API.</Axiom>
+
+## Preguntas frecuentes
+
+**Si MongoDB no impone un esquema, ¿para qué molestarse en decodificar a un struct tipado de Go?**
+Esquema flexible significa que la base de datos guardará encantada lo que le envíes, no que tu API deba saltarse la validación. Decodificar a un struct `Product` tipado y validar explícitamente los campos obligatorios atrapa datos malformados antes de que lleguen a un cliente, que es exactamente la distinción que hace la advertencia del capítulo: «un esquema flexible no es lo mismo que no tener esquema».
+
+**¿Por qué la lógica de «amigos de amigos» vive por completo dentro de la consulta Cypher en lugar de un bucle de Go sobre los resultados?**
+Las bases de datos de grafos están construidas para hacer rápido el recorrido de relaciones en la capa de almacenamiento, así que empujar el patrón `MATCH ... FOLLOWS ... FOLLOWS` hacia Neo4j deja que la base de datos haga aquello para lo que está optimizada. Traerte la lista de seguidos de cada usuario a Go y recorrerla tú mismo significaría reimplementar mal un motor de grafos, además de enviar por la red muchísimos más datos que los diez IDs recomendados que la consulta realmente necesita.
+
+**¿Por qué no puedo simplemente paginar los resultados de MongoDB con `OFFSET` y `LIMIT` como haría en SQL?**
+`OFFSET` obliga a la base de datos a recorrer y descartar cada documento omitido antes de poder devolver la página que pediste, así que el rendimiento se degrada cuanto más profundo pagina un cliente. La paginación basada en cursores, pasando el último `_id` visto como `afterID` y consultando con `$gt` ese valor, se mantiene rápida sin importar cuán lejos haya llegado el cliente en la colección.
+
+**Un cliente acaba de escribir datos y luego los relee, pero no ve la escritura: ¿qué pasó?**
+Es un problema de garantía de consistencia, no un bug en tu handler: una lectura de réplica de MongoDB desde un secundario, o una lectura de un clúster causal de Neo4j sin bookmark, puede devolver legítimamente datos ligeramente obsoletos. Si tu API necesita el comportamiento de leer tus propias escrituras, usa el mecanismo adecuado, como pasar los `Bookmarks` de Neo4j, en lugar de asumir que ocurre automáticamente solo porque funcionó en pruebas locales contra un único nodo.

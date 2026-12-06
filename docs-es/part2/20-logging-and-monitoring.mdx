@@ -1,0 +1,274 @@
+---
+id: "[3.20.0]"
+title: "Logging y monitoreo: conceptos e implementación en Go"
+---
+
+# Logging y monitoreo: conceptos e implementación en Go
+
+> "Un servidor sin logging es una caja negra en vuelo sin registrador de vuelo: si algo sale mal a las 3 de la mañana, te quedas adivinando qué pasó a partir de los restos. El logging y el monitoreo son los instrumentos del tablero: te dicen qué está haciendo el sistema ahora mismo y dejan un rastro para averiguar qué hizo cinco minutos atrás."
+
+---
+
+## Por qué esto importa más en las aplicaciones de red
+
+Cada servidor construido en este libro hasta ahora atiende peticiones de clientes que no puedes ver ni recorrer paso a paso con un depurador mientras ocurren. Cuando un cliente al otro lado de una conexión TCP reporta «va lento» o «falló», los logs y las métricas suelen ser la única ventana hacia lo que realmente pasó en tu lado de la conexión.
+
+- **Logs** registran eventos discretos: se aceptó una conexión, falló una petición, se rechazó un token.
+- **Métricas** registran números agregados a lo largo del tiempo: peticiones por segundo, tasa de error, latencia promedio, número de conexiones abiertas.
+
+Ambos importan. Los logs te cuentan la historia de una petición concreta; las métricas te dicen la salud del sistema entero de un vistazo.
+
+Considera un escenario concreto: un cliente reporta errores `500` intermitentes en `POST /orders` alrededor de las 3 de la mañana. Sin logs, solo tienes la palabra del cliente. Con logs estructurados, puedes filtrar por `path=/orders` y `status>=500` y encontrar las peticiones exactas, sus direcciones remotas y cuánto tardó cada una antes de fallar. Si encima pones métricas, también puedes saber si la tasa de fallos se disparó para todos los clientes o solo para uno: la diferencia entre un bug sistémico y un único cliente inestable.
+
+<Axiom>Si no puedes responder «qué estaba haciendo este servidor hace cinco minutos» sin redesplegarlo, no tienes observabilidad: tienes esperanza.</Axiom>
+
+---
+
+## Logging estructurado con `log/slog`
+
+La salida de depuración con `fmt.Println` a secas, en la que se apoyaron capítulos anteriores por simplicidad, no escala a un servicio real: es difícil de buscar, de filtrar o de alimentar a un sistema de agregación de logs. La biblioteca estándar de Go incluye `log/slog`, un paquete de logging estructurado que emite pares clave-valor en lugar de texto libre, ya sea en formato legible por humanos o en JSON.
+
+```go
+package main
+
+import (
+	"log/slog"
+	"os"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	slog.Info("server starting", "addr", ":8080")
+	slog.Warn("slow response", "path", "/api/users", "duration_ms", 842)
+	slog.Error("connection failed",
+		"remote_addr", "203.0.113.5:51234", "error", "timeout")
+}
+```
+
+Cada llamada produce una sola línea JSON con el mensaje y sus atributos como campos separados: fácil de parsear por herramientas de agregación de logs, a diferencia de una cadena con formato que tendrías que desmenuzar con expresiones regulares.
+
+### Ajustar la verbosidad en tiempo de ejecución
+
+El `slog.LevelInfo` de arriba está fijo al arranque, pero un servidor que se comporta mal en producción a menudo necesita más detalle del que ofrece `Info`, idealmente sin un redespliegue. `slog.LevelVar` guarda un nivel que puede cambiarse de forma segura mientras el programa se ejecuta, ya que sincroniza las lecturas y las escrituras internamente:
+
+```go
+var logLevel = new(slog.LevelVar) // defaults to LevelInfo
+
+func init() {
+	handler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: logLevel,
+	})
+	slog.SetDefault(slog.New(handler))
+}
+
+func setLogLevelHandler(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Query().Get("level") {
+	case "debug":
+		logLevel.Set(slog.LevelDebug)
+	case "info":
+		logLevel.Set(slog.LevelInfo)
+	case "warn":
+		logLevel.Set(slog.LevelWarn)
+	default:
+		http.Error(w, "unknown level", http.StatusBadRequest)
+		return
+	}
+	fmt.Fprintf(w, "log level set to %s\n", logLevel.Level())
+}
+```
+
+Conectar `setLogLevelHandler` en una ruta solo interna te permite pasar un servidor de producción de `Info` a `Debug` durante unos minutos para atrapar un bug intermitente en el acto, y luego volver atrás, sin reiniciar el proceso ni perder el estado que disparó el problema.
+
+<Warning title="Nunca hagas logging de secretos">Es tentador registrar la petición completa mientras depuras: headers, cuerpo, todo. No lo hagas: los headers `Authorization`, las cookies de sesión y los campos de contraseña acaban en tu agregador de logs, a menudo un lugar menos seguro que el sistema que el secreto debía proteger. Registra el ID de la petición, la ruta y el método; añade campos saneados específicos de forma deliberada, nunca una petición o respuesta entera por defecto.</Warning>
+
+---
+
+## Middleware de logging para servidores HTTP
+
+El patrón de middleware del capítulo de autenticación se aplica igual de bien aquí: envuelve un handler para registrar cada petición que lo atraviese.
+
+```go
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		slog.Info("request handled",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"remote_addr", r.RemoteAddr,
+		)
+	})
+}
+
+// statusRecorder wraps http.ResponseWriter to capture the status code,
+// since the standard interface has no way to read it back afterward.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+```
+
+[Ejercicio: middleware de logging HTTP](../../exercises/part2/20-http-logging-middleware/main.go)
+
+Envolver `http.ResponseWriter` de esta forma, capturando el código de estado como efecto colateral de interceptar `WriteHeader`, es un patrón común cada vez que necesitas observar lo que hizo un handler sin cambiar su comportamiento.
+
+<Warning title="Un ResponseWriter envuelto puede romper los upgrades en silencio">`statusRecorder` incrusta la *interfaz* `http.ResponseWriter`, así que satisface `Header`, `Write` y `WriteHeader`, pero nada más. Un handler más abajo en la cadena que hace upgrade a WebSocket necesita que `w.(http.Hijacker)` funcione; esa aserción de tipo falla directamente sobre `*statusRecorder`, ya que solo se promueven los métodos de la propia interfaz incrustada, no `Hijack` de otra interfaz distinta que el writer subyacente también podría implementar. Lo mismo vale para `http.Flusher` con respuestas en streaming. El middleware que está delante de handlers capaces de hacer upgrade o streaming debe implementar `Hijack()`/`Flush()` explícitamente y delegar en el writer subyacente.</Warning>
+
+---
+
+## Logging contextual con IDs de petición
+
+En un servidor concurrente que atiende muchas peticiones a la vez, las líneas de log de peticiones distintas se entremezclan en la salida. Adjuntar un ID de petición único a cada petición, transportado por `context.Context`, el mismo mecanismo que se usa para la cancelación y para el ID del usuario autenticado en el capítulo 3.18, te permite filtrar un flujo de logs hasta la historia de una sola petición:
+
+```go
+type contextKey string
+
+const requestIDKey contextKey = "requestID"
+
+func requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := generateRequestID()
+		ctx := context.WithValue(r.Context(), requestIDKey, id)
+		slog.InfoContext(ctx, "request started",
+			"request_id", id, "path", r.URL.Path)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+`slog.InfoContext` acepta un `context.Context` junto al mensaje, lo que permite que los handlers que soportan logging consciente del contexto (o implementaciones personalizadas de `slog.Handler`) enriquezcan cada línea de log automáticamente con valores extraídos de ese contexto.
+
+### Generar IDs de petición de forma segura
+
+`generateRequestID` necesita valores que no colisionen entre peticiones concurrentes, lo que descarta una fuente `math/rand` sin semilla o un contador simple en memoria que se reinicia a cero en cada arranque. `crypto/rand` es lo bastante barato como para llamarlo una vez por petición y da bytes genuinamente impredecibles:
+
+```go
+func generateRequestID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand.Read only fails if the OS entropy
+		// source is broken; fall back rather than crash.
+		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+```
+
+<DeepDive title="Por qué las claves de contexto usan un tipo personalizado no exportado">`requestIDKey` se declara como `type contextKey string`, no como una constante de cadena sin más. Si dos paquetes usaran el literal `"requestID"` como clave de `context.WithValue`, uno podría sobrescribir en silencio el valor del otro: las claves de tipo cadena colisionan entre paquetes sin ningún aviso en tiempo de compilación. Un tipo con nombre no exportado y acotado a un solo paquete garantiza que ningún otro paquete pueda construir una clave que colisione, ya que no tienen forma alguna de referenciar el tipo `contextKey` no exportado.</DeepDive>
+
+<Warning title="context.Value no es una bolsa de parámetros de propósito general">Es tentador meter cada vez más valores en el contexto de la petición en cuanto `context.WithValue` está disponible: ID de usuario, ID de petición, feature flags, un handle de base de datos. Resérvalo para valores que pertenecen de verdad al tiempo de vida de la petición y cruzan límites de API que no controlas, como un ID de petición que atraviesa middleware y handlers que no escribiste. Cualquier cosa de la que una función dependa realmente para hacer su trabajo debería ser un parámetro explícito; esconderla en el contexto hace que las dependencias reales de la función sean invisibles para su propia firma.</Warning>
+
+---
+
+## Monitoreo: métricas y chequeos de salud
+
+Más allá de las líneas de log individuales, un servicio en ejecución se beneficia de exponer números agregados. Un enfoque mínimo, sin dependencias, usa contadores `sync/atomic` actualizados a medida que fluyen las peticiones, expuestos en su propio endpoint HTTP:
+
+```go
+var (
+	totalRequests  atomic.Int64
+	failedRequests atomic.Int64
+)
+
+func metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalRequests.Add(1)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if rec.status >= 500 {
+			failedRequests.Add(1)
+		}
+	})
+}
+
+func metricsHandler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintf(w, "requests_total %d\n", totalRequests.Load())
+	fmt.Fprintf(w, "requests_failed_total %d\n", failedRequests.Load())
+}
+```
+
+Este formato de texto plano `clave valor` se parece a propósito a lo que herramientas como Prometheus recolectan de un endpoint `/metrics`: el concepto (exponer números por HTTP y dejar que un sistema externo los sondee y los agregue) es el mismo tanto si escribes a mano el formato de exposición como si usas una biblioteca de métricas que lo formatea por ti.
+
+<Warning title="Los contadores simples sufren carreras con handlers concurrentes">`totalRequests` y `failedRequests` son `atomic.Int64`, no `int64` simples, a propósito: muchas peticiones llaman a `Add` a la vez desde distintas goroutines. Cambia cualquiera de los campos a un `int64` simple incrementado con `totalRequests++` y `go test -race` marca una carrera de datos de inmediato; sin el detector de carreras en ejecución, en su lugar solo verías un subconteo silencioso en producción, mucho más difícil de notar que un test fallando.</Warning>
+
+<DeepDive title="De contadores hechos a mano a una biblioteca de métricas de verdad">El formato de exposición de arriba vale para dos contadores, pero un servicio real sigue docenas: buckets de duración de peticiones, recuentos en vuelo, desgloses por ruta. `prometheus/client_golang` ofrece contadores, gauges e histogramas, además de un `http.Handler` que sirve `/metrics` en el formato de texto exacto que Prometheus espera. La idea subyacente (contadores atómicos expuestos por HTTP para un scraper externo) es idéntica al código de arriba; la biblioteca solo hace la contabilidad a escala.</DeepDive>
+
+Un endpoint de **chequeo de salud** sigue la misma idea en miniatura: un handler barato que un orquestador (balanceador de carga, planificador de contenedores) puede sondear para decidir si esta instancia sigue sana:
+
+```go
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ok"))
+}
+```
+
+Esto funciona bien como chequeo de **liveness**: ¿está vivo el proceso, sin más? Los orquestadores reales (Kubernetes entre ellos) también quieren un chequeo de **readiness** separado: ¿puede esta instancia atender tráfico ahora mismo? La distinción importa porque los dos fallos piden respuestas distintas: un proceso en interbloqueo debería reiniciarse, pero una instancia que solo está esperando a que vuelva una base de datos debería simplemente dejar de recibir tráfico nuevo, no ser matada y reemplazada de inmediato por otra instancia en el mismo estado roto:
+
+```go
+func readinessHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+
+		if err := db.PingContext(ctx); err != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ready"))
+	}
+}
+```
+
+Acotar `PingContext` con un timeout corto importa: una sonda de readiness que se bloquea indefinidamente ante una dependencia colgada echa por tierra todo el propósito del chequeo. El timeout propio de la sonda del orquestador acabaría disparándose de todos modos; mejor fallar rápido con un `503` claro que agotar el tiempo sin información alguna.
+
+<DeepDive title="pprof también es parte del monitoreo">`net/http/pprof`, cubierto a fondo en el capítulo de rendimiento, expone perfiles de CPU y memoria en vivo por HTTP. Tiene menos que ver con métricas de estado estable y más con responder «por qué esta instancia va lenta ahora mismo», pero pertenece a la misma caja de herramientas de observabilidad que los logs y las métricas.</DeepDive>
+
+### Pruébalo tú mismo
+
+Añade `setLogLevelHandler` de antes en este capítulo a un pequeño servidor HTTP, junto con `healthHandler` y un `readinessHandler` respaldado por una dependencia falsa que falla durante los primeros cinco segundos tras el arranque. Usa `curl` para confirmar: `/health` devuelve `200` de inmediato, `/ready` devuelve `503` hasta que la dependencia «entra en calor», y `?level=debug` hace que los logs de las peticiones siguientes sean notablemente más verbosos. Ver moverse las tres cosas de forma independiente deja claro por qué «vivo», «listo» y «lo bastante verboso para depurar» son preguntas separadas.
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué cambiar de `fmt.Println` a `log/slog` del todo? ¿No informa igual una sentencia print?**
+Una sentencia print está bien para la depuración puntual en la que se apoyaron capítulos anteriores, pero no escala a un servicio real: el texto libre es difícil de buscar, filtrar o alimentar a un agregador de logs. `log/slog` emite pares clave-valor, así que una consulta como «cada petición con `path=/orders` y `status>=500`» es un filtro de campos en lugar de una expresión regular desarmada a partir de una frase.
+
+**¿Por qué `statusRecorder` incrusta `http.ResponseWriter` en lugar de implementarlo directamente, y qué cuesta eso?**
+Incrustar la interfaz es lo que permite que `statusRecorder` satisfaga `http.ResponseWriter` de forma barata mientras solo sobrescribe `WriteHeader` para capturar el código de estado como efecto colateral. El costo es que no se promueve nada más allá de los métodos de la propia interfaz incrustada: un handler posterior que hace upgrade a WebSocket necesita que `w.(http.Hijacker)` funcione, y esa aserción de tipo falla directamente sobre `*statusRecorder` aunque el writer subyacente lo soporte, así que el middleware de logging delante de handlers capaces de upgrade tiene que implementar `Hijack()` y `Flush()` explícitamente y delegar en ellos.
+
+**¿Por qué `requestIDKey` es su propio tipo con nombre en lugar de solo una constante de cadena?**
+Porque las claves de `context.WithValue` colisionan por valor en todo un programa, sin aviso en tiempo de compilación: una cadena `"requestID"` simple usada por dos paquetes distintos sobrescribiría en silencio el valor de la otra. Declarar `type contextKey string` como un tipo no exportado y acotado a un paquete hace imposible esa colisión, ya que ningún otro paquete puede construir una clave coincidente sin acceso al propio tipo.
+
+**¿Por qué liveness y readiness necesitan endpoints separados en lugar de un único `/health`?**
+Porque los dos fallos piden respuestas opuestas. Un proceso en interbloqueo debería matarse y reiniciarse, que es para lo que sirve un chequeo de liveness como `healthHandler`; una instancia que solo espera a que vuelva una base de datos, que es lo que comprueba `readinessHandler` mediante `db.PingContext`, debería simplemente dejar de recibir tráfico nuevo en lugar de ser reemplazada por otra instancia en el mismo estado roto.
+
+**¿Por qué molestarse con `atomic.Int64` para algo tan simple como un contador de peticiones?**
+Porque `metricsMiddleware` llama a `Add` desde muchas goroutines concurrentes que atienden peticiones a la vez, y un `int64` simple incrementado con `totalRequests++` es una carrera de datos: una que `go test -race` atrapa de inmediato, pero que de otro modo solo se manifestaría en producción como un subconteo silencioso y difícil de notar en lugar de como un crash o un error.
+
+---
+
+## Puntos clave
+
+- Los logs cuentan la historia de eventos individuales; las métricas resumen la salud del sistema a lo largo del tiempo. Los servicios en producción necesitan ambos.
+- `log/slog` te da logging estructurado y filtrable en la biblioteca estándar, con salida JSON lista para la agregación de logs.
+- Envolver `http.Handler` es el mismo patrón que se usa para el middleware de autenticación: aplícalo igual para logging, métricas e IDs de petición.
+- Adjuntar un ID de petición a `context.Context` une cada línea de log de una petición, incluso bajo mucha concurrencia.
+- Un endpoint `/metrics` y un endpoint `/health` son baratos de construir y son lo que los balanceadores de carga y los sistemas de monitoreo esperan sondear.
+- `slog.LevelVar` te deja subir o bajar la verbosidad en un servidor en marcha sin reiniciarlo; úsalo, y nunca hagas logging de secretos, sea cual sea el nivel.
+- Separa liveness de readiness: un proceso en interbloqueo debería reiniciarse, pero un proceso que solo espera a una dependencia debería simplemente dejar de recibir tráfico.

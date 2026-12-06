@@ -1,0 +1,461 @@
+---
+id: "[6.40.0]"
+title: "Arquitectura hexagonal (puertos y adaptadores) para APIs en Go"
+---
+
+# Arquitectura hexagonal (puertos y adaptadores) para APIs en Go
+
+El capítulo 6.39 dibujó la Arquitectura Limpia como anillos concéntricos y
+estableció la regla que importa: las dependencias apuntan hacia adentro, y la
+lógica de dominio nunca importa un framework ni un driver. La Arquitectura
+Hexagonal de Alistair Cockburn —también llamada Puertos y Adaptadores— llega
+casi al mismo lugar desde una imagen distinta, y vale la pena aprender ambas
+porque te encontrarás los dos vocabularios en el mundo real, a menudo
+describiendo el mismo código.
+
+Cockburn acuñó el término a principios de los 2000 específicamente para
+rebatir la suposición, entonces común, de que la forma "natural" de una
+aplicación web es la UI por un lado y la base de datos por el otro, con la
+lógica de negocio emparedada en medio y acoplada en silencio a ambas. El
+hexágono es una corrección visual deliberada: ningún lado de la forma es más
+central que otro, y la única posición privilegiada pertenece a lo que sea que
+esté dentro de él.
+
+---
+
+## Hexágono, no anillos
+
+En lugar de anillos, imagina un hexágono. Dentro está el núcleo de la
+aplicación: tu modelo de dominio y tus casos de uso, exactamente como los dos
+anillos internos de la Arquitectura Limpia. Cada lado del hexágono es un
+**puerto**: una interfaz que define el núcleo, describiendo algo que necesita
+del mundo exterior o que le ofrece. Fuera del hexágono, los **adaptadores** se
+enchufan a esos puertos: un adaptador por lado, traduciendo entre el lenguaje
+del núcleo y alguna tecnología concreta.
+
+La forma hexagonal no es solo decoración; codifica la única adición real del
+patrón frente a cómo la gente suele imaginar la Arquitectura Limpia. Cockburn
+llama la atención sobre una simetría: todo adaptador está "fuera", sea algo
+que *impulsa* la aplicación (un handler HTTP que llama a tu caso de uso porque
+llegó una petición) o algo que la aplicación *impulsa* (un repositorio de
+Postgres que la aplicación llama porque necesita persistir algo). Los anillos
+de la Arquitectura Limpia pueden leerse, de un vistazo, como si HTTP estuviera
+en un lugar distinto de la base de datos: anillo externo contra anillo
+externo, claro, pero un diagrama de círculos no pone en primer plano la
+distinción "impulsor vs. impulsado" como lo hacen los seis lados iguales de un
+hexágono.
+
+<DeepDive title="Entonces, ¿cuál debería decir que estoy usando?">En la práctica, los equipos que dicen "Arquitectura Limpia" y los que dicen "Arquitectura Hexagonal" suelen producir estructuras de paquetes Go casi idénticas: un paquete de dominio/núcleo sin imports de frameworks, casos de uso que dependen de interfaces y adaptadores que implementan esas interfaces por fuera. La respuesta honesta es que la distinción importa más para la comunicación que para el código: usa el término que tu equipo ya reconozca y reserva energía para lo único en lo que ambas insisten: el núcleo nunca debe importar un adaptador.</DeepDive>
+
+### Impulsor vs. impulsado, en concreto
+
+- Un **adaptador impulsor** (también "adaptador primario") inicia la acción:
+  un handler HTTP, un comando de CLI, una tarea programada — cualquier cosa
+  que llama *hacia dentro* del núcleo de la aplicación porque ocurrió algo
+  externo.
+- Un **adaptador impulsado** (también "adaptador secundario") es llamado *por*
+  el núcleo de la aplicación para satisfacer una necesidad que declaró como
+  puerto: un repositorio de Postgres, un emisor de correos, un cliente de
+  pasarela de pagos.
+
+Ambos son adaptadores. Ambos viven fuera del hexágono. Ambos son reemplazables
+sin que el núcleo se entere, siempre que satisfagan la interfaz del puerto.
+
+---
+
+## Puertos para el núcleo de gestión de pedidos
+
+Siguiendo el ejemplo de gestión de pedidos del capítulo 6.39, esta sección
+fusiona los paquetes `domain` y `usecase` en un único paquete `core`,
+puramente para mantener el vocabulario de la metáfora del hexágono en primer
+plano: el proyecto final del capítulo 6.42 vuelve a la separación
+`domain`/`usecase` del capítulo 6.39, ya que esa separación vale la pena
+conservarla cuando un proyecto crece más allá de un solo ejemplo. El núcleo de
+la aplicación define dos puertos que necesita: uno para persistencia y otro
+para publicar lo que ocurrió después de un cambio:
+
+```go
+// internal/core/ports.go
+package core
+
+import "context"
+
+type OrderRepository interface {
+	FindByID(ctx context.Context, id string) (*Order, error)
+	Save(ctx context.Context, o *Order) error
+}
+
+type DomainEvent interface {
+	EventName() string
+}
+
+type EventPublisher interface {
+	Publish(ctx context.Context, event DomainEvent) error
+}
+```
+
+`Order`, `NewOrder` y `ErrOrderNotPaid` (usados a lo largo del código de este
+capítulo) son los mismos tipos de `domain/order.go` del capítulo 6.39,
+fusionados aquí en el paquete `core` junto con el caso de uso: este capítulo
+reutiliza ese archivo en lugar de redefinirlo. `DomainEvent` es aquí un
+pequeño adelanto de un concepto que el capítulo 6.41 desarrolla mucho más; el
+único requisito que impone a un evento es que sepa nombrarse a sí mismo.
+
+`OrderRepository` es un puerto impulsado: el núcleo llama hacia fuera a
+través de él. `EventPublisher` también es impulsado: publicar un evento
+`OrderShipped` (el tipo de evento que el capítulo 6.23 cubre convertir en un
+webhook saliente) es algo que el núcleo pide, no algo que le pida nada al
+núcleo. El caso de uso que envía un pedido depende de ambos, enteramente a
+través de interfaces:
+
+```go
+// internal/core/ship_order.go
+package core
+
+import "context"
+
+type OrderShipped struct {
+	OrderID string
+}
+
+func (OrderShipped) EventName() string { return "OrderShipped" }
+
+type ShipOrder struct {
+	Orders    OrderRepository
+	Publisher EventPublisher
+}
+
+func (uc *ShipOrder) Execute(ctx context.Context, orderID string) error {
+	order, err := uc.Orders.FindByID(ctx, orderID)
+	if err != nil {
+		return err
+	}
+	if err := order.Ship(); err != nil {
+		return err
+	}
+	if err := uc.Orders.Save(ctx, order); err != nil {
+		return err
+	}
+	return uc.Publisher.Publish(ctx, OrderShipped{OrderID: order.ID})
+}
+```
+
+---
+
+## Un adaptador impulsor: el handler HTTP
+
+```go
+// internal/adapter/http/handler.go
+package http
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"ordermgmt/internal/core"
+)
+
+type OrderHandler struct {
+	ShipOrder *core.ShipOrder
+}
+
+func (h *OrderHandler) Ship(w http.ResponseWriter, r *http.Request) {
+	orderID := r.PathValue("id")
+
+	err := h.ShipOrder.Execute(r.Context(), orderID)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusOK)
+	case errors.Is(err, core.ErrOrderNotPaid):
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+	default:
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+```
+
+Este handler es un traductor fino: saca un ID de la URL (los patrones de
+enrutamiento como este se cubren en el capítulo 6.4), llama al puerto y asigna
+los errores de dominio a códigos de estado HTTP. No contiene nada de lógica de
+negocio: fíjate en que no sabe qué significa "enviado", solo que
+`ErrOrderNotPaid` se asigna a `409 Conflict`.
+
+### Un segundo adaptador impulsor, gratis
+
+La simetría que enfatiza la Arquitectura Hexagonal se ve claramente en el
+momento en que aparece un segundo adaptador impulsor. Supón que una
+herramienta interna de operaciones necesita un comando de CLI puntual para
+enviar un pedido manualmente:
+
+```go
+// cmd/opstool/ship.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"ordermgmt/internal/core"
+)
+
+func shipCommand(uc *core.ShipOrder, orderID string) {
+	if err := uc.Execute(context.Background(), orderID); err != nil {
+		fmt.Fprintln(os.Stderr, "ship failed:", err)
+		os.Exit(1)
+	}
+	fmt.Println("order shipped")
+}
+```
+
+Nada de `core.ShipOrder` cambió para soportar esto. El comando de CLI y el
+handler HTTP son ambos adaptadores impulsores que llaman al mismo puerto; uno
+traduce un segmento del path de la URL en un ID de pedido, el otro traduce una
+entrada de `os.Args` en el mismo string. Ningún adaptador puede saltarse la
+comprobación de `ErrOrderNotPaid`: no es suya para saltarla, ya que vive una
+capa más adentro, al otro lado del puerto.
+
+## Un adaptador impulsado: Postgres
+
+```go
+// internal/adapter/postgres/order_repository.go
+package postgres
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"ordermgmt/internal/core"
+)
+
+type OrderRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewOrderRepository(pool *pgxpool.Pool) *OrderRepository {
+	return &OrderRepository{pool: pool}
+}
+
+func (r *OrderRepository) FindByID(
+	ctx context.Context, id string,
+) (*core.Order, error) {
+	var o core.Order
+	row := r.pool.QueryRow(ctx,
+		`SELECT id, customer_id, status FROM orders WHERE id = $1`, id)
+	if err := row.Scan(&o.ID, &o.CustomerID, &o.Status); err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+func (r *OrderRepository) Save(ctx context.Context, o *core.Order) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE orders SET status = $2 WHERE id = $1`, o.ID, o.Status)
+	return err
+}
+```
+
+Esto satisface `core.OrderRepository` implícitamente, exactamente como en el
+capítulo 6.39. La Arquitectura Hexagonal no añade nada nuevo mecánicamente
+aquí: solo le da a este archivo un nombre ("un adaptador impulsado para el
+puerto de persistencia") que pone en primer plano su simetría con el handler
+HTTP de arriba ("un adaptador impulsor para el mismo núcleo").
+
+---
+
+## La recompensa: un adaptador en memoria para tests
+
+La razón por la que este patrón se gana su lugar día a día es la testabilidad.
+Como `ShipOrder` depende solo de las interfaces `OrderRepository` y
+`EventPublisher`, un segundo adaptador impulsado —uno sin base de datos
+alguna— puede hacer las veces durante los tests:
+
+```go
+// internal/adapter/memory/order_repository.go
+package memory
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"ordermgmt/internal/core"
+)
+
+type OrderRepository struct {
+	mu     sync.Mutex
+	orders map[string]*core.Order
+}
+
+func NewOrderRepository() *OrderRepository {
+	return &OrderRepository{orders: make(map[string]*core.Order)}
+}
+
+func (r *OrderRepository) Put(o *core.Order) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orders[o.ID] = o
+}
+
+func (r *OrderRepository) FindByID(
+	ctx context.Context, id string,
+) (*core.Order, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o, ok := r.orders[id]
+	if !ok {
+		return nil, errors.New("order not found")
+	}
+	return o, nil
+}
+
+func (r *OrderRepository) Save(ctx context.Context, o *core.Order) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orders[o.ID] = o
+	return nil
+}
+```
+
+Y un fake correspondiente para el puerto del publicador, guardado en el propio
+archivo de test ya que solo necesita registrar lo que vio:
+
+```go
+// internal/core/ship_order_test.go
+package core_test
+
+import (
+	"context"
+	"testing"
+
+	"ordermgmt/internal/adapter/memory"
+	"ordermgmt/internal/core"
+)
+
+type recordingPublisher struct {
+	events []string
+}
+
+func (p *recordingPublisher) Publish(
+	ctx context.Context, event core.DomainEvent,
+) error {
+	p.events = append(p.events, event.EventName())
+	return nil
+}
+
+func TestShipOrder_RejectsUnpaidOrder(t *testing.T) {
+	repo := memory.NewOrderRepository()
+	order := core.NewOrder("order-1", "cust-1")
+	repo.Put(order)
+
+	pub := &recordingPublisher{}
+	uc := &core.ShipOrder{Orders: repo, Publisher: pub}
+
+	err := uc.Execute(context.Background(), "order-1")
+
+	if err != core.ErrOrderNotPaid {
+		t.Fatalf("want ErrOrderNotPaid, got %v", err)
+	}
+	if len(pub.events) != 0 {
+		t.Fatalf("expected no events published, got %v", pub.events)
+	}
+}
+
+func TestShipOrder_PublishesEventOnSuccess(t *testing.T) {
+	repo := memory.NewOrderRepository()
+	order := core.NewOrder("order-1", "cust-1")
+	order.MarkPaid()
+	repo.Put(order)
+
+	pub := &recordingPublisher{}
+	uc := &core.ShipOrder{Orders: repo, Publisher: pub}
+
+	if err := uc.Execute(context.Background(), "order-1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pub.events) != 1 || pub.events[0] != "OrderShipped" {
+		t.Fatalf("expected OrderShipped event, got %v", pub.events)
+	}
+}
+```
+
+Esta suite de tests se ejecuta en milisegundos, no necesita conexión a base de
+datos, ni contenedor de Docker, ni red, y está probando exactamente la misma
+regla de negocio (`ErrOrderNotPaid`) que correrá en producción contra Postgres
+real. Esa es la recompensa concreta de puertos y adaptadores: la corrección de
+la lógica de negocio y la corrección de la infraestructura se vuelven dos
+preocupaciones separadas, probadas por separado, a velocidades distintas.
+
+<Warning title="Un adaptador en memoria es un doble de test, no una capa de caché">Es tentador reutilizar el repositorio en memoria como caché delante de Postgres en cuanto exista. Resiste esto por defecto: una caché necesita decisiones de invalidación, consistencia y política de expulsión que un fake de test nunca fue diseñado para manejar correctamente, y promocionarlo en silencio a infraestructura de producción es como el código solo para tests termina siendo infraestructura crítica. Construye una capa de caché real a propósito si la necesitas.</Warning>
+
+---
+
+## Arquitectura Limpia y Hexagonal, lado a lado
+
+| Concepto | Arquitectura Limpia | Arquitectura Hexagonal |
+|---|---|---|
+| Metáfora central | Anillos concéntricos | Un hexágono con adaptadores en cada lado |
+| Regla que impone | Las dependencias apuntan hacia adentro | El núcleo define puertos; los adaptadores los implementan o los llaman |
+| Vocabulario | Entidades, casos de uso, adaptadores, frameworks | Núcleo, puertos, adaptadores impulsores, adaptadores impulsados |
+| Qué pone en primer plano | Distancia por capas respecto al dominio | Simetría entre adaptadores "de entrada" y "de salida" |
+| Implementación en Go | Interfaces definidas en paquetes internos | Interfaces (puertos) definidas en el paquete del núcleo |
+
+En ambas, el mecanismo práctico de Go es idéntico: define la interfaz junto al
+código que la necesita, impleméntala en un paquete separado que el dueño de la
+interfaz nunca importa. Los nombres difieren; la disciplina que impone el
+compilador, no.
+
+Adoptar esto de forma incremental en un código existente no requiere una
+reescritura. Empieza por la costura de mayor valor, normalmente el
+repositorio, ya que una base de datos es la dependencia más lenta y difícil de
+montar en la mayoría de las suites de tests. Extrae una interfaz para lo que
+tus handlers llaman directamente ahora, escribe una implementación en memoria
+y deja que tus tests existentes empiecen a usarla. Solo cuando eso esté
+rindiendo tiene sentido ampliar más el límite (una separación de adaptador
+impulsor para una CLI, un segundo adaptador impulsado para un proveedor de
+correo o de pagos), un puerto a la vez, en el orden que elimina primero la
+mayor parte del dolor.
+
+<Axiom>Un puerto es solo una interfaz con un nombre que te dice en qué dirección va la llamada: nombrarlo bien es documentación, no arquitectura.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**¿El "puerto" de este capítulo es algo distinto de un puerto de red (como el puerto TCP 8080)?**
+Completamente distinto, y la colisión de nombres confunde a la gente la primera vez que se topa con ella. Un puerto aquí es solo una interfaz propiedad del núcleo de la aplicación —`OrderRepository` y `EventPublisher` son ambos puertos— que describe una capacidad que el núcleo necesita u ofrece. No tiene nada que ver con una dirección numérica en un socket; Cockburn simplemente reutilizó una palabra cotidiana del inglés ("un lugar donde las cosas se conectan") para una idea no relacionada.
+
+**¿Por qué `EventPublisher` cuenta como puerto impulsado si el núcleo es quien llama a `Publish`?**
+Porque "impulsor" e "impulsado" describen quién inicia la llamada, no quién hace más trabajo. El núcleo llama hacia fuera a través de `EventPublisher` para pedir que ocurra algo —publica este evento—, exactamente la misma dirección que llamar a `OrderRepository` para guardar una fila. Un adaptador impulsor, en cambio, es lo que llama *hacia dentro* del núcleo sin invitación, como una petición HTTP que llega. Tanto `OrderRepository` como `EventPublisher` están del lado "impulsado" porque el núcleo es siempre quien se extiende hacia fuera a través de ellos.
+
+**¿Por qué molestarse en dar al comando de CLI de `cmd/opstool/ship.go` su propio adaptador en vez de llamar a `core.ShipOrder` directamente desde `main`?**
+Ya lo está llamando directamente: eso es lo que se ilustra, no un hueco. La función de CLI y el handler HTTP son ambos adaptadores impulsores finos que envuelven el mismo puerto, y ninguno necesitó que `core.ShipOrder` cambiara en absoluto para soportarlo. Esa simetría —dos puntos de entrada completamente distintos compartiendo un núcleo sin modificar— es exactamente lo que los seis lados iguales del hexágono intentan hacer visible y que una pila de anillos tiende a ocultar.
+
+**El `OrderRepository` en memoria de la sección de tests parece suficientemente bueno para usarlo como caché: ¿por qué el capítulo lo desaconseja?**
+Porque un doble de test está optimizado para una sola tarea: ser simple y predecible dentro de una ejecución de tests. Una caché real necesita reglas de invalidación, garantías de consistencia con escritores concurrentes y una política de expulsión, y el fake nunca fue diseñado para acertar con nada de eso. El aviso de arriba está ahí porque exactamente esta promoción ("ya satisface la interfaz, ¿por qué no usarlo en producción?") es una forma común de que el código solo para tests se convierta en silencio en infraestructura crítica.
+
+**¿Necesito migrar un código existente a puertos y adaptadores de una sola vez?**
+No, y el capítulo argumenta lo contrario: empieza por la dependencia más lenta de montar en los tests, que para la mayoría de los servicios es la base de datos. Extrae una interfaz para lo que tus handlers llaman directamente ahora, escribe una implementación en memoria y deja que los tests existentes la usen antes de ampliar más el límite. Un puerto a la vez, en el orden que quite primero la mayor parte del dolor: esa es toda la estrategia de migración.
+
+---
+
+## Puntos clave
+
+- Los puertos de la Arquitectura Hexagonal son las mismas interfaces que la
+  Arquitectura Limpia llama interfaces de repositorio/gateway: el vocabulario
+  difiere, la regla a nivel de compilador (el núcleo nunca importa un
+  adaptador) es idéntica.
+- La distinción impulsor/impulsado es la única adición genuinamente útil del
+  patrón: nombra la diferencia entre adaptadores que llaman hacia dentro de tu
+  núcleo (handlers HTTP) y adaptadores a los que tu núcleo llama hacia fuera
+  (bases de datos, publicadores).
+- La recompensa concreta es la testabilidad: cambia un adaptador impulsado por
+  un fake en memoria y prueba reglas de negocio sin base de datos, sin red y
+  con tests que tardan milisegundos.
+- No reutilices un adaptador solo para tests como infraestructura de
+  producción solo porque resulta que satisface la misma interfaz.
+- Elige el vocabulario de Limpia o Hexagonal según lo que tu equipo ya
+  conozca: el código que producen converge de todos modos.

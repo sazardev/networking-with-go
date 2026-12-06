@@ -1,0 +1,187 @@
+---
+id: "[4.7.0]"
+title: "Diseño e implementación de protocolos personalizados"
+---
+
+# Diseño e implementación de protocolos personalizados
+
+> "Dos personas que inventan juntas un juego de mesa tienen que ponerse de acuerdo en algo más que las piezas. ¿Quién juega primero? ¿Cómo avisas de que tu turno ha terminado? ¿Qué pasa si alguien se desconecta a mitad de la partida? ¿Qué cuenta como jugada válida, y qué pasa cuando llega una inválida? Un protocolo es exactamente ese conjunto de reglas acordadas, escritas con la precisión suficiente para que dos programas escritos de forma independiente, posiblemente con años de diferencia, sigan jugando bien la misma partida."
+
+Cada protocolo que has usado en este libro --HTTP, WebSocket, el framing de gRPC sobre HTTP/2-- es la respuesta de otra persona a este problema de diseño. A veces su respuesta no encaja con la tuya: necesitas menos sobrecarga que HTTP para un flujo binario de alta frecuencia, o una semántica que ni HTTP ni una cola de mensajes genérica capturan del todo. `net.Conn` te da un flujo de bytes ordenado y en bruto (sobre TCP) o datagramas discretos (sobre UDP); todo lo que va por encima de eso --qué es un "mensaje", cómo sabes dónde termina uno y empieza el siguiente, cómo versionas el formato-- es algo que te toca definir a ti. Este capítulo trata de hacer ese trabajo bien.
+
+## El problema central: el framing
+
+TCP te da un flujo de bytes sin ninguna frontera de mensajes: un único `Write` en un extremo puede llegar como varios `Read` en el otro, o varios `Write` pueden fusionarse en un solo `Read`. Si tu protocolo tiene algún concepto de "mensaje" discreto, tienes que inventar la forma de marcar dónde empieza y termina cada uno. Hay tres estrategias comunes:
+
+- **Basada en delimitadores**: termina cada mensaje con una secuencia de bytes centinela (como `\r\n` en los headers de HTTP/1.1). Es simple, pero el delimitador nunca puede aparecer en el payload salvo que lo escapes, lo que añade su propia complejidad.
+- **Con prefijo de longitud**: envía un header de tamaño fijo que contiene la longitud del mensaje que sigue y después exactamente esa cantidad de bytes. No hace falta escapar nada, y el lector sabe de antemano exactamente cuánto tiene que leer. Es el enfoque que de hecho usan la mayoría de los protocolos binarios --incluidos HTTP/2 y el framing de gRPC--.
+- **Mensajes de tamaño fijo**: cada mensaje ocupa el mismo número de bytes. Es lo más simple de todo, pero derrocha o resulta directamente inviable para payloads de longitud variable.
+
+El prefijo de longitud es la opción por defecto correcta para la mayoría de los protocolos binarios personalizados, y es lo que usa la implementación de abajo.
+
+## Diseñar el header
+
+Más allá del framing, un header de protocolo serio suele llevar una **versión** (para poder evolucionar el formato sin romper a los clientes antiguos), un **tipo** u **opcode** (para que una sola conexión pueda transportar distintos tipos de mensajes) y la **longitud** en sí. Todo lo que va después del header es el payload, cuya interpretación depende del campo de tipo.
+
+```go
+package protocol
+
+import (
+	"encoding/binary"
+	"errors"
+)
+
+const (
+	Version1 uint8 = 1
+
+	TypePing    uint8 = 0
+	TypePong    uint8 = 1
+	TypeMessage uint8 = 2
+)
+
+// Header is fixed-size and always sent first: 1 byte version,
+// 1 byte type, 4 bytes big-endian length of the payload that follows.
+type Header struct {
+	Version uint8
+	Type    uint8
+	Length  uint32
+}
+
+const headerSize = 6
+
+func (h Header) Encode() []byte {
+	buf := make([]byte, headerSize)
+	buf[0] = h.Version
+	buf[1] = h.Type
+	binary.BigEndian.PutUint32(buf[2:], h.Length)
+	return buf
+}
+
+func DecodeHeader(buf []byte) (Header, error) {
+	if len(buf) < headerSize {
+		return Header{}, errors.New("buffer too small for header")
+	}
+	return Header{
+		Version: buf[0],
+		Type:    buf[1],
+		Length:  binary.BigEndian.Uint32(buf[2:]),
+	}, nil
+}
+```
+
+Big-endian ("orden de bytes de red") es la elección convencional para los formatos de cable -- es lo que usan la mayoría de los protocolos establecidos, y elegirlo explícitamente (en lugar de confiar en el orden de bytes del host) es lo que hace que tu protocolo funcione igual si los dos extremos son máquinas x86 little-endian o hardware big-endian.
+
+## Leer un mensaje con seguridad
+
+El punto crítico de corrección al leer datos con prefijo de longitud: no está garantizado que una sola llamada a `conn.Read` llene tu buffer, aunque el emisor lo haya escrito todo de golpe. Tienes que iterar hasta tener exactamente los bytes que pediste, que es justo lo que hace `io.ReadFull`:
+
+```go
+package protocol
+
+import (
+	"fmt"
+	"io"
+)
+
+type Message struct {
+	Header  Header
+	Payload []byte
+}
+
+func ReadMessage(r io.Reader) (*Message, error) {
+	headerBuf := make([]byte, headerSize)
+	if _, err := io.ReadFull(r, headerBuf); err != nil {
+		return nil, fmt.Errorf("reading header: %w", err)
+	}
+
+	header, err := DecodeHeader(headerBuf)
+	if err != nil {
+		return nil, err
+	}
+
+	// Refuse to allocate unbounded memory for a hostile length.
+	const maxPayload = 16 * 1024 * 1024
+	if header.Length > maxPayload {
+		return nil, fmt.Errorf("payload too large: %d bytes", header.Length)
+	}
+
+	payload := make([]byte, header.Length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, fmt.Errorf("reading payload: %w", err)
+	}
+
+	return &Message{Header: header, Payload: payload}, nil
+}
+
+func WriteMessage(w io.Writer, msgType uint8, payload []byte) error {
+	header := Header{
+		Version: Version1,
+		Type:    msgType,
+		Length:  uint32(len(payload)),
+	}
+	if _, err := w.Write(header.Encode()); err != nil {
+		return fmt.Errorf("writing header: %w", err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		return fmt.Errorf("writing payload: %w", err)
+	}
+	return nil
+}
+```
+
+La comprobación de `maxPayload` no es un adorno opcional: sin ella, un par malicioso o con bugs puede enviar un `Header.Length` cercano a 4 GiB y forzar a tu servidor a reservar esa cantidad de memoria antes incluso de ver si el resto de los datos llega alguna vez. Cualquier protocolo que confíe en un campo de longitud que viene de la red necesita un límite superior.
+
+## Juntando las piezas: un servidor y un cliente mínimos
+
+```go
+func handleConn(conn net.Conn) {
+	defer conn.Close()
+	for {
+		msg, err := protocol.ReadMessage(conn)
+		if err != nil {
+			return // connection closed or malformed stream
+		}
+		switch msg.Header.Type {
+		case protocol.TypePing:
+			protocol.WriteMessage(conn, protocol.TypePong, nil)
+		case protocol.TypeMessage:
+			log.Printf("received: %s", msg.Payload)
+		}
+	}
+}
+```
+
+Como cada mensaje se autodelimita, este bucle funciona tanto si el par envía un mensaje por segmento TCP como si agrupa diez en un único `Write`: `ReadMessage` seguirá extrayendo exactamente los bytes que promete cada header, mientras la conexión permanezca abierta.
+
+## Versionado y evolución
+
+Pon el byte de versión desde el primer día, aunque durante el primer año solo publiques `Version1`. Cuando necesites añadir un campo, tienes dos opciones honestas: subir la versión y exigir que ambos extremos negocien una versión compartida durante el establecimiento de la conexión, o diseñar el propio formato del payload para que sea compatible hacia adelante (una lista de campos opcionales con prefijo de longitud, parecida en espíritu al enfoque basado en tags de protobuf del capítulo de gRPC). Adaptar cualquiera de las dos estrategias después de que un protocolo se haya publicado sin campo de versión es mucho más doloroso que reservar el byte desde el principio.
+
+<DeepDive title="Las máquinas de estados mantienen honestos los protocolos">Más allá del framing, la mayoría de los protocolos reales manejan una noción de *orden* válido de los mensajes -- un handshake tiene que completarse antes de aceptar mensajes de datos, un mensaje `Close` termina la conversación. Modelar esto explícitamente como una máquina de estados (un `type connState int` con transiciones definidas, rechazando los mensajes que llegan en el estado equivocado) convierte "lo que nunca debería pasar" en algo que tu código comprueba activamente, en lugar de una suposición colada en silencio en el flujo de control.</DeepDive>
+
+<Axiom>Un protocolo no son los bytes que envías: son las promesas que ambos lados aceptan cumplir sobre lo que significan esos bytes.</Axiom>
+
+## Preguntas frecuentes
+
+**¿Por qué no usar simplemente delimitadores, como hace HTTP/1.1, en vez de un header con prefijo de longitud?**
+Los delimitadores funcionan bien cuando tu payload es texto que controlas tú, como los headers de HTTP, pero se desmoronan en el momento en que el payload son datos binarios arbitrarios que podrían contener legítimamente tus bytes delimitadores. El prefijo de longitud esquiva todo el problema del escapado: al lector se le dice exactamente cuántos bytes debe esperar y nunca tiene que recorrer el payload buscando un terminador, y por eso HTTP/2 y el propio framing de gRPC se pasaron a él.
+
+**Llamé a `conn.Read` una vez con un buffer grande, ¿por qué recibí solo parte de mi mensaje?**
+Porque TCP no promete que un solo `Read` llene tu buffer, aunque el emisor lo escribiera todo en un único `Write` -- los dos extremos no comparten una noción de "mensaje", solo un flujo de bytes que la red puede trocear de otra manera. Es exactamente por eso que `ReadMessage`, en este capítulo, usa `io.ReadFull` en lugar de un `Read` a secas: itera por dentro hasta tener el número exacto de bytes que prometió el header, o se rinde con un error.
+
+**¿Qué impide realmente que un par malicioso tumbe mi servidor con un campo de longitud enorme?**
+La comprobación de `maxPayload` en `ReadMessage` es lo que lo impide. Sin un límite superior, un emisor hostil o con bugs podría meter un `Header.Length` cercano a 4 GiB en un campo de 4 bytes y forzar a tu servidor a reservar esa cantidad de memoria antes de verificar siquiera que aparezca el resto de los datos -- cada vez que confías en un valor de longitud leído de la red, necesita un techo comprobado antes de que reserves memoria.
+
+**¿De verdad necesito un byte de versión si hoy solo tengo una versión de mi protocolo?**
+Sí, ponlo desde el principio. La gracia es que reservar el byte no te cuesta nada el primer día, mientras que añadirlo después significa que de repente hay que enseñarle a cada par ya desplegado a esperar un byte que antes no existía -- un cambio incompatible que podrías haber evitado por completo si hubieras planificado la evolución antes de necesitarla.
+
+**¿Cómo se relaciona esto con la idea de la máquina de estados del DeepDive de arriba?**
+El framing (el tema principal de este capítulo) te dice dónde termina un mensaje y dónde empieza el siguiente; una máquina de estados te dice si un mensaje que llegó con la forma correcta tiene permiso incluso para llegar *ahora*. Las dos cosas forman parte de la misma disciplina -- un protocolo no es solo una disposición de bytes, es un conjunto de promesas sobre el orden y el significado, que es la idea a la que apunta el Axioma final.
+
+## Puntos clave
+
+- `net.Conn` te da un flujo de bytes ordenado o datagramas discretos; definir qué es un "mensaje", y dónde termina uno, es trabajo de tu propio protocolo.
+- El framing con prefijo de longitud es la opción por defecto correcta para la mayoría de los protocolos binarios: no hace falta escapar nada y el lector sabe exactamente cuánto leer.
+- `io.ReadFull` es imprescindible para leer correctamente datos con prefijo de longitud, porque un solo `conn.Read` nunca tiene garantizado llenar tu buffer.
+- Un campo de longitud leído de la red necesita un límite superior antes de reservar memoria, o un par hostil puede forzar un uso de memoria sin límite.
+- Pon un byte de versión desde el primer día; añadirlo después de que un protocolo se haya publicado es mucho más doloroso que reservarlo desde el principio.

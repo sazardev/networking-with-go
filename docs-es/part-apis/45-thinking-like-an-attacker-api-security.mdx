@@ -1,0 +1,226 @@
+---
+id: "[6.45.0]"
+title: "Pensar como un atacante: seguridad de APIs"
+---
+
+# Pensar como un atacante: seguridad de APIs
+
+El capítulo 6.10 construyó la autenticación y el capítulo 6.11 agregó limitación de tasa a nivel de tráfico: ambos defensivos, ambos esenciales, y ambos fáciles de confiar demasiado por sí solos. Un token válido o una request por debajo del límite de tasa solo prueban que quien llama pasó la puerta principal; no dicen nada sobre si lo específico que ahora pide es algo que tiene permitido tocar. Este capítulo invierte la lente, con el mismo espíritu que la Parte 3 de este libro: recorrer los patrones de ataque contra APIs que de verdad aparecen en el mundo real, usando el Top 10 de Seguridad de APIs de OWASP como referencia organizadora, y emparejando cada uno con el código Go concreto que lo cierra.
+
+<Warning title="Alcance y autorización">Cada técnica de este capítulo (sondear en busca de IDOR, intentar mass assignment, probar límites de tasa, falsificar un token malformado) se presenta para probar APIs que te pertenecen o que tienes autorización explícita de probar, igual que el enfoque usado a lo largo de la Parte 3 de este libro. Ejecutar cualquiera de esto contra una API que no controlas o que no tienes permiso de probar es acceso no autorizado a computadoras en la mayoría de las jurisdicciones, sin importar la intención.</Warning>
+
+---
+
+## El Top 10 de Seguridad de APIs de OWASP
+
+El Top 10 de Seguridad de APIs de OWASP es una lista mantenida por la comunidad con las categorías de vulnerabilidad de APIs más comunes e impactantes, distinta del Top 10 web general de OWASP porque las APIs fallan de maneras que un sitio tradicional renderizado en servidor no: ningún navegador frente a cada request para aplicar las protecciones de mismo origen de siempre, y a menudo una superficie de endpoints mucho más grande y legible por máquinas que puede salir mal. Este capítulo mapea sus ejemplos a unas cuantas categorías de esa lista (en la edición actual, la de 2023) sin cubrir las diez exhaustivamente:
+
+| Categoría | Patrón de ataque | Defensa del lado de Go |
+|---|---|---|
+| API1:2023 Broken Object Level Authorization | IDOR: `/orders/1234` devuelve el pedido de otra persona | Verifica `order.OwnerID == currentUser.ID` en cada acceso |
+| API3:2023 Broken Object Property Level Authorization | Mass assignment: el cliente define `is_admin` en el cuerpo de una request | Vincula a un DTO de entrada explícito, nunca al modelo de dominio |
+| API4:2023 Unrestricted Resource Consumption | `page_size` enorme, cuerpos JSON profundamente anidados o de tamaño excesivo | Limita el tamaño de página, `http.MaxBytesReader`, rechaza campos desconocidos |
+| API2:2023 Broken Authentication | Ataques `alg: none` o de confusión de algoritmos contra un JWT | Fija el algoritmo de firma esperado en el código, nunca confíes en el header |
+
+---
+
+## Autorización a nivel de objeto defectuosa (IDOR)
+
+Una referencia directa insegura a objetos (IDOR) ocurre cuando un handler verifica correctamente que quien llama está *autenticado*, pero nunca comprueba si el objeto específico que pidió es uno que está *autorizado* a ver. Un atacante con una sesión válida propia simplemente incrementa un ID y lee los datos de otra persona:
+
+```go
+// Vulnerable: proves who you are, not what you're allowed to see.
+func getOrder(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	order, err := db.FindOrder(r.Context(), id)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	json.NewEncoder(w).Encode(order)
+}
+```
+
+Cualquier usuario autenticado puede pedir `/orders/1`, `/orders/2`, `/orders/3` en secuencia y leer el historial de pedidos de todos los clientes. La corrección comprueba la propiedad como un paso separado, después de la verificación de existencia:
+
+```go
+// Fixed: authentication proves identity; this checks ownership.
+func getOrder(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	claims := r.Context().Value(userContextKey).(*Claims)
+
+	order, err := db.FindOrder(r.Context(), id)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if order.OwnerID != claims.UserID {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	json.NewEncoder(w).Encode(order)
+}
+```
+
+Devolver el mismo `404 Not Found` tanto para «no existe» como para «existe pero no es tuyo» es deliberado: un `403 Forbidden` le confirmaría al atacante que el ID es válido y simplemente pertenece a otra persona, filtrando información sobre qué IDs están en uso aun mientras bloquea correctamente el acceso a ellos.
+
+---
+
+## Mass assignment
+
+Vincular todo el cuerpo de una request directamente a un struct de dominio es cómodo justo hasta que un cliente envía un campo que el handler nunca esperaba que controlara:
+
+```go
+// Vulnerable: every JSON field the client sends reaches the model.
+type User struct {
+	ID      string `json:"id"`
+	Email   string `json:"email"`
+	IsAdmin bool   `json:"is_admin"`
+}
+
+func updateUser(w http.ResponseWriter, r *http.Request) {
+	var u User
+	json.NewDecoder(r.Body).Decode(&u)
+	db.SaveUser(r.Context(), &u) // attacker-controlled IsAdmin
+}
+```
+
+Un cliente que actualiza su propio email puede agregar `"is_admin": true` al mismo cuerpo de la request, y si nada impide que ese campo llegue a la llamada de guardado, acaba de darse a sí mismo acceso de administrador. La corrección es un tipo de entrada explícito que solo contiene los campos que un cliente realmente debería poder definir:
+
+```go
+// Fixed: only client-settable fields exist on this type at all.
+type UpdateUserInput struct {
+	Email string `json:"email"`
+}
+
+func updateUser(w http.ResponseWriter, r *http.Request) {
+	var in UpdateUserInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	claims := r.Context().Value(userContextKey).(*Claims)
+	user, err := db.FindUser(r.Context(), claims.UserID)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	user.Email = in.Email // IsAdmin is never touched here
+	db.SaveUser(r.Context(), user)
+}
+```
+
+`IsAdmin` simplemente no tiene campo al que vincularse en `UpdateUserInput`, así que `encoding/json` no tiene dónde ponerlo incluso si el atacante lo envía: el sistema de tipos impone la frontera en lugar de una verificación en tiempo de ejecución que es fácil olvidar agregar.
+
+---
+
+## Autorización a nivel de función defectuosa
+
+API1 comprueba *qué objeto* toca una request; API5:2023, autorización a nivel de función defectuosa, comprueba *qué acción* tiene permitido realizar en absoluto: un usuario autenticado normal llamando a un endpoint solo para administradores que nunca verifica realmente el rol de quien llama:
+
+```go
+// Vulnerable: any authenticated user reaches this handler.
+mux.Handle("/admin/users", requireAuth(adminListUsers))
+```
+
+`requireAuth` prueba que quien llama es *alguien*; no dice nada sobre si es administrador. Un atacante que registra una cuenta ordinaria y simplemente pide `/admin/users` directamente (nunca enlazado desde ninguna UI que se le haya mostrado, pero igual enrutable) obtiene la lista completa de usuarios. La corrección agrega una segunda capa de middleware que comprueba el rol, no solo la presencia de un token:
+
+```go
+// Fixed: authentication and role authorization are separate.
+func requireRole(role string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims := r.Context().Value(userContextKey).(*Claims)
+		if claims.Role != role {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+mux.Handle("/admin/users",
+	requireAuth(requireRole("admin", adminListUsers)))
+```
+
+Los atacantes encuentran rutinariamente estos endpoints leyendo el bundle de JavaScript compilado de un frontend en busca de rutas de API que nunca debían ser alcanzables por un usuario normal, o simplemente adivinando rutas convencionales de paneles de administración: un endpoint que no está enlazado en ninguna parte no es lo mismo que un endpoint protegido.
+
+---
+
+## Inyección
+
+La inyección SQL sigue siendo una de las clases de vulnerabilidad más dañinas que puede tener una API, y el capítulo 6.36 cubre las consultas parametrizadas y los drivers de base de datos de Go que las convierten en el camino por defecto y fácil: la versión corta es que la entrada del usuario nunca debe concatenarse directamente en una cadena de consulta, punto. El mismo principio se extiende más allá de SQL: una consulta NoSQL construida a partir de un filtro JSON crudo y sin validar puede permitir que un atacante inyecte operadores que la aplicación nunca quiso que un cliente controlara, y lanzar un comando externo con argumentos controlados por el usuario (`exec.Command("sh", "-c", userInput)`) es inyección de comandos, explotable en el momento en que cualquier parte de esa cadena venga de una request. `os/exec` invocado con un nombre de binario fijo y un slice de argumentos separado, nunca un shell, es el valor seguro por defecto siempre que una API en Go tenga que llamar a un programa externo.
+
+---
+
+## Agotamiento de recursos mediante requests de aspecto normal
+
+Una API no necesita una inundación de requests para ser atacada en la capa de recursos: una sola request sintácticamente válida que pide algo absurdo puede hacer daño real. Un parámetro de consulta `page_size` sin límite es un ejemplo común:
+
+```go
+const maxPageSize = 100
+
+func listOrders(w http.ResponseWriter, r *http.Request) {
+	pageSize := 20
+	if v := r.URL.Query().Get("page_size"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxPageSize {
+			http.Error(w, "invalid page_size", http.StatusBadRequest)
+			return
+		}
+		pageSize = n
+	}
+	// ... query with LIMIT pageSize
+}
+```
+
+Sin ese límite superior, `?page_size=999999` le pide a la base de datos materializar un conjunto de resultados dimensionado para un ataque, no una página de una UI: el tipo de request que por sí sola puede agotar la memoria o la capacidad del pool de conexiones mucho antes de que cualquier limitador de tasa siquiera note un patrón. Los cuerpos de las requests merecen el mismo trato: un cuerpo sin límite permite que un cliente envíe gigabytes de JSON a un solo handler, y un cuerpo profundamente anidado puede costar mucho más CPU de decodificar de lo que sugiere su tamaño en bytes. Limitar el tamaño del cuerpo ataca ambos problemas directamente:
+
+```go
+r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB cap
+dec := json.NewDecoder(r.Body)
+dec.DisallowUnknownFields()
+```
+
+`DisallowUnknownFields` no es principalmente un control de seguridad, pero es un compañero útil aquí: decodificar a un struct específico y acotado (en lugar de un `map[string]any` abierto) significa que la recursión del decodificador está limitada por la forma de tus propios tipos, no por lo profundo que el atacante decida anidar su entrada.
+
+<DeepDive title="Esto corresponde a API4:2023 Unrestricted Resource Consumption">La edición de 2019 del Top 10 de Seguridad de APIs de OWASP llamaba a esta categoría «Lack of Resources & Rate Limiting»; la revisión de 2023 la amplió y renombró para cubrir cualquier request que consuma CPU, memoria, carga de base de datos o incluso llamadas pagas a APIs de terceros de forma desproporcionada respecto a su tamaño aparente: los ejemplos de `page_size` y de tamaño de cuerpo de arriba son dos de sus formas concretas más comunes en una API típica de Go.</DeepDive>
+
+---
+
+## Ataques de algoritmo en JWT
+
+La función `parseToken` del capítulo 6.10 afirma `t.Method.(*jwt.SigningMethodHMAC)` dentro del callback de función de clave antes de devolver la clave de firma: esa comprobación existe específicamente para derrotar dos ataques JWT relacionados y bien documentados. El primero es el ataque `alg: none`: algunas librerías JWT, históricamente, respetaban un header `alg` que declaraba que no se usó ninguna firma y omitían la verificación por completo, así que un atacante que puede editar el header y el payload de un token (ambos solo están codificados en base64, no cifrados) puede falsificar cualquier claim que quiera sin necesidad de una firma válida. El segundo es la confusión de algoritmos: si un servidor espera tokens firmados con un algoritmo asimétrico como RS256 y su función de clave devuelve la clave *pública* RSA sin comprobar qué algoritmo declara realmente el token, un atacante que conoce esa clave pública (las claves públicas son, por definición, no secretas) puede firmar su propio token falsificado con HS256, usando los bytes de la clave pública como secreto HMAC, y un verificador ingenuo que confía en el header `alg` del propio token usará verificación HMAC contra exactamente esa clave, y lo aceptará.
+
+Ambos ataques comparten la misma causa raíz: confiar en el algoritmo que el token declara usar, en lugar de imponer el algoritmo que el servidor espera. La corrección del capítulo 6.10 es la general: afirmar el tipo concreto del método de firma dentro de la función de clave antes de devolver una clave de cualquier tipo, para que el header del propio token nunca pueda redirigir la verificación por un camino diferente y más débil.
+
+<Axiom>El header de un token es entrada controlada por el atacante, exactamente igual que el cuerpo de una request o un parámetro de consulta: nunca dejes que elija cómo se verifica.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**Si quien llama tiene una sesión válida y autenticada, ¿por qué no basta eso para confiar en su request?**
+Porque autenticación y autorización responden dos preguntas distintas, y es fácil construir un sistema que solo hace la primera. La autenticación prueba que quien llama es *alguien*: una sesión real, un token real, una identidad real. La autorización prueba que el objeto o la acción específicos que ahora pide es algo que *ese alguien en particular* tiene permitido tocar, y nada en un token válido garantiza eso por sí solo. Cada ejemplo de IDOR y de autorización a nivel de función defectuosa en este capítulo es un handler que asumió en silencio que la primera comprobación cubría la segunda.
+
+**¿Por qué devolver `404 Not Found` en lugar de `403 Forbidden` cuando un usuario pide el pedido de otra persona?**
+Porque un `403` filtra información aun mientras bloquea correctamente el acceso: le confirma al atacante que el ID que adivinó es real y simplemente pertenece a otra persona, lo que es una señal gratis para enumerar exactamente qué IDs existen en el sistema. Un `404` no le da nada a un atacante que sondea `/orders/1`, `/orders/2`, `/orders/3` para distinguir «este pedido no existe» de «este pedido existe pero no es tuyo»: la respuesta honesta desde el lado del servidor, y la menos útil desde el suyo.
+
+**¿No basta con que el frontend oculte los endpoints de administración y los campos que un usuario no debería tocar?**
+Ocultar un botón u omitir una ruta del bundle de JavaScript compilado cambia lo que el usuario ve, no lo que su navegador es capaz de pedir, y un atacante que lee ese mismo bundle en busca de rutas de API, o que simplemente adivina rutas de administración convencionales, encontrará un endpoint no enlazado con la misma facilidad que uno enlazado. Las secciones de mass assignment y de autorización a nivel de función defectuosa de este capítulo existen porque «la UI no lo expone» y «el servidor no lo acepta» son dos garantías completamente distintas, y solo la segunda es seguridad real.
+
+**¿Necesito memorizar las diez categorías del Top 10 de Seguridad de APIs de OWASP para escribir una API razonablemente segura en Go?**
+No realmente: lo que más lejos llega es el patrón que hay debajo de las cuatro o cinco cubiertas aquí: comprobar la propiedad explícitamente en lugar de confiar en un token válido, vincular las requests a tipos de entrada estrechos en lugar de a modelos de dominio, acotar cualquier cosa que un cliente pueda dimensionar (`page_size`, cuerpos de requests, anidamiento de JSON), y nunca dejar que la entrada controlada por el atacante (un header, una cadena de consulta, el propio claim `alg` de un JWT) decida cómo se verifica. Aplica ese instinto de forma consistente y la mayor parte del Top 10, memorizado o no, deja de ser una amenaza.
+
+**Este capítulo trata más de mentalidad que de una nueva característica de API: ¿por dónde sigue alguien desde aquí?**
+De vuelta a los capítulos anteriores, seguramente, pero con otros ojos: la autenticación del capítulo 6.10, la ausencia de estado del 6.17, las consultas parametrizadas del 6.36 y el apagado ordenado del 6.44 se presentaron todos como características a construir, y este capítulo es en realidad el recordatorio de volver y preguntar, de cada una, qué intentaría un atacante contra ella. Construir una API y pensar como la persona que intenta romperla no son dos habilidades separadas que se aprenden en secuencia: son la misma habilidad, practicada desde ambas direcciones, y esa práctica no termina cuando termina el libro.
+
+---
+
+## Puntos clave
+
+- El Top 10 de Seguridad de APIs de OWASP es una referencia organizadora útil para clases de vulnerabilidad específicas de APIs que no encajan limpiamente en los consejos generales de seguridad web.
+- La autorización a nivel de objeto defectuosa (IDOR) significa comprobar la propiedad explícitamente en cada acceso, no solo comprobar que un token es válido.
+- El mass assignment se cierra vinculando las requests a DTOs de entrada explícitos, nunca directamente a un modelo de dominio con campos que un cliente no debería controlar.
+- Las defensas contra inyección (consultas parametrizadas, evitar comandos lanzados desde entrada del usuario) se cubren a fondo en el capítulo 6.36 y siguen siendo fundamentales.
+- Los ataques de agotamiento de recursos a menudo parecen una sola request de aspecto válido: limita los tamaños de página, el tamaño del cuerpo de las requests, y evita estructuras JSON sin límites.
+- Nunca dejes que el propio header de un JWT dicte su algoritmo de verificación; fija el algoritmo esperado en el código, como se muestra en el capítulo 6.10.

@@ -1,0 +1,268 @@
+---
+id: "[3.16.0]"
+title: "DNS: teoría e implementación en Go"
+---
+
+# DNS: teoría e implementación en Go
+
+> "En el capítulo de direccionamiento IP comparamos las direcciones IP con las direcciones de las casas. DNS es la guía telefónica que te permite decir 'llama a la pizzería del centro' en lugar de memorizar su número exacto de la calle. Cada vez que tu código marca `example.com:443`, DNS está haciendo la consulta en silencio antes de que siquiera empiece el handshake TCP."
+
+---
+
+## Por qué existe DNS
+
+Cada llamada a `net.Dial` que has escrito hasta ahora usando un hostname — `net.Dial("tcp", "example.com:80")` allá en el capítulo de TCP — disparaba silenciosamente una consulta DNS primero. Las computadoras enrutan paquetes usando direcciones IP numéricas; las personas recordamos nombres. DNS (Domain Name System) es la base de datos distribuida y jerárquica que mapea nombres a direcciones (y viceversa), para que nadie tenga que memorizar `93.184.216.34` cuando quiere decir `example.com`.
+
+---
+
+## Cómo funciona la resolución DNS
+
+La resolución es una jerarquía, no una sola consulta:
+
+1. **Servidores raíz:** saben qué servidores son autoritativos para cada dominio de nivel superior (`.com`, `.org`, `.io`, ...).
+2. **Servidores TLD:** saben qué servidores son autoritativos para cada dominio bajo ese TLD (`example.com`).
+3. **Servidores autoritativos:** guardan los registros reales de ese dominio y responden con el resultado final.
+4. Un **resolver recursivo** (a menudo operado por tu ISP, o uno público como `1.1.1.1`) hace este recorrido de varios pasos en tu nombre y cachea el resultado, así que la mayoría de las consultas en internet abierto nunca tocan la raíz.
+
+DNS funciona principalmente sobre **UDP, puerto 53** — el mismo modelo de entrega sin conexión y de mejor esfuerzo del capítulo de UDP encaja bien aquí, porque la mayoría de las consultas y respuestas son pequeñas y caben en un solo paquete. Cuando una respuesta sería demasiado grande para un único datagrama UDP, DNS recurre a TCP, puerto 53, del mismo modo que viste que los payloads grandes acaban necesitando el framing y la confiabilidad de TCP.
+
+### Tipos de registros comunes
+
+- **A / AAAA:** mapea un nombre a una dirección IPv4 o IPv6 — la consulta más común.
+- **CNAME:** un alias que apunta un nombre a otro nombre.
+- **MX:** servidor de correo responsable de un dominio.
+- **TXT:** texto arbitrario, a menudo usado para verificación de dominios o políticas de correo SPF/DKIM.
+- **NS:** los servidores de nombres autoritativos de un dominio.
+- **PTR:** consulta inversa, que mapea una dirección IP de vuelta a un nombre.
+
+Cada registro también lleva un **TTL** (time to live), que indica a los resolvers cuánto tiempo pueden cachear la respuesta antes de volver a preguntar.
+
+<Axiom>DNS cambia un poco de desactualización por mucha velocidad: el TTL es la perilla que controla ese intercambio.</Axiom>
+
+### Anatomía de un mensaje DNS
+
+Tanto las consultas como las respuestas comparten el mismo formato en el cable,
+ya sea sobre UDP o TCP:
+
+- **Header (12 bytes):** un `ID` de transacción (para que un resolver pueda
+  emparejar una respuesta con la consulta que envió, ya que UDP no tiene
+  correlación petición/respuesta incorporada), bits de flags (¿esto es una
+  consulta o una respuesta?, ¿se desea recursión?, ¿la respuesta era
+  autoritativa?) y cuatro contadores: cuántas entradas siguen en las secciones
+  de pregunta, respuesta, autoridad y adicional.
+- **Sección de pregunta:** el nombre que se consulta, su tipo de registro
+  (`A`, `MX`, ...) y su clase (casi siempre `IN`, de internet).
+- **Sección de respuesta:** cero o más registros que coinciden con la pregunta,
+  cada uno con su propio nombre, tipo, TTL y datos (una dirección IP para `A`,
+  un hostname para `CNAME`, etc.).
+- **Secciones de autoridad / adicional:** registros extra que el servidor incluye
+  de forma proactiva; por ejemplo, la dirección IP de un servidor de nombres
+  mencionado en la respuesta, ahorrándole al resolver un segundo viaje de ida y
+  vuelta.
+
+Nunca construyes este formato a mano cuando usas el paquete `net` de Go: las
+funciones `Lookup*` y `net.Resolver` se encargan de codificar la consulta y de
+parsear la respuesta por ti. Aun así, conocer la forma importa: explica por qué
+las respuestas DNS caben en un solo datagrama UDP la mayoría de las veces (un
+puñado de registros cortos más un header fijo de 12 bytes) y por qué un atacante
+que pueda predecir o adivinar el `ID` de transacción de 16 bits puede intentar
+inyectar una respuesta falsificada: una de las motivaciones históricas de
+DNSSEC, de la que hablamos más adelante en este capítulo.
+
+---
+
+## Implementación en Go: consultas estándar
+
+El paquete `net` de Go expone la resolución DNS mediante una familia de funciones `Lookup*`, que es lo que `net.Dial` usa internamente siempre que le pasas un hostname en lugar de una IP.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	// A/AAAA records: resolve a hostname to its IP addresses.
+	ips, err := net.LookupHost("example.com")
+	if err != nil {
+		fmt.Println("lookup error:", err)
+		return
+	}
+	fmt.Println("A/AAAA records:", ips)
+
+	// MX records: which servers handle mail for this domain.
+	mxRecords, err := net.LookupMX("example.com")
+	if err == nil {
+		for _, mx := range mxRecords {
+			fmt.Printf("MX: %s (priority %d)\n", mx.Host, mx.Pref)
+		}
+	}
+
+	// TXT records: arbitrary text data attached to the domain.
+	txtRecords, err := net.LookupTXT("example.com")
+	if err == nil {
+		fmt.Println("TXT records:", txtRecords)
+	}
+
+	// PTR (reverse) lookup: IP address back to hostname.
+	names, err := net.LookupAddr("1.1.1.1")
+	if err == nil {
+		fmt.Println("reverse lookup:", names)
+	}
+}
+```
+
+[Ejercicio: consultas DNS](../../exercises/part2/16-dns-lookups/main.go)
+
+<DeepDive title="net.Dial ya hace esto por ti">Cada vez que llamaste a `net.Dial("tcp", "example.com:80")` en capítulos anteriores, Go resolvió el hostname primero y luego se conectó a una de las IPs devueltas. `net.LookupHost` simplemente expone ese mismo paso de resolución directamente, lo que resulta útil cuando quieres inspeccionar, cachear o elegir entre los resultados tú mismo.</DeepDive>
+
+<Warning title="net.LookupHost no tiene timeout incorporado">`net.LookupHost`, `net.LookupMX` y las demás funciones `Lookup*` a nivel de paquete no reciben un `context.Context` ni un deadline: se bloquean hasta que el resolver subyacente responda, falle, o hasta que el propio timeout del resolver del sistema operativo (a menudo 5 segundos por servidor, a veces multiplicado por varios servidores configurados) se rinda. En un programa que atiende muchas peticiones concurrentemente, un único servidor DNS que no responde puede atascar en silencio a cada goroutine que dispare una consulta en ese momento. Prefiere `net.Resolver.LookupHost(ctx, host)` (que viene a continuación) con un `context.WithTimeout` acotado, para que un resolver lento falle rápido en lugar de dejar colgado al llamador indefinidamente.</Warning>
+
+---
+
+## Resolvers personalizados
+
+Por defecto, el comportamiento del resolver de Go depende de la plataforma: puede usar el resolver nativo del sistema operativo (vía cgo) o una implementación puro Go. Puedes tomar el control total con `net.Resolver`, incluido apuntarlo a un servidor DNS específico, algo útil para probar contra un servidor DNS privado o para forzar la ruta puro Go:
+
+```go
+resolver := &net.Resolver{
+	PreferGo: true,
+	Dial: func(
+		ctx context.Context, network, address string,
+	) (net.Conn, error) {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		// Ignore the system-configured server and query Cloudflare's
+		// public resolver directly.
+		return d.DialContext(ctx, network, "1.1.1.1:53")
+	},
+}
+
+// Give the whole lookup a hard deadline, addressing the timeout
+// pitfall from the previous warning — if 1.1.1.1 doesn't answer within
+// two seconds, ctx.Err() unblocks the caller instead of hanging.
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+ips, err := resolver.LookupHost(ctx, "example.com")
+```
+
+Es el mismo patrón de dial conectable y guiado por `context.Context` que viste con `net.Dialer.DialContext` en capítulos anteriores: la resolución DNS no es más que otra operación de red que se beneficia de la cancelación y los timeouts.
+
+DNS a secas no está cifrado. **DNS over TLS** (DoT, puerto 853) y **DNS over HTTPS** (DoH, puerto 443) cifran la conversación entre el cliente y el resolver, lo que oculta las consultas a la red local y al ISP, pero no reemplaza a DNSSEC: el cifrado protege el camino, las firmas protegen la respuesta. El paquete `net` de Go no habla DoT ni DoH por sí mismo; usa un forwarder local o una biblioteca dedicada y apunta el resolver hacia él.
+
+<DeepDive title="netgo vs netcgo, y por qué importa PreferGo">El resolver de Go se elige por plataforma. En Linux, el predeterminado es el resolver puro Go; el resolver cgo se prefiere en macOS, Windows, Android y Plan 9, y puede forzarse en cualquier sitio con el build tag `netcgo`. El resolver puro Go sigue leyendo `/etc/hosts`, `/etc/resolv.conf` y el orden de hosts de `/etc/nsswitch.conf`; lo que se salta son módulos NSS como LDAP o mDNS. Poner `PreferGo: true` (o compilar con el tag `netgo`) garantiza la ruta puro Go, que es lo que hace posibles los binarios enlazados estáticamente y te permite redirigir consultas vía `Dial`. La ruta cgo habla con lo que el sistema operativo decida, sin ningún hook para que la aplicación la intercepte.</DeepDive>
+
+---
+
+## Construyendo una pequeña caché DNS
+
+Como las consultas DNS añaden latencia a cada conexión nueva, las aplicaciones que hacen muchas peticiones salientes a menudo cachean los resultados ellas mismas, respetando el TTL del registro:
+
+```go
+type cacheEntry struct {
+	ips     []string
+	err     error
+	expires time.Time
+}
+
+type dnsCache struct {
+	mu      sync.Mutex
+	entries map[string]cacheEntry
+}
+
+func (c *dnsCache) lookup(host string) ([]string, error) {
+	c.mu.Lock()
+	if entry, ok := c.entries[host]; ok && time.Now().Before(entry.expires) {
+		defer c.mu.Unlock()
+		if entry.err != nil {
+			return nil, entry.err
+		}
+		return entry.ips, nil
+	}
+	c.mu.Unlock()
+
+	ips, err := net.LookupHost(host)
+
+	// Negative caching: a lookup failure (NXDOMAIN, a resolver timeout)
+	// is cached too, just for a shorter window. Without this, a hostname
+	// that doesn't exist gets re-queried on every single call site that
+	// asks for it, which is exactly the kind of repeated, avoidable
+	// traffic caching was meant to eliminate in the first place.
+	ttl := 60 * time.Second
+	if err != nil {
+		ttl = 5 * time.Second
+	}
+
+	c.mu.Lock()
+	c.entries[host] = cacheEntry{
+		ips:     ips,
+		err:     err,
+		expires: time.Now().Add(ttl),
+	}
+	c.mu.Unlock()
+	return ips, err
+}
+```
+
+[Ejercicio: caché DNS](../../exercises/part2/16-dns-cache/main.go)
+
+Esto refleja los patrones de seguridad en concurrencia del capítulo de concurrencia: un `sync.Mutex` protege el mapa compartido porque varias goroutines pueden resolver hostnames al mismo tiempo. Fíjate en que `cacheEntry` ahora necesita un campo `err error` junto a `ips` y `expires` para soportar la ruta de caché negativa de arriba.
+
+<Warning title="TTLs reales, no una suposición">La expiración de 60 segundos de arriba es un marcador de posición para el ejercicio. El paquete `net` estándar de Go no expone el TTL real devuelto por el servidor DNS: si necesitas una caché precisa respecto al TTL, normalmente recurres a una biblioteca DNS dedicada que parsee registros en bruto, en lugar de las funciones de conveniencia `net.Lookup*`.</Warning>
+
+<Warning title="Un mutex compartido serializa cada consulta, incluso los aciertos de caché">Cada llamada a `lookup` toma `c.mu` al menos una vez, incluso cuando la entrada ya está cacheada y es válida. Para una caché con muchas lecturas y muchas goroutines concurrentes, ese único mutex puede convertirse en un cuello de botella bajo alta concurrencia. Un `sync.RWMutex` (read lock para la ruta de acierto de caché, write lock solo al insertar) o `sync.Map` (que está optimizado justo para este patrón de acceso de muchas lecturas y pocas escrituras) son los siguientes pasos habituales cuando un `sync.Mutex` simple aparece en un perfil.</Warning>
+
+<DeepDive title="¿Por qué Go no valida DNSSEC?">DNSSEC añade firmas criptográficas a los registros DNS para que un resolver pueda verificar que una respuesta vino de verdad de los servidores autoritativos del dominio y que no fue falsificada ni alterada en tránsito, cerrando justo el riesgo de spoofing que deja abierto el ID de transacción de 16 bits que comentamos antes en este capítulo. El paquete `net` de Go se queda deliberadamente como una capa fina de conveniencia sobre lo que devuelva el sistema operativo (o su propio resolver puro Go); ninguno de los dos valida las firmas DNSSEC. Si tu aplicación necesita garantía criptográfica de que una respuesta DNS es auténtica (y no solo de que "algún servidor en el camino respondió"), recurre a una biblioteca dedicada como `miekg/dns`, que expone el parseo de registros en bruto y la validación de firmas.</DeepDive>
+
+---
+
+## Pruébalo tú mismo: un resolver con fallback
+
+Extiende el `net.Resolver` personalizado de este capítulo para que un
+servidor DNS primario lento o inalcanzable no atasque cada consulta:
+
+1. Envuelve la función `Dial` para que primero intente el servidor primario
+   (digamos `1.1.1.1:53`) con un `context.WithTimeout` corto (de 1 a 2 segundos).
+2. Si el deadline del contexto de ese intento expira o el dial falla, reintenta
+   una vez contra un servidor secundario (`8.8.8.8:53`) con un timeout nuevo e
+   igualmente corto: la misma idea de timeouts por capas que se usó para el
+   cliente TCP de transferencia de archivos con reintentos en este libro.
+3. Registra en el log qué servidor respondió realmente, para que puedas ver en
+   la práctica con qué frecuencia se ejerce la ruta de fallback frente a que el
+   primario tenga éxito.
+
+Es una versión en miniatura de lo que los resolvers recursivos de producción
+hacen constantemente: los servidores DNS se configuran en una lista precisamente
+porque cualquiera de ellos puede volverse lento o inalcanzable, y un resolver que
+se rinde tras un intento cambia un poco de latencia extra por una cantidad mucho
+mayor de fallos de consulta innecesarios.
+
+---
+
+## Preguntas frecuentes
+
+**¿Cada llamada a `net.Dial` dispara de verdad una consulta DNS nueva?**
+Sí, salvo que caches tú mismo el resultado: el paquete `net` de Go no tiene caché de resolver incorporada. Llama a `net.Dial("tcp", "example.com:80")` cien veces en un bucle apretado y dispararás cien consultas, que es exactamente el tráfico repetido y evitable que la pequeña caché DNS construida más adelante en este capítulo pretende eliminar.
+
+**¿Por qué `net.LookupHost` se cuelga en lugar de fallar rápido con un servidor DNS malo?**
+Porque las funciones `Lookup*` a nivel de paquete son anteriores a `context.Context` y nunca recibieron un parámetro de timeout. Están acotadas por los ajustes de timeout por servidor y de reintentos del propio resolver (a menudo 5 segundos y 2 intentos, desde `resolv.conf`), pero ese límite está fuera de tu control y puede ser mucho más largo de lo que la petición puede permitirse. Es precisamente por eso que la sección de resolvers personalizados recurre a `net.Resolver.LookupHost(ctx, host)`: envolver la llamada en `context.WithTimeout` convierte una espera larga e impredecible en un fallo acotado.
+
+**Si pongo `PreferGo: true`, ¿pierdo el soporte de `/etc/hosts` y `/etc/resolv.conf`?**
+No: `PreferGo` sigue leyendo `/etc/hosts` y `/etc/resolv.conf`. Lo que se salta son módulos NSS como la resolución de directorios respaldada por LDAP o mDNS. La ruta cgo llama al `getaddrinfo` nativo del sistema operativo, que también respeta esos módulos; la ruta puro Go habla DNS directamente por el cable. La recompensa es un binario totalmente estático y portable, además de la capacidad de redirigir consultas a un servidor específico mediante el campo `Dial`, algo para lo que la ruta cgo no te da ningún hook.
+
+**¿Por qué la biblioteca estándar de Go no valida DNSSEC por mí?**
+Porque `net` es deliberadamente una capa fina de conveniencia sobre cualquier respuesta que llegue, no un stack DNS endurecido para seguridad: el mismo razonamiento que le impide exponer los TTL reales de los registros. Si tu aplicación necesita prueba criptográfica de que una respuesta vino realmente de los servidores autoritativos del dominio, y no solo de que "algún servidor en el camino respondió", eso es trabajo de una biblioteca dedicada como `miekg/dns`, no de `net.LookupHost`.
+
+**Mi pequeña caché DNS es un cuello de botella bajo carga: ¿qué cambio primero?**
+Mira el mutex antes que nada. Un `sync.Mutex` simple en el método `lookup` serializa cada llamada, incluidos los aciertos de caché que son de solo lectura, así que el arreglo casi siempre es cambiarlo por un `sync.RWMutex` (read lock en la ruta de acierto, write lock solo al insertar) o un `sync.Map`, que está hecho justo para una carga de trabajo como esta, de muchas lecturas y pocas escrituras.
+
+---
+
+## Puntos clave
+
+- DNS es un sistema de consulta jerárquico y cacheado que convierte nombres en direcciones (y viceversa): mayoritariamente sobre UDP, con fallback a TCP para respuestas más grandes.
+- `net.LookupHost`, `net.LookupMX`, `net.LookupTXT` y `net.LookupAddr` cubren los tipos de registro comunes sin dependencias extra.
+- `net.Resolver` con una función `Dial` personalizada te permite apuntar a un servidor DNS específico o forzar el resolver puro Go.
+- Cachear las consultas reduce la latencia en aplicaciones que hacen muchas conexiones salientes, pero respeta los TTLs y protege las cachés compartidas con un mutex.

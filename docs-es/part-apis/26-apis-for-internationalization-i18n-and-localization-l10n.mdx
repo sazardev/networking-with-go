@@ -1,0 +1,166 @@
+---
+id: "[6.26.0]"
+title: "APIs para internacionalización (i18n) y localización (l10n)"
+---
+
+# APIs para internacionalización (i18n) y localización (l10n)
+
+La internacionalización (i18n: dieciocho letras entre la “i” y la “n”) es el trabajo de diseñar tu API para que *pueda* admitir varios idiomas, monedas y formatos regionales. La localización (l10n) es producir realmente ese contenido para una locale concreta. Una API que devuelve `"error": "Invalid email address"` como cadena hardcodeada no ha hecho ninguna de las dos cosas; en el momento en que un cliente francés o japonés necesita un mensaje traducido, esa cadena tiene que moverse a algún lugar del que la API pueda elegir según lo que pidió el cliente.
+
+## Negociar la locale
+
+El cliente le dice a tu API qué idioma quiere mediante el header `Accept-Language` estándar, y el trabajo del servidor es hacerlo coincidir con las locales que realmente admite, no limitarse a tomar la primera etiqueta que envió el cliente: un cliente que pide `fr-CA` debería recibir francés aunque solo ofrezcas un `fr` genérico. El paquete `golang.org/x/text/language` de Go (del equipo de Go, la herramienta estándar para esto en Go) implementa exactamente esta lógica de coincidencia:
+
+```go
+package main
+
+import (
+	"golang.org/x/text/language"
+)
+
+var supported = []language.Tag{
+	language.English,
+	language.French,
+	language.Spanish,
+	language.Japanese,
+}
+
+var matcher = language.NewMatcher(supported)
+
+func resolveLocale(acceptLanguage string) language.Tag {
+	tags, _, err := language.ParseAcceptLanguage(acceptLanguage)
+	if err != nil || len(tags) == 0 {
+		return supported[0] // fall back to your default locale
+	}
+	tag, _, _ := matcher.Match(tags...)
+	return tag
+}
+```
+
+`matcher.Match` hace una coincidencia de respaldo real: `fr-CA` coincide con tu `fr` registrado, `zh-Hant` recurre de forma sensata en lugar de dar error, y un idioma no admitido pasa a la mejor coincidencia ordenada por confianza en lugar de fallar en seco. Esto es bastante más correcto que dividir manualmente la cadena del header y hacer una comparación exacta de cadenas, que se rompe en cuanto un cliente envía una variante regional que no anticipaste.
+
+## Traducir el contenido de las respuestas
+
+Una vez que tienes una locale resuelta, `golang.org/x/text/message` ofrece un printer que selecciona la cadena traducida correcta y gestiona el formato específico de la locale (plurales, agrupación de números) en la misma llamada:
+
+```go
+import (
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+)
+
+func init() {
+	message.SetString(language.French, "item_count",
+		"%d article(s) dans le panier")
+	message.SetString(language.English, "item_count", "%d item(s) in cart")
+}
+
+func cartSummaryHandler(w http.ResponseWriter, r *http.Request) {
+	locale := resolveLocale(r.Header.Get("Accept-Language"))
+	p := message.NewPrinter(locale)
+
+	count := getCartItemCount(r)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"summary": p.Sprintf("item_count", count),
+	})
+}
+```
+
+Para cualquier cosa más allá de un puñado de cadenas, las llamadas a `message.SetString` dispersas por funciones `init()` se vuelven inmanejables: los proyectos reales extraen las cadenas traducibles a archivos de catálogo `.gotext.json` (usando la herramienta de línea de comandos `gotext` que viene con este paquete) y las cargan por locale al arrancar, manteniendo el contenido de las traducciones totalmente fuera del código Go para que los traductores puedan trabajar en él sin tocar código.
+
+<DeepDive title="No localices los códigos de error, solo sus mensajes">Una API consumida por otros programas, y no solo por humanos en un navegador, debería seguir devolviendo un código de error estable y legible por máquina (`"code": "invalid_email"`) junto al mensaje localizado (`"message": "Adresse e-mail invalide"`). El código cliente debería ramificar según el código, nunca según el texto traducido; de lo contrario, una actualización de traducción rompe en silencio todos los clientes que hacían coincidencia de patrones contra la cadena en inglés.</DeepDive>
+
+## Formatear números, fechas y monedas
+
+La locale afecta mucho más que la elección de palabras: `1,234.56` en Estados Unidos es `1.234,56` en Alemania, y las fechas ordenadas mes-día-año en Estados Unidos son día-mes-año en casi todo el resto del mundo. `golang.org/x/text/number` y `golang.org/x/text/currency` gestionan este formato correctamente por locale:
+
+```go
+import (
+	"golang.org/x/text/currency"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+)
+
+func formatPrice(amount float64, locale language.Tag) string {
+	p := message.NewPrinter(locale)
+	return p.Sprintf("%v", currency.NarrowSymbol(currency.USD.Amount(amount)))
+}
+```
+
+Para las fechas, prefiere que tu API envíe timestamps parseables por máquina (RFC 3339, siempre en UTC) y deja que el cliente les dé formato para mostrarlos en la locale y la zona horaria del usuario, en lugar de intentar preformatear las fechas en el servidor para cada posible locale del cliente. Esto mantiene simple el contrato de datos de tu API y empuja las preocupaciones de presentación a la capa que realmente conoce la zona horaria del usuario.
+
+<Warning title="Las zonas horarias son un problema de datos, no de presentación">Guardar y transmitir hora local sin un desfase de zona horaria (`2026-07-14 15:00:00` sin `Z` ni offset) es un bug esperando a aparecer la primera vez que lo lea un cliente en otra zona horaria. Guarda y transmite siempre UTC con un offset explícito (`2026-07-14T15:00:00Z`), y localiza solo en el paso final de renderizado.</Warning>
+
+## Estructurar la API en torno a la locale desde el principio
+
+El momento más barato para diseñar pensando en i18n es antes de haber enviado una sola cadena en inglés hardcodeada a una respuesta JSON. Haz pasar la resolución de locale por una única pieza de middleware compartida (reflejando el patrón de resolución de tenant del capítulo anterior), adjunta el `language.Tag` resuelto al contexto de la petición, y haz que cada handler que produce texto para el usuario lo lea de ahí en lugar de volver a parsear los headers por su cuenta:
+
+```go
+func localeMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		locale := resolveLocale(r.Header.Get("Accept-Language"))
+		ctx := context.WithValue(r.Context(), localeContextKey, locale)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+## La pluralización es más difícil que "añadir una s"
+
+El inglés tiene exactamente dos formas de plural, lo que facilita olvidar que la mayoría de los idiomas no funcionan así. El árabe tiene seis categorías gramaticales de número; el polaco tiene tres según el último dígito del conteo; el japonés no tiene ninguna, así que "1 item" y "5 items" se expresan igual. Una comprobación ingenua `count == 1 ? "item" : "items"` hardcodea la gramática inglesa en tu API y produce una salida incorrecta en cuanto una cadena traducida necesita reglas de pluralización distintas. `golang.org/x/text/message` lo gestiona correctamente a través de sus entradas de catálogo `Plural` conscientes del plural en lugar de una única cadena de formato:
+
+```go
+import "golang.org/x/text/feature/plural"
+
+func init() {
+	message.Set(language.English, "cart_items",
+		plural.Selectf(1, "%d",
+			plural.One, "%d item in cart",
+			plural.Other, "%d items in cart"),
+	)
+	message.Set(language.Polish, "cart_items",
+		plural.Selectf(1, "%d",
+			plural.One, "%d przedmiot w koszyku",
+			plural.Few, "%d przedmioty w koszyku",
+			plural.Many, "%d przedmiotów w koszyku",
+		),
+	)
+}
+```
+
+`plural.Selectf` elige la categoría correcta (`One`, `Few`, `Many`, `Other`) para el conteo dado según las propias reglas de pluralización CLDR de cada idioma, no según la regla que al desarrollador se le ocurriera conocer: la misma entrada de catálogo produce una salida gramaticalmente correcta en inglés, polaco o árabe sin que el código de tu handler ramifique por idioma en absoluto.
+
+## Contenido de derecha a izquierda y respuestas estructuradas
+
+El árabe, el hebreo y un puñado de otros idiomas se leen de derecha a izquierda, lo cual es puramente una preocupación de renderizado para el cliente: el trabajo de tu API se limita a decirle al cliente qué dirección aplica, sin intentar reformatear el texto en el servidor. Incluye la direccionalidad de la locale resuelta junto al contenido traducido en lugar de dejar que el cliente la adivine a partir del código de idioma:
+
+```go
+func directionForLocale(tag language.Tag) string {
+	base, _ := tag.Base()
+	if base.String() == "ar" || base.String() == "he" {
+		return "rtl"
+	}
+	return "ltr"
+}
+```
+
+Esta pequeña señal explícita (`"direction": "rtl"` en una respuesta JSON) es mucho más fiable para un cliente que derivarla de una lista hardcodeada de códigos de idioma dispersa por el código del frontend: centralizarla en la API significa que todos los clientes que consumen tu API la obtienen de forma consistente.
+
+## Preguntas frecuentes
+
+**¿Por qué molestarse con `language.NewMatcher` en lugar de simplemente comprobar si el header `Accept-Language` contiene uno de mis códigos de idioma admitidos?**
+Porque los headers `Accept-Language` reales son más desordenados que un único código: un cliente podría enviar `fr-CA`, `zh-Hant` o una lista ordenada de varios idiomas con valores de calidad, y una comprobación simple de subcadena o de coincidencia exacta se rompe con la primera variante regional que no anticipaste. `matcher.Match` hace una coincidencia de respaldo ordenada por confianza, así que `fr-CA` sigue resolviendo a tu `fr` registrado en lugar de caer en tu locale por defecto.
+
+**¿Por qué el capítulo recomienda enviar códigos de error en bruto como `invalid_email` junto al mensaje localizado en lugar de simplemente localizarlo todo?**
+Porque el código cliente, especialmente otros programas que consumen tu API, no humanos leyendo un navegador, necesita algo estable sobre lo que ramificar. Si un cliente hace coincidencia de patrones contra el texto del mensaje en inglés y luego un traductor retoca esa cadena, todas las integraciones que dependen de ella se rompen en silencio. El código legible por máquina nunca cambia aunque el mensaje legible por humanos sí lo haga.
+
+**¿Por qué el capítulo empuja el manejo de la pluralización a `golang.org/x/text/message` en lugar de una simple comprobación `count == 1 ? "item" : "items"`?**
+Porque ese ternario hardcodea la gramática inglesa, y la mayoría de los idiomas no siguen el patrón de dos formas del inglés: el polaco tiene tres categorías de plural según el último dígito del conteo, el árabe tiene seis y el japonés no tiene ninguna. `plural.Selectf` elige la categoría correcta por idioma según las reglas CLDR, así que la misma entrada de catálogo produce la gramática correcta en cada locale sin que tu handler ramifique nunca por idioma.
+
+**¿Por qué la API solo envía un campo `"direction": "rtl"` en lugar de reformatear realmente la respuesta para idiomas de derecha a izquierda?**
+Porque la dirección del texto es una preocupación de renderizado que corresponde a lo que sea que esté dibujando la UI, no a la API que devuelve JSON: tu servidor no tiene idea de cómo dispone el cliente su interfaz. Enviar una señal explícita derivada de la locale (como hace `directionForLocale`) es más fiable que cada cliente mantenga por su cuenta su propia lista hardcodeada de códigos de idioma RTL.
+
+**¿Debería formatear fechas y monedas en el servidor antes de enviarlas al cliente?**
+Para las monedas, sí: `golang.org/x/text/currency` formatea correctamente por locale en una sola llamada, y hacerlo de forma centralizada en la API evita que cada cliente reimplemente el formato de moneda consciente de la locale. Para las fechas, el capítulo recomienda lo contrario: envía timestamps UTC en RFC 3339 y deja que el cliente los localice, ya que solo el cliente conoce realmente la zona horaria del usuario.
+
+<Axiom>i18n es una decisión arquitectónica que se toma una vez, pronto; l10n es trabajo de contenido que nunca termina del todo: haz bien lo primero y lo segundo seguirá siendo manejable.</Axiom>

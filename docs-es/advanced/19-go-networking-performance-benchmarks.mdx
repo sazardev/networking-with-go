@@ -1,0 +1,168 @@
+---
+id: "[4.19.0]"
+title: "Benchmarks de rendimiento de redes en Go"
+---
+
+# Benchmarks de rendimiento de redes en Go
+
+> "Un auto puede verse rápido en el garaje. La única forma de saberlo con certeza es un cronómetro y una pista. Medir el rendimiento de código de red es exactamente eso: cambiar 'esto se siente rápido' por un número que puedas comparar, reproducir y defender."
+
+## Qué significa realmente "rápido" en código de red
+
+Antes de escribir un solo benchmark, vale la pena ser preciso sobre qué estás midiendo, porque el "rendimiento" de un servicio de red son en realidad varios números distintos que pueden moverse de forma independiente:
+
+- **Throughput** — solicitudes o bytes procesados por segundo.
+- **Latencia**, y en concreto sus **percentiles** — p50 (lo típico), p95, p99 (latencia de cola). Un servicio puede tener una mediana excelente y un p99 terrible, y los usuarios notan el p99.
+- **Asignaciones por operación** — la presión del recolector de basura escala con la tasa de asignación, y las pausas del GC aparecen como picos de latencia bajo carga.
+- **Uso de recursos** — goroutines, descriptores de archivo y memoria a medida que escala la concurrencia.
+
+Optimizar uno de estos puede perjudicar a otro: hacer buffer de más datos reduce las llamadas al sistema (mejora el throughput) pero añade latencia (empeora el p99). Un benchmark debería decirte cuál de ellos cambió realmente.
+
+## Las herramientas de benchmark de la biblioteca estándar
+
+El paquete `testing` de Go incluye soporte de benchmark real e integrado: no hace falta ningún framework de terceros. Una función de benchmark recibe un `*testing.B` y ejecuta su cuerpo `b.N` veces, y el framework de testing elige automáticamente un `N` lo bastante grande para obtener una medición estable:
+
+```go
+package netbench
+
+import (
+	"bytes"
+	"io"
+	"testing"
+)
+
+func BenchmarkCopySmallBuffer(b *testing.B) {
+	data := bytes.Repeat([]byte("x"), 4096)
+	b.ReportAllocs() // also report allocations per iteration, not just time
+	b.ResetTimer()   // exclude setup (the Repeat call above) from the timing
+
+	for i := 0; i < b.N; i++ {
+		io.Copy(io.Discard, bytes.NewReader(data))
+	}
+}
+```
+
+Ejecútalo con:
+
+```sh
+go test -bench=. -benchmem ./...
+```
+
+`-benchmem` añade asignaciones por operación y bytes por operación a la salida junto al tiempo por operación: casi siempre vale la pena activarlo, porque un manejador de red que es rápido pero asigna mucho seguirá provocando picos de latencia por el GC bajo carga sostenida.
+
+## Medir el rendimiento de código de red sin el ruido de la red
+
+Un benchmark que marca `localhost` mide a la vez la pila TCP del sistema operativo, el planificador y tu código: útil para un número de extremo a extremo, pero ruidoso si intentas aislar tu propia lógica. Dos herramientas de la biblioteca estándar te permiten medir la lógica a nivel de aplicación sin la sobrecarga de un socket real:
+
+- **`net.Pipe()`** — devuelve dos valores `net.Conn` conectados y en memoria, sin ningún socket real del sistema operativo por debajo. Perfecto para medir el parseo de un protocolo o la lógica de un manejador de forma aislada.
+- **`net/http/httptest.Server`** — levanta un listener real en `localhost` para los tests que sí necesitan semántica HTTP de verdad, manteniendo hermético todo lo demás del test.
+
+```go
+package netbench
+
+import (
+	"io"
+	"net"
+	"testing"
+)
+
+// BenchmarkEcho measures a protocol handler's own overhead using net.Pipe,
+// with no real kernel socket in the loop.
+func BenchmarkEcho(b *testing.B) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, err := server.Read(buf)
+			if err != nil {
+				return
+			}
+			server.Write(buf[:n])
+		}
+	}()
+
+	msg := []byte("ping")
+	resp := make([]byte, 64)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		client.Write(msg)
+		io.ReadFull(client, resp[:len(msg)])
+	}
+}
+```
+
+Como `net.Pipe()` es totalmente en memoria y síncrono, esto mide la sobrecarga de lectura/escritura y parseo del propio manejador: libre de la latencia de un socket real del kernel, del coste del handshake TCP o del ruido de planificación del sistema operativo que, de otro modo, dominaría los números de un manejador rápido.
+
+## Profiling: encontrar *dónde* se va el tiempo
+
+Un benchmark te dice que un número subió o bajó. `runtime/pprof` y `net/http/pprof` (ambos de la biblioteca estándar) te dicen *por qué*, muestreando dónde ocurrió realmente el tiempo de CPU o las asignaciones.
+
+Para un servidor de larga duración, el punto de entrada más fácil es importar `net/http/pprof` por su efecto secundario de registrar los endpoints de profiling en el mux por defecto:
+
+```go
+package main
+
+import (
+	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof/* handlers as a side effect
+)
+
+func main() {
+	go http.ListenAndServe("localhost:6060", nil)
+	// ... start the real server on its own port ...
+	select {}
+}
+```
+
+Con eso en marcha, `go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30` captura un perfil de CPU de 30 segundos que puedes explorar de forma interactiva (`top`, `list <function>` o `web` para ver un grafo de llamadas). Para un benchmark en concreto, `go test -bench=. -cpuprofile=cpu.out` genera el mismo tipo de perfil, acotado solo a la ejecución de ese benchmark.
+
+<DeepDive title="Leer un perfil de pprof">`top` en la shell interactiva de pprof muestra qué funciones consumieron más tiempo de CPU acumulado o plano: el tiempo plano es el tiempo gastado en esa función en sí, el acumulado incluye todo lo que llamó. Empieza por el tiempo plano en un perfil de CPU; apunta directamente a la función que hace el trabajo, en lugar de a cualquier llamador que esté alto en la pila.</DeepDive>
+
+## Reutilización de conexiones y ajuste de `http.Transport`
+
+Para los clientes HTTP en concreto, una de las mayores palancas de rendimiento del mundo real no es algorítmica en absoluto: es si se están reutilizando las conexiones TCP. Cada conexión nueva paga un handshake TCP y, para HTTPS, un handshake TLS; `http.Transport` (biblioteca estándar) agrupa y reutiliza conexiones automáticamente, pero sus valores por defecto son conservadores para clientes de alto throughput:
+
+```go
+transport := &http.Transport{
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 50, // default is 2 — often the real bottleneck
+	IdleConnTimeout:     90 * time.Second,
+}
+client := &http.Client{Transport: transport}
+```
+
+`MaxIdleConnsPerHost` vale 2 por defecto, lo cual está bien para un cliente que habla con muchos hosts distintos pero limita gravemente el throughput de un cliente que martillea un único backend: subirlo suele ser el cambio con más impacto de todos los disponibles, y medirlo antes y después con las herramientas de arriba no cuesta nada.
+
+## Pruebas de carga más allá de `go test -bench`
+
+Los micro-benchmarks miden una función o un manejador de forma aislada; validar un servidor entero en marcha bajo una carga concurrente realista pide una herramienta dedicada de pruebas de carga en lugar de `testing.B`. Dos opciones reales y muy usadas basadas en Go son `hey` (un generador de carga HTTP sencillo) y `vegeta` (un tester de carga HTTP de tasa constante más configurable, con informes detallados de la distribución de latencia). Vale la pena saber que ambas existen, aunque los detalles finos de su uso en línea de comandos quedan fuera de un capítulo centrado en las primitivas de benchmark del propio Go.
+
+## Preguntas frecuentes
+
+**El tiempo por operación de mi benchmark se ve genial, ¿por qué mi servidor sigue lento bajo carga?**
+Porque el tiempo por operación es solo uno de varios números que pueden moverse de forma independiente: el throughput, los percentiles de latencia y las asignaciones por operación son los otros, y el punto de partida de todo este capítulo es que optimizar uno puede perjudicar a otro sin que te des cuenta. Un manejador puede verse rápido en un micro-benchmark mientras asigna mucho, y esas asignaciones solo aparecen como picos de latencia por el GC cuando estás bajo carga concurrente sostenida, que es justo lo que `b.ReportAllocs()` y `-benchmem` están ahí para detectar antes de que pase.
+
+**¿Por qué el capítulo insiste en `net.Pipe()` en lugar de medir directamente contra una conexión real a `localhost`?**
+Un benchmark que marca `localhost` mide la pila TCP del sistema operativo y el planificador junto con tu propio código, lo que es útil para un número de extremo a extremo pero ruidoso si intentas aislar la lógica de tu manejador. `net.Pipe()` te da dos valores `net.Conn` conectados y totalmente en memoria, sin un socket real por debajo, así que `BenchmarkEcho` mide solo la sobrecarga de lectura/escritura/parseo que escribiste tú.
+
+**¿Necesito un framework de terceros para medir el rendimiento de código de red en Go?**
+No: `testing.B`, que forma parte del paquete `testing` de la biblioteca estándar, es real y suficiente para la mayoría de los micro-benchmarks. Entre `-bench`, `-benchmem`, `b.ReportAllocs()` y `b.ResetTimer()`, obtienes medición de tiempos, conteo de asignaciones y la capacidad de excluir el trabajo de preparación de la medición sin instalar nada extra.
+
+**Ejecuté `go test -bench=.` y los números saltan entre ejecuciones: ¿qué debería revisar?**
+Asegúrate de que el trabajo de preparación (asignar datos de prueba, levantar una goroutine de fondo) ocurra antes de `b.ResetTimer()` y no dentro del bucle cronometrado, ya que es exactamente lo que existe para excluir: `BenchmarkCopySmallBuffer` lo llama justo después de `bytes.Repeat` por esa razón. Más allá de eso, la carga de CPU de fondo, el throttling térmico y el momento del GC pueden introducir ruido entre ejecuciones, que es parte de por qué los percentiles y las ejecuciones repetidas importan más que un solo número.
+
+**¿Subir `MaxIdleConnsPerHost` es siempre la solución correcta para un cliente HTTP lento?**
+Suele ser el de mayor impacto precisamente porque el valor por defecto de 2 está pensado para clientes que hablan con muchos hosts distintos, no para un cliente que martillea un único backend: cada conexión por encima de ese valor tiene que pagar un handshake TCP (y, en HTTPS, TLS) nuevo en lugar de reutilizar una del pool. No es universal, eso sí; primero haz profiling con `net/http/pprof` para confirmar que el tiempo se va de verdad en el establecimiento de conexiones y no en otra cosa completamente distinta.
+
+## Puntos clave
+
+- El "rendimiento" del código de red es en realidad la combinación de throughput, percentiles de latencia y tasa de asignación: mejorar uno puede costar otro.
+- `testing.B` con `-bench`, `-benchmem`, `b.ReportAllocs()` y `b.ResetTimer()` es una herramienta real y suficiente para la mayoría de los micro-benchmarks.
+- `net.Pipe()` y `httptest.Server` aíslan la lógica de la aplicación de la sobrecarga real de un socket del kernel cuando eso es lo que quieres medir.
+- `net/http/pprof` y `runtime/pprof` convierten "esto se volvió más lento" en "esta función concreta se volvió más lenta", que es lo que de verdad te permite arreglarlo.
+- `http.Transport.MaxIdleConnsPerHost` (2 por defecto) es un ajuste fácil y de alto impacto para clientes HTTP de alto throughput que a menudo se pasa por alto.

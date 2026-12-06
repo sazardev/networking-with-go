@@ -1,0 +1,167 @@
+---
+id: "[6.29.0]"
+title: "APIs para CI/CD y DevOps"
+---
+
+# APIs para CI/CD y DevOps
+
+Los pipelines de integración y despliegue continuos están impulsados ellos mismos por APIs: GitHub Actions, GitLab CI y el servicio de despliegue de cada proveedor cloud exponen una API HTTP debajo de su UI, y tus servicios Go necesitan hablar con esas APIs directamente con frecuencia: disparar un despliegue desde tu propia herramienta interna, reaccionar a que una compilación termine o construir un dashboard a medida que agregue el estado de pipelines de muchos repositorios. Este capítulo cubre ambas direcciones: llamar a las APIs de plataformas CI/CD desde Go y diseñar tus propios endpoints de API para soportar estrategias de despliegue como blue-green y canary.
+
+## Hablar con la API de GitHub desde Go
+
+`github.com/google/go-github` es el cliente completo y mantenido activamente por Google para la API REST de GitHub, y es la elección estándar cuando un servicio Go necesita interactuar con GitHub de forma programática: disparar un workflow, leer estados de checks o reaccionar a eventos de repositorio.
+
+```go
+package main
+
+import (
+	"context"
+
+	"github.com/google/go-github/v66/github"
+	"golang.org/x/oauth2"
+)
+
+func newGitHubClient(ctx context.Context, token string) *github.Client {
+	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
+	return github.NewClient(oauth2.NewClient(ctx, ts))
+}
+
+func triggerDeployWorkflow(
+	ctx context.Context, client *github.Client, owner, repo string,
+) error {
+	_, err := client.Actions.CreateWorkflowDispatchEventByFileName(
+		ctx, owner, repo, "deploy.yml",
+		github.CreateWorkflowDispatchEventRequest{Ref: "main"},
+	)
+	return err
+}
+```
+
+Este es el mismo mecanismo que hay detrás de un botón «Deploy» en una herramienta de administración interna: en lugar de reimplementar la lógica de despliegue en tu servicio Go, disparas el workflow de GitHub Actions existente y ya probado y dejas que haga el trabajo, lo que mantiene una única fuente de verdad para cómo ocurren realmente los despliegues.
+
+## Recibir webhooks de CI/CD
+
+La otra dirección, reaccionar cuando termina un pipeline, usa el mismo patrón de verificación de webhooks del capítulo anterior de webhooks, aplicado a la forma específica del payload de GitHub y a su header de firma:
+
+```go
+func githubWebhookHandler(secret []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		payload, err := github.ValidatePayload(r, secret)
+		if err != nil {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+
+		event, err := github.ParseWebHook(github.WebHookType(r), payload)
+		if err != nil {
+			http.Error(w, "unparseable event", http.StatusBadRequest)
+			return
+		}
+
+		switch e := event.(type) {
+		case *github.WorkflowRunEvent:
+			if e.GetWorkflowRun().GetConclusion() == "success" {
+				handleDeploySucceeded(e.GetWorkflowRun())
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+```
+
+`github.ValidatePayload` hace por ti la verificación HMAC contra el header `X-Hub-Signature-256` de GitHub: la misma idea del capítulo de webhooks, ya implementada y probada para las convenciones específicas de GitHub, así que no hay razón para reimplementarla a mano aquí.
+
+## Diseñar tu API para despliegues progresivos
+
+Los despliegues blue-green y canary son tanto un tema de diseño de API como de infraestructura: tu servicio necesita soportar ejecutar dos versiones a la vez y enrutar el tráfico entre ellas de forma controlada. Un router canary mínimo basado en una elección aleatoria ponderada, situado delante de dos versiones del backend:
+
+```go
+type CanaryRouter struct {
+	stableProxy *httputil.ReverseProxy
+	canaryProxy *httputil.ReverseProxy
+	canaryWeight int // percentage of traffic, 0-100
+}
+
+func (cr *CanaryRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if rand.Intn(100) < cr.canaryWeight {
+		cr.canaryProxy.ServeHTTP(w, r)
+		return
+	}
+	cr.stableProxy.ServeHTTP(w, r)
+}
+```
+
+En la práctica, la mayoría de los equipos delegan este enrutamiento a su gateway o mesh (mira el capítulo de API gateway) en lugar de reimplementarlo en el código de la aplicación, pero entender el mecanismo te ayuda a razonar sobre lo que realmente está pasando cuando una herramienta de despliegue informa «canary at 10%».
+
+<DeepDive title="El peso del canary por sí solo no es un despliegue seguro: hace falta una señal de salud">Cambiar el porcentaje de tráfico con un temporizador sin comprobar las tasas de error derrota el propósito de un canary. Una versión más segura vigila la tasa de error y la latencia del propio canary (expuestas mediante la instrumentación de observabilidad de capítulos posteriores) y enruta automáticamente todo el tráfico de vuelta a `stableProxy` si las métricas del canary empeoran, en lugar de seguir a ciegas un calendario predefinido.</DeepDive>
+
+## Exponer el estado del despliegue mediante tu propia API
+
+Las herramientas internas construidas alrededor de CI/CD suelen necesitar una vista unificada de muchos pipelines, lo que significa que tu servicio Go se convierte en un agregador: consulta o recibe webhooks de varias fuentes, normaliza sus distintos vocabularios de estado en una sola forma y expón eso como una API limpia:
+
+```go
+type DeploymentStatus struct {
+	Service   string    `json:"service"`
+	Version   string    `json:"version"`
+	// State is one of: "pending", "running", "succeeded", "failed".
+	State     string    `json:"state"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func deploymentsHandler(w http.ResponseWriter, r *http.Request) {
+	statuses := aggregateFromAllSources(r.Context())
+	writeJSON(w, http.StatusOK, statuses)
+}
+```
+
+Este paso de normalización importa porque GitHub Actions, GitLab CI y el servicio de despliegue de cada proveedor cloud usan palabras distintas para el mismo concepto (`"success"` frente a `"succeeded"` frente a un código de salida numérico): el valor de tu API interna es precisamente que esconde esas diferencias detrás de un contrato consistente para que lo consuma cualquier otra herramienta de tu organización.
+
+<Axiom>Las plataformas CI/CD son solo APIs con una UI delante: tratarlas así y construir clientes Go finos y bien probados contra ellas supera a navegar por una consola web cada vez que necesitas algo que la UI no expone.</Axiom>
+
+## Rollbacks como operación de API de primera clase
+
+Una API de despliegue que solo soporta avanzar está incompleta. Cuando un canary o un rollout completo empieza a fallar, el camino de recuperación más rápido suele ser redirigir el tráfico a la última versión buena conocida en lugar de esperar a que se construya y despliegue un arreglo. Modela el rollback como un endpoint explícito y auditable en lugar de como algo que un operador hace a mano contra la infraestructura cruda:
+
+```go
+func rollbackHandler(w http.ResponseWriter, r *http.Request) {
+	service := r.PathValue("service")
+	previous, err := lastKnownGoodVersion(r.Context(), service)
+	if err != nil {
+		http.Error(w, "no known-good version recorded", http.StatusConflict)
+		return
+	}
+
+	if err := deployVersion(r.Context(), service, previous); err != nil {
+		http.Error(w, "rollback failed", http.StatusInternalServerError)
+		return
+	}
+
+	logger.Warn("rolled back",
+		"service", service, "version", previous, "actor", currentUser(r))
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "rolled back",
+		"version": previous,
+	})
+}
+```
+
+Registrar la versión de cada despliegue junto a una señal de salud (¿pasó sus readiness checks?, ¿las tasas de error se mantuvieron planas?) es lo que hace que `lastKnownGoodVersion` tenga sentido: un endpoint de rollback que solo repite «la versión anterior, la que fuera» puede volver igual de fácil a una versión que ya estaba rota.
+
+<Warning title="Una API de rollback necesita la misma autenticación y rastro de auditoría que una API de despliegue">Es tentador dejar los endpoints de rollback con una protección laxa porque «total, solo deshace algo», pero un rollback igualmente cambia qué código se está ejecutando en producción. Exige la misma autenticación, autorización y registro de auditoría (quién lo disparó, cuándo, de qué versión a qué versión) que exige un despliegue hacia adelante.</Warning>
+
+## Preguntas frecuentes
+
+**¿Por qué llamar a la API de GitHub mediante `go-github` en lugar de pegarle directamente a los endpoints REST con `net/http`?**
+Podrías, pero acabarías implementando a mano la paginación, el manejo del rate limit y las formas JSON que el cliente de Google ya hace bien y mantiene actualizadas a medida que evoluciona la API de GitHub. `github.NewClient(oauth2.NewClient(ctx, ts))` te da una superficie tipada y probada sobre las mismas llamadas HTTP, así que `triggerDeployWorkflow` se lee como una intención clara en lugar de un montón de boilerplate para construir peticiones.
+
+**¿Sigo necesitando verificar la firma del webhook si la petición llegó por HTTPS?**
+Sí: TLS solo demuestra que la conexión con los servidores de GitHub no fue manipulada en tránsito, no dice nada sobre si el payload se originó realmente en GitHub o en cualquiera que haya descubierto la URL de tu webhook. Eso es exactamente lo que `github.ValidatePayload` comprueba contra el header `X-Hub-Signature-256`, y saltártelo significa que cualquiera con la dirección de tu endpoint podría falsificar un evento «deploy succeeded».
+
+**¿No es una mala forma de enrutar tráfico de producción un lanzamiento de moneda ponderado como `rand.Intn(100) < cr.canaryWeight`?**
+Es un mecanismo perfectamente válido para *distribuir* tráfico, pero el peso por sí solo no te dice nada sobre si el canary está sano: ese es precisamente el hueco que señala el `DeepDive` de arriba. Un router canary de calidad de producción combina el peso con una señal de salud en vivo de tu instrumentación de observabilidad, de modo que un canary malo se retira automáticamente a cero en lugar de servir errores en silencio al porcentaje de usuarios que le asignó el calendario.
+
+**¿Por qué `deploymentsHandler` se molesta en normalizar nombres de estado como `"success"` frente a `"succeeded"`?**
+Porque cada plataforma CI/CD inventó su propio vocabulario para el mismo puñado de conceptos, y si tu API interna simplemente propagara esas diferencias, cada consumidor de esa API tendría que conocer las rarezas de cada plataforma subyacente. Normalizar en una sola forma `DeploymentStatus` es lo que permite que un dashboard, un bot de Slack y una herramienta CLI consuman el mismo agregador sin importarles si un servicio concreto despliega mediante GitHub Actions o GitLab CI.
+
+**¿Por qué darle a los rollbacks su propio endpoint en lugar de dejar que los operadores redesplieguen manualmente la versión anterior?**
+Un `rollbackHandler` dedicado hace que la operación sea auditable y repetible: registra quién la disparó y de qué versión a qué versión movió, igual que el handler de arriba registra con `logger.Warn`. Tratar el rollback como una operación de API explícita, protegida por la misma autenticación que un despliegue hacia adelante, evita el modo de fallo en el que un operador estresado redespliega a mano «lo que parecía funcionar la última vez» sin ningún registro de lo que pasó realmente.

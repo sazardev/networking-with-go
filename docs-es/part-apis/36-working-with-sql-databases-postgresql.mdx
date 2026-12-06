@@ -1,0 +1,316 @@
+---
+id: "[6.36.0]"
+title: "Trabajando con bases de datos SQL: PostgreSQL"
+---
+
+# Trabajando con bases de datos SQL: PostgreSQL
+
+Cada API de este libro hasta ahora ha mantenido sus datos en memoria o detrás de un
+servicio externo. Las APIs reales necesitan almacenamiento real y duradero, y para la mayoría
+de los servicios backend eso significa una base de datos relacional. PostgreSQL es la
+opción por defecto para una enorme parte de los servicios en Go: es gratuito, extremadamente
+confiable, tiene drivers de Go de primer nivel y escala cómodamente desde un
+proyecto de fin de semana hasta un sistema que maneja millones de filas sin una reescritura. Este capítulo construye un camino completo y
+correcto desde una base de datos vacía hasta una API en Go que la consulta de forma segura,
+migra su esquema y gestiona sus conexiones de forma responsable.
+
+## database/sql: la abstracción estándar de Go
+
+Go incluye en la biblioteca estándar una interfaz agnóstica de la base de datos,
+`database/sql`. Nunca importas directamente los tipos de un driver específico en tu
+código de consultas; en su lugar, importas el driver por su efecto secundario de
+registrarse a sí mismo, y hablas con `*sql.DB` en todo lo demás. Esto significa que el
+mismo código de consultas puede, en principio, ejecutarse contra Postgres, MySQL o SQLite
+con solo cambiar el driver: el driver traduce las llamadas genéricas de `database/sql` al
+protocolo de comunicación que habla una base de datos concreta.
+
+`*sql.DB` no es una única conexión. Es un **pool** de conexiones que
+Go abre, reutiliza y cierra por ti, y es exactamente por eso que los ajustes de
+dimensionamiento del pool que verás más adelante en este capítulo importan tanto.
+
+## Conectarse a Postgres con pgx
+
+El driver de Postgres históricamente popular, `lib/pq`, ya no se desarrolla
+activamente. El driver moderno y recomendado es
+`github.com/jackc/pgx/v5`, que es más rápido, se mantiene de forma más activa y
+soporta características modernas de Postgres que `lib/pq` nunca incorporó. pgx ofrece
+dos formas de usarlo:
+
+- **`pgx/v5/stdlib`**: registra pgx como un driver normal de `database/sql`, así que
+  sigues usando `sql.DB`, `sql.Open` y los métodos estándar de pool `Set*`
+  que quizá ya conozcas.
+- **`pgxpool`**: el pool de conexiones nativo propio de pgx, `*pgxpool.Pool`, que
+  se salta `database/sql` por completo a cambio de una API más rica, consciente de Postgres,
+  y normalmente mejor rendimiento.
+
+Para un servicio nuevo, `pgxpool` es el mejor valor por defecto: es lo que los
+mantenedores de pgx recomiendan para cualquier cosa más allá de un script rápido. Aquí tienes una
+forma completa y correcta de construir un pool al arrancar:
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func newPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	cfg.MaxConns = 20
+	cfg.MinConns = 2
+	cfg.MaxConnLifetime = time.Hour
+	cfg.MaxConnIdleTime = 30 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create pool: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		return nil, fmt.Errorf("ping: %w", err)
+	}
+	return pool, nil
+}
+```
+
+Un DSN típico se ve así:
+`postgres://app:password@localhost:5432/appdb?sslmode=disable` (quita
+`sslmode=disable` en producción, donde quieres una conexión TLS real con
+la base de datos). `pool.Ping` falla rápido al arrancar en lugar de dejar que tu
+API acepte tráfico contra una base de datos a la que nunca podrá llegar.
+
+Si tu código ya se apoya en `database/sql` -- por ejemplo porque
+comparte código de repositorio entre drivers, o usa una biblioteca que espera
+`*sql.DB` -- registra pgx como driver estándar en su lugar:
+
+```go
+import (
+	"database/sql"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+db, err := sql.Open("pgx", dsn)
+if err != nil {
+	// handle error
+}
+
+db.SetMaxOpenConns(20)
+db.SetMaxIdleConns(20)
+db.SetConnMaxLifetime(time.Hour)
+```
+
+`SetMaxOpenConns`, `SetMaxIdleConns` y `SetConnMaxLifetime` son exactamente
+los equivalentes en `database/sql` de `MaxConns`, el comportamiento de
+inactividad adyacente a `MinConns` y `MaxConnLifetime` de `pgxpool.Config`: dos APIs
+distintas que expresan la misma idea de fondo: cuántas conexiones mantienes
+abiertas y cuánto tiempo las dejas vivir.
+
+## Consultas parametrizadas
+
+Cada consulta que envíes a Postgres desde Go debe usar marcadores de posición para cualquier
+valor que venga de fuera de tu programa, nunca concatenación de cadenas.
+pgx usa los marcadores posicionales nativos de Postgres `$1`, `$2`, ...:
+
+```go
+var name, email string
+row := pool.QueryRow(ctx,
+	"SELECT name, email FROM users WHERE id = $1", userID)
+if err := row.Scan(&name, &email); err != nil {
+	// handle error, including pgx.ErrNoRows
+}
+```
+
+<Warning title="La concatenación de cadenas en SQL es un incidente de seguridad esperando ocurrir">Construir una consulta concatenando un valor dentro del texto SQL permite que un atacante suministre entrada que cambia la estructura de la consulta, no solo sus datos: esto es inyección SQL, una de las vulnerabilidades web más antiguas y aún más dañinas. Compara los dos enfoques directamente: `pool.QueryRow(ctx, "SELECT * FROM users WHERE email = '"+email+"'")` deja que un valor como `x' OR '1'='1` devuelva todas las filas de la tabla, mientras que `pool.QueryRow(ctx, "SELECT * FROM users WHERE email = $1", email)` envía `email` como un parámetro separado y estrictamente tipado que el protocolo de comunicación de Postgres nunca puede reinterpretar como sintaxis SQL. Usa siempre marcadores de posición; nunca construyas una cadena de consulta con `fmt.Sprintf` o `+` alrededor de un valor que vino de una petición.</Warning>
+
+## Escanear filas a structs
+
+`database/sql` y pgx te entregan las filas una a la vez; mapear columnas
+a un struct es un paso manual y explícito: no hay reflexión silenciosa
+ocurriendo por ti, y es exactamente por eso que el orden de los campos de abajo debe
+coincidir con el orden de las columnas en la consulta:
+
+```go
+type User struct {
+	ID    int64
+	Name  string
+	Email string
+}
+
+func listUsers(ctx context.Context, pool *pgxpool.Pool) ([]User, error) {
+	rows, err := pool.Query(ctx,
+		"SELECT id, name, email FROM users ORDER BY id")
+	if err != nil {
+		return nil, fmt.Errorf("query: %w", err)
+	}
+	defer rows.Close()
+
+	var users []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Name, &u.Email); err != nil {
+			return nil, fmt.Errorf("scan: %w", err)
+		}
+		users = append(users, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows: %w", err)
+	}
+	return users, nil
+}
+```
+
+Comprobar `rows.Err()` después del bucle es fácil de olvidar e importante no
+hacerlo: que `rows.Next()` devuelva `false` significa "no hay más filas" o "un
+error interrumpió la iteración", y solo `rows.Err()` te dice cuál.
+
+## Migraciones
+
+Ejecutar a mano sentencias `CREATE TABLE` contra producción es como los esquemas
+se desincronizan del código. Una herramienta de migraciones rastrea los cambios de esquema como
+archivos SQL ordenados y versionados, aplicados en secuencia, con cada
+cambio reversible. Dos herramientas populares de Go hacen esto bien:
+`github.com/golang-migrate/migrate` y `github.com/pressly/goose`. Ambas
+siguen la misma forma: un par de archivos por cambio, uno para aplicarlo y
+otro para deshacerlo. Un par al estilo `golang-migrate` para crear una tabla de usuarios:
+
+```sql
+-- 000001_create_users_table.up.sql
+CREATE TABLE users (
+	id         BIGSERIAL PRIMARY KEY,
+	name       TEXT NOT NULL,
+	email      TEXT NOT NULL UNIQUE,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+```sql
+-- 000001_create_users_table.down.sql
+DROP TABLE users;
+```
+
+Las ejecutas con la CLI de la herramienta, `migrate -database $DSN -path
+./migrations up`, y la herramienta registra qué migraciones ya se ejecutaron en
+una tabla de contabilidad, de modo que volver a ejecutarla es seguro. El valor no está en el SQL --
+eso podrías escribirlo a mano -- sino en que cada entorno, desde un
+portátil hasta producción, termina con exactamente el mismo historial de esquema, aplicado
+en exactamente el mismo orden.
+
+## Transacciones
+
+Cualquier cosa que deba tener éxito o fallar como una unidad -- mover dinero entre dos
+filas, por ejemplo -- pertenece a una transacción. El manejador de transacciones de pgx
+sigue la misma forma `Commit`/`Rollback` que reconocerás de
+`database/sql`:
+
+```go
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func transferFunds(
+	ctx context.Context, pool *pgxpool.Pool, from, to int64, amount int,
+) error {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	_, err = tx.Exec(ctx,
+		"UPDATE accounts SET balance = balance - $1 WHERE id = $2",
+		amount, from)
+	if err != nil {
+		return fmt.Errorf("debit: %w", err)
+	}
+
+	_, err = tx.Exec(ctx,
+		"UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+		amount, to)
+	if err != nil {
+		return fmt.Errorf("credit: %w", err)
+	}
+
+	return tx.Commit(ctx)
+}
+```
+
+El `defer tx.Rollback(ctx)` es el idioma que debes interiorizar: si la función
+retorna antes de tiempo por un error, el rollback diferido deshace el trabajo
+parcial que haya ocurrido. Si `tx.Commit(ctx)` ya tuvo éxito, el rollback
+diferido se ejecuta contra una transacción ya cerrada y simplemente devuelve un
+error inofensivo que ignoras: nunca puede deshacer un commit que ya
+se aplicó.
+
+<DeepDive title="Por qué Rollback después de Commit es seguro">Una vez que `tx.Commit` retorna sin error, la transacción está cerrada tanto en el cliente como en el servidor. Llamar a `Rollback` después no encuentra nada que deshacer y devuelve `pgx.ErrTxClosed`, que todo wrapper idiomático de transacciones descarta. Esto es lo que hace seguro escribir `defer tx.Rollback(ctx)` incondicionalmente justo después de `BeginTx`, en lugar de arrastrar una bandera `committed bool` por cada ruta de retorno.</DeepDive>
+
+## Dimensionamiento del pool de conexiones
+
+Cada servidor de Postgres tiene un techo duro de conexiones simultáneas, fijado
+por `max_connections` en `postgresql.conf` (normalmente 100 por defecto). Ese
+techo se comparte entre todos los clientes que hablan con esa instancia de base de datos:
+no es por aplicación. Si tu API corre detrás de un balanceador de carga con diez
+réplicas, y el pool de cada réplica permite `MaxConns = 50`, le has ofrecido a
+Postgres hasta 500 conexiones simultáneas contra un servidor que quizá
+solo acepta 100. La base de datos empieza a rechazar conexiones nuevas, y cada
+réplica lo ve como un fallo aleatorio e intermitente que a primera vista no se parece en nada
+a un problema de capacidad.
+
+El arreglo es aritmética, no magia: dimensiona cada pool como una fracción de
+`max_connections` dividida entre el número de réplicas que esperas ejecutar,
+dejando margen para otros clientes (migraciones, herramientas de administración, réplicas
+haciendo su propio mantenimiento). `MaxConnLifetime` (o
+`SetConnMaxLifetime`) también importa: las conexiones que viven para siempre pueden
+sobrevivir a un failover de Postgres o a la visión de un balanceador de carga sobre un
+backend sano, así que reciclarlas periódicamente (una hora es un valor por defecto común)
+mantiene al pool honesto sobre qué conexiones siguen siendo realmente buenas.
+
+<Warning title="Agotar max_connections es un incidente de producción, no un riesgo teórico">Un pool dimensionado sin comprobar el propio techo de conexiones de la base de datos no falla con elegancia: falla como un pico de errores `sorry, too many clients already` en todas las réplicas a la vez, normalmente bajo exactamente las condiciones de tráfico en las que menos puedes permitírtelo. Dimensiona siempre `MaxConns` contra el `max_connections` real de Postgres, multiplicado por tu número de réplicas, no contra cuántas conexiones le gustaría tener a una sola instancia en aislado.</Warning>
+
+<Axiom>Un pool de conexiones es una promesa a la base de datos sobre cuánta de ella vas a pedir a la vez: rompe esa promesa y todos los clientes pagan por ello.</Axiom>
+
+## Preguntas frecuentes
+
+**¿Debería usar siempre `pgxpool` en lugar de `database/sql`?**
+Para un servicio completamente nuevo, sí: `pgxpool` es lo que los propios mantenedores de pgx recomiendan, y te da una API más rica, consciente de Postgres, con normalmente mejor rendimiento que pasar por la capa genérica de `database/sql`. La excepción es un código que ya se apoya en `database/sql`, por ejemplo porque comparte código de repositorio entre varios drivers o depende de una biblioteca que espera `*sql.DB`: en ese caso, registra pgx mediante `pgx/v5/stdlib` y mantén la interfaz estándar.
+
+**¿Por qué `defer tx.Rollback(ctx)` va justo después de `BeginTx`, antes de que nada pudiera siquiera fallar?**
+Porque siempre es seguro llamarlo, incluso cuando nada salió mal. Una vez que `tx.Commit(ctx)` tiene éxito, la transacción está cerrada tanto en el cliente como en el servidor, así que el `Rollback` diferido no encuentra nada que deshacer y solo devuelve un `pgx.ErrTxClosed` inofensivo que el código idiomático descarta. Escribirlo incondicionalmente justo después de `BeginTx` significa que nunca tienes que arrastrar un `committed bool` por cada ruta de retorno solo para decidir si hace falta limpieza.
+
+**Mis consultas funcionan bien en local pero Postgres empieza a rechazar conexiones en producción: ¿qué está pasando?**
+Esto casi siempre es aritmética de dimensionamiento de pools, no un bug del código. `max_connections` en el servidor de Postgres es un techo compartido entre todos los clientes que golpean esa instancia, no una asignación por réplica: así que diez réplicas configuradas cada una con `MaxConns = 50` pueden ofrecerle a la base de datos 500 conexiones simultáneas contra un servidor que solo acepta 100. Dimensiona cada pool como una fracción de `max_connections` dividida entre el número de réplicas que esperas, dejando margen para migraciones y herramientas de administración.
+
+**¿Por qué molestarse con una herramienta de migraciones como golang-migrate cuando podría simplemente ejecutar `CREATE TABLE` a mano una vez?**
+Ejecutar los cambios de esquema a mano funciona hasta que tienes más de un entorno, y en ese punto es exactamente cómo los esquemas se desincronizan en silencio del código que los espera. Una herramienta de migraciones rastrea cada cambio como un archivo SQL ordenado, versionado y reversible, y registra cuáles ya se ejecutaron, de modo que un portátil, un servidor de staging y producción terminan todos con el historial de esquema idéntico aplicado en el orden idéntico.
+
+**¿Es realmente necesario comprobar `rows.Err()` después de un bucle `for rows.Next()` si ya estoy comprobando el error de `Scan`?**
+Sí: atrapan fallos distintos. Que `rows.Next()` devuelva `false` es ambiguo por sí solo: significa "no hay más filas" o "un error interrumpió la iteración a mitad de camino", y solo `rows.Err()` después del bucle te dice cuál ocurrió realmente. Saltártelo significa que un conjunto de resultados truncado por una conexión caída puede parecer idéntico a una consulta que simplemente terminó normalmente.
+
+## Puntos clave
+
+- `database/sql` es la interfaz agnóstica de driver de Go; `pgx/v5` es el driver
+  moderno recomendado para Postgres, usable a través de su `pgxpool` nativo
+  o del adaptador `pgx/v5/stdlib`, compatible con `database/sql`.
+- Envía siempre los valores externos como parámetros de consulta (`$1`, `$2`, ...), nunca
+  concatenándolos en la cadena SQL: ese hueco es la inyección SQL.
+- Escanear filas a structs es explícito y manual; comprueba siempre
+  `rows.Err()` después de un bucle `for rows.Next()`, no solo cada error de `Scan`.
+- Rastrea los cambios de esquema con una herramienta de migraciones (`golang-migrate` o `goose`)
+  en lugar de SQL aplicado a mano, para que cada entorno comparta un único historial.
+- Envuelve las escrituras de varias sentencias en una transacción, y haz que `defer
+  tx.Rollback(ctx)` justo después de `BeginTx` sea un reflejo.
+- Dimensiona tu pool de conexiones según el `max_connections` real de Postgres,
+  multiplicado por cuántas réplicas de tu servicio corren a la vez: equivocarse
+  en esto es una de las causas más comunes de caídas reales en producción.

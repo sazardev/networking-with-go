@@ -1,0 +1,246 @@
+---
+id: "[6.44.0]"
+title: "Orquestación, réplicas y apagado ordenado"
+---
+
+# Orquestación, réplicas y apagado ordenado
+
+El capítulo 6.17 presentó la ejecución de varias réplicas detrás de un balanceador de carga y esbozó un primer apagado ordenado usando `signal.NotifyContext` y `http.Server.Shutdown`. Este capítulo profundiza en las dos mitades de esa imagen: qué exige exactamente ejecutar réplicas a la forma en que escribes la API, y la secuencia de apagado precisa y completa que necesita un servicio Go en producción para sobrevivir a despliegues progresivos, drenajes de nodos y eventos de autoescalado sin perder ni una sola petición en curso.
+
+---
+
+## Por qué réplicas, y qué exigen
+
+Un único proceso Go puede mantener abiertas miles de conexiones concurrentes, así que las réplicas no tienen que ver principalmente con el rendimiento bruto: tienen que ver con el aislamiento de fallos. Que una réplica se caiga, que un nodo se reinicie o que una instancia se reemplace en mitad de un despliegue nunca debería ser visible para un cliente como tiempo de inactividad, y eso solo es cierto si un balanceador de carga puede enviar la siguiente petición a *cualquier* réplica y obtener una respuesta idéntica.
+
+Esa restricción alcanza también a cómo se escribe la API, no solo a cómo se despliega: ningún manejador puede dar por hecho que una petición anterior del mismo cliente aterrizó en el mismo proceso. En concreto, eso significa nada de mapas de sesión en memoria, nada de caché en disco local de los archivos subidos, nada de lógica del tipo «el contador vale 42 en la memoria de este proceso»: cualquier estado que deba sobrevivir entre peticiones pertenece a un almacén compartido (Redis, Postgres, almacenamiento de objetos) al que cada réplica llega de forma idéntica. El capítulo 6.17 cubre con más detalle este requisito de ausencia de estado; el resto de este capítulo lo da por supuesto y se centra en la mecánica de orquestación construida sobre él.
+
+Una búsqueda de sesión hace concreta la diferencia. La versión de abajo solo funciona mientras cada petición del mismo cliente aterrice por casualidad en la misma réplica: cierto en el portátil de un desarrollador con un solo proceso, falso en el momento en que hay tres réplicas y un balanceador de carga:
+
+```go
+// Fragile: state lives only in this one process's memory.
+var sessions = map[string]Session{}
+
+func currentSession(r *http.Request) (Session, bool) {
+	cookie, err := r.Cookie("session_id")
+	if err != nil {
+		return Session{}, false
+	}
+	s, ok := sessions[cookie.Value]
+	return s, ok
+}
+```
+
+Una réplica que nunca vio la petición que creó una sesión dada simplemente no la tiene: el usuario pierde la sesión al azar, según qué réplica elija el balanceador de carga a continuación. Mover la búsqueda a un almacén compartido lo arregla para cualquier número de réplicas, presentes o futuras:
+
+```go
+// Correct: any replica can serve any request identically.
+func currentSession(ctx context.Context, r *http.Request,
+	rdb *redis.Client) (Session, bool) {
+
+	cookie, err := r.Cookie("session_id")
+	if err != nil {
+		return Session{}, false
+	}
+	data, err := rdb.Get(ctx, "session:"+cookie.Value).Bytes()
+	if err != nil {
+		return Session{}, false
+	}
+	var s Session
+	if json.Unmarshal(data, &s) != nil {
+		return Session{}, false
+	}
+	return s, true
+}
+```
+
+---
+
+## Un despliegue real, sondas y un presupuesto de interrupciones
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: myapi
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: myapi}
+  template:
+    metadata:
+      labels: {app: myapi}
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: myapi
+          image: registry.example.com/myapi:1.5.0
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+            periodSeconds: 5
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+```
+
+Las dos sondas hacen preguntas genuinamente distintas, y confundirlas es uno de los errores más comunes en Kubernetes:
+
+| Aspecto | Sonda de actividad (`/healthz`) | Sonda de disponibilidad (`/readyz`) |
+|---|---|---|
+| Pregunta que responde | ¿Este proceso está vivo, al menos? | ¿Puede este pod atender tráfico *ahora mismo*? |
+| Acción si falla | Kubernetes mata y reinicia el pod | Kubernetes quita el pod del Service |
+| ¿Debe comprobar dependencias? | No: una base de datos lenta no debería reiniciar la app | Sí: no está listo si una dependencia no es alcanzable |
+| Fallo típico que detecta | Interbloqueo, bucle de eventos caído, proceso colgado | Arranque aún cargando, o drenaje durante el apagado |
+
+Una comprobación de actividad que además verifica la conexión a la base de datos es un bug clásico: si la base de datos sufre una caída breve, la sonda de actividad de todas las réplicas falla a la vez, Kubernetes las reinicia todas simultáneamente y un hipo de la base de datos se convierte en una caída total de la propia API. La actividad solo debería responder a «¿este proceso está atascado de verdad?», y por eso el `/healthz` de abajo no hace nada más que responder:
+
+```go
+func healthzHandler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ok"))
+}
+```
+
+`/readyz`, en cambio, es exactamente donde encajan las comprobaciones de dependencias y la lógica de drenaje del apagado de más abajo:
+
+```go
+var ready atomic.Bool
+
+func readyzHandler(w http.ResponseWriter, r *http.Request) {
+	if !ready.Load() {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ready"))
+}
+```
+
+Junto a las dos sondas, un `PodDisruptionBudget` protege el número de réplicas durante interrupciones *voluntarias* (un drenaje de nodo durante una actualización del clúster, o el autoescalador del clúster consolidando nodos), a diferencia de un pod que simplemente se cae, cosa que ningún PDB puede impedir:
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: myapi-pdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: myapi}
+```
+
+Con `minAvailable: 2` sobre 3 réplicas, Kubernetes se negará a desalojar un pod de forma voluntaria si eso hiciera bajar el recuento de disponibles por debajo de dos: un drenaje de nodo simplemente espera, desalojando un pod cada vez a medida que los reemplazos están listos, en lugar de tumbar de golpe dos tercios de la capacidad de la API.
+
+<DeepDive title="Las actualizaciones progresivas usan la misma señal de disponibilidad">Una actualización progresiva (una nueva revisión del `Deployment` que sustituye `myapi:1.4.0` por `myapi:1.5.0`) arranca un pod nuevo, espera a que pase su sonda de disponibilidad antes de enrutarle tráfico, luego termina un pod antiguo mediante la secuencia de apagado ordenado de abajo, y repite. El `PodDisruptionBudget` también aplica aquí, así que un despliegue que de otro modo tumbaría demasiadas réplicas a la vez se frena para respetarlo.</DeepDive>
+
+---
+
+## El apagado ordenado, con precisión
+
+Cuando Kubernetes termina un pod (durante un despliegue, una reducción de escala o un drenaje de nodo) envía `SIGTERM` y pone en marcha un reloj: `terminationGracePeriodSeconds` después, si el proceso no ha salido por su cuenta, recibe `SIGKILL`, que no se puede capturar ni limpiar después. Todo lo de esta sección existe para asegurarse de que el proceso termina por su cuenta, holgadamente dentro de esa ventana.
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", healthzHandler)
+	mux.HandleFunc("/readyz", readyzHandler)
+	mux.Handle("/", apiHandler())
+
+	srv := &http.Server{Addr: ":8080", Handler: mux}
+
+	ctx, stop := signal.NotifyContext(
+		context.Background(), syscall.SIGTERM, syscall.SIGINT,
+	)
+	defer stop()
+
+	ready.Store(true)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil &&
+			!errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutdown signal received, failing readiness")
+
+	// Fail readiness immediately. The Service's endpoint list
+	// updates asynchronously across the cluster, so a short
+	// pause here bridges the gap before new traffic stops
+	// arriving, without yet refusing requests already in flight.
+	ready.Store(false)
+	time.Sleep(5 * time.Second)
+
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(), 20*time.Second,
+	)
+	defer cancel()
+
+	log.Println("draining in-flight requests")
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("forced shutdown after deadline: %v", err)
+	} else {
+		log.Println("shutdown complete")
+	}
+}
+```
+
+Leyéndolo de arriba a abajo: `signal.NotifyContext` convierte `SIGTERM` (y, para pruebas locales, `Ctrl+C` como `SIGINT`) en un `context.Context` cancelable en lugar de dejar que el proceso muera de inmediato: `ctx.Done()` se cierra en el instante en que llega cualquiera de las dos señales. El servidor corre en una goroutine para que `main` quede libre para bloquearse en ese contexto. En el momento en que llega una señal, `ready.Store(false)` hace que `/readyz` empiece a fallar, de modo que la siguiente sonda de disponibilidad le dice a Kubernetes que deje de enrutar nuevas peticiones a este pod, pero el proceso aún no deja de servir, porque las peticiones ya enrutadas aquí tienen que completarse. El sleep de cinco segundos existe precisamente para cubrir el retardo de propagación entre que falla la sonda de disponibilidad y que cada kube-proxy y balanceador de carga del clúster quitan de verdad el endpoint de este pod. Solo después se ejecuta `srv.Shutdown(shutdownCtx)`: deja de aceptar conexiones nuevas y se bloquea hasta que termina cada petición en curso o expira el deadline de 20 segundos, lo que ocurra primero: una petición que siga corriendo pasado el deadline se corta, pero todo lo que terminó a tiempo recibió una respuesta real en lugar de una conexión cortada.
+
+Suma el peor caso: 5 segundos de sleep previo al drenaje más 20 segundos de deadline de apagado son 25 segundos, y por eso el `Deployment` de arriba fija `terminationGracePeriodSeconds: 30`: cómodamente más de lo que la lógica de apagado puede tardar, con un pequeño margen de sobra.
+
+<DeepDive title="Un hook preStop hace el mismo trabajo, una capa por fuera">En vez de (o además de) un sleep dentro del proceso, un hook `lifecycle.preStop` del contenedor que ejecute `sleep 5` logra el mismo efecto de puente desde fuera de la aplicación: Kubernetes ejecuta `preStop` hasta completarlo *antes* de enviar `SIGTERM` siquiera, así que el pod sigue sirviendo con normalidad durante la ventana de propagación de la disponibilidad sin que ningún código de la aplicación tenga que saberlo. Cualquiera de los dos enfoques funciona; lo importante es que algo tienda ese puente, porque sin ello una actualización progresiva puede perder un pequeño porcentaje de peticiones en casi cada despliegue.</DeepDive>
+
+<Warning title="Un periodo de gracia más corto que tu lógica de apagado es un SIGKILL silencioso">Si `terminationGracePeriodSeconds` se deja en su valor por defecto de 30 segundos pero el sleep de drenaje propio de la aplicación más el deadline de apagado pueden tardar 40, Kubernetes envía `SIGKILL` diez segundos antes de que el proceso hubiera terminado por su cuenta: lo mata en mitad de una petición, sin oportunidad de que `Shutdown` retorne ni de que corra ningún código de limpieza posterior. Es fácil pasarlo por alto en las pruebas, porque normalmente solo aparece con tráfico real y peticiones en curso genuinamente lentas, y se manifiesta como peticiones perdidas de forma intermitente durante los despliegues que parecen un bug no relacionado. Dimensiona siempre el periodo de gracia unos segundos por encima del verdadero peor caso de apagado, no del promedio.</Warning>
+
+<Axiom>Las réplicas hacen que una API esté disponible; el apagado ordenado hace invisible reemplazar una de ellas. Una flota de instancias sin estado y escaladas horizontalmente es tan fiable como la secuencia de apagado que ejecuta cada instancia individual cuando le toca ser reemplazada.</Axiom>
+
+---
+
+## Ejemplo del mundo real: un drenaje de nodo durante una actualización del clúster
+
+Un administrador del clúster ejecuta `kubectl drain node-7` para sacar un nodo de servicio con motivo de una actualización de versión de Kubernetes. Resulta que `node-7` está ejecutando uno de los tres pods de `myapi`. El comando drain pide a Kubernetes que desaloje ese pod; el `PodDisruptionBudget` con `minAvailable: 2` permite el desalojo, ya que las otras dos réplicas en nodos distintos siguen arriba todo el tiempo. El desalojo desencadena exactamente la misma secuencia que un despliegue progresivo: se dispara el manejador de `SIGTERM` del pod, `/readyz` empieza a fallar de inmediato, el Service deja de enrutarle tráfico nuevo en los siguientes segundos, y `srv.Shutdown` drena lo que ya estuviera en curso, todo holgadamente dentro del periodo de gracia de 30 segundos. El planificador coloca un pod de reemplazo en un nodo sano, su sonda de disponibilidad pasa en cuanto puede servir de verdad, y el tráfico vuelve a fluir hacia él. Desde fuera del clúster, un cliente que hace peticiones durante todo el drenaje no ve nada salvo, quizá, unos milisegundos de latencia extra en las peticiones que estaban en curso en `node-7` en el momento en que empezó el drenaje: sin errores, sin conexiones cortadas, porque cada pieza del mecanismo de arriba hizo exactamente el trabajo para el que fue construida.
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué comprobar la base de datos en una sonda de actividad parece lo responsable, y por qué en realidad es lo contrario?**
+Parece responsable porque una conexión rota a la base de datos genuinamente significa que la API no puede hacer su trabajo: ¿acaso el orquestador no debería saberlo? Pero la actividad responde una pregunta más estrecha: si este proceso concreto está atascado de verdad, en interbloqueo o de algún otro modo fuera de recuperación por cualquier cosa que no sea un reinicio. Una caída de la base de datos es recuperable en el momento en que la base de datos vuelve, y reiniciar el proceso no arregla nada: solo añade una tormenta de reinicios inútil encima de una caída que nunca fue culpa del proceso. Esa comprobación pertenece a `/readyz`, donde «no listo ahora mismo» es exactamente la respuesta correcta y no destructiva.
+
+**¿Qué se rompe en realidad si me salto el sleep de cinco segundos entre hacer fallar la disponibilidad y llamar a `srv.Shutdown`?**
+Nada se rompe en una demo, que es precisamente lo que hace que esto sea fácil de enviar roto: solo aparece con carga real del clúster. Que la sonda de disponibilidad falle y que cada balanceador de carga y kube-proxy del clúster quiten de verdad el endpoint de este pod son dos eventos distintos separados por un retardo de propagación que el propio proceso no puede ver. Sin el sleep, `Shutdown` puede empezar a cerrar el listener mientras aún llega tráfico, y esas peticiones que llegan tarde reciben errores de conexión en lugar del drenaje ordenado que toda la secuencia estaba construida para ofrecer.
+
+**¿Algo de esto aplica si no despliego en Kubernetes?**
+La mecánica de `SIGTERM`, `signal.NotifyContext` y `http.Server.Shutdown` es igual de relevante bajo `systemd`, Docker Compose o un simple `docker stop`: todos ellos envían una señal de terminación y luego una señal de kill tras cierto periodo de gracia, que es exactamente la forma alrededor de la cual está construida la secuencia de apagado de este capítulo. Lo específico de Kubernetes es la danza de la sonda de disponibilidad y el `PodDisruptionBudget`; sin un orquestador que enrute tráfico según un endpoint de disponibilidad, el proceso normalmente puede pasar directo al drenaje en cuanto decide dejar de aceptar conexiones nuevas.
+
+**¿Qué pasa con una petición que sigue corriendo cuando expira el deadline de apagado de 20 segundos?**
+`srv.Shutdown` deja de esperar y devuelve un error, y cualquier manejador que siga ejecutándose pasado ese punto ve su conexión cortada sin importar lo lejos que hubiera llegado: no hay crédito parcial por casi terminar. Es un compromiso deliberado, no un descuido: un deadline acotado es lo que impide que una sola petición lenta retrase indefinidamente todo el despliegue. La respuesta correcta es dimensionar el deadline con holgura por encima de la duración real del peor caso de un manejador, y tratar una petición que necesita habitualmente más que eso como un problema de diseño: trabajos en segundo plano y polling, no un manejador síncrono, suelen ser la solución real.
+
+---
+
+## Conclusiones clave
+
+- Varias réplicas compran disponibilidad y escala horizontal, pero solo si cada réplica es intercambiable: nada de estado por proceso del que pueda depender la siguiente petición de un cliente.
+- La actividad responde «reiniíciame si esto falla»; la disponibilidad responde «no me mandes tráfico todavía». Nunca dejes que una sonda de actividad dependa de un servicio externo.
+- Un `PodDisruptionBudget` protege el número de réplicas durante interrupciones voluntarias como drenajes de nodo y actualizaciones del clúster, no frente a pods que simplemente se caen.
+- `signal.NotifyContext` sobre `SIGTERM`, poner la disponibilidad en false, un sleep corto que puentea la propagación y luego `http.Server.Shutdown(ctx)` con un deadline acotado: esa es la secuencia de apagado completa y correcta.
+- Fija `terminationGracePeriodSeconds` cómodamente por encima del total del peor caso de esa secuencia: nunca igual a él, y nunca en el valor por defecto del framework sin comprobarlo.

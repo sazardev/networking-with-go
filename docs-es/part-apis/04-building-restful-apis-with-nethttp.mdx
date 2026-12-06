@@ -1,0 +1,392 @@
+---
+id: "[6.4.0]"
+title: "Construir APIs RESTful con net/http"
+---
+
+# Construir APIs RESTful con net/http
+
+La biblioteca estándar de Go es inusualmente capaz para construir APIs de producción sin un framework. Este capítulo reúne todo lo de los dos capítulos anteriores (enrutamiento limpio, parámetros de consulta, serialización JSON) en una API CRUD completa y funcional usando solo `net/http`. Sin router de terceros, sin framework: solo las herramientas que vienen con Go.
+
+---
+
+## El recurso: un almacén de tareas en memoria
+
+Vamos a construir una pequeña API de seguimiento de tareas. Las tareas viven en memoria, protegidas por un mutex, para que las peticiones concurrentes no generen condiciones de carrera:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type Task struct {
+	ID   int    `json:"id"`
+	Text string `json:"text"`
+	Done bool   `json:"done"`
+}
+
+type Store struct {
+	mu     sync.Mutex
+	nextID int
+	tasks  map[int]Task
+}
+
+// errNotFound is a sentinel: handlers test it with errors.Is instead of
+// guessing that any error from the store means "404".
+var errNotFound = errors.New("task not found")
+
+func NewStore() *Store {
+	return &Store{nextID: 1, tasks: make(map[int]Task)}
+}
+
+func (s *Store) Create(text string) Task {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := Task{ID: s.nextID, Text: text}
+	s.tasks[t.ID] = t
+	s.nextID++
+	return t
+}
+
+func (s *Store) List() []Task {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Task, 0, len(s.tasks))
+	for _, t := range s.tasks {
+		out = append(out, t)
+	}
+	return out
+}
+
+func (s *Store) Get(id int) (Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[id]
+	if !ok {
+		return Task{}, errNotFound
+	}
+	return t, nil
+}
+
+func (s *Store) Update(id int, done bool) (Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[id]
+	if !ok {
+		return Task{}, errNotFound
+	}
+	t.Done = done
+	s.tasks[id] = t
+	return t, nil
+}
+
+func (s *Store) Delete(id int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.tasks[id]; !ok {
+		return errNotFound
+	}
+	delete(s.tasks, id)
+	return nil
+}
+```
+
+---
+
+## Conectar los handlers
+
+Usando los patrones de método y comodín de `http.ServeMux` de Go 1.22+ del capítulo anterior, cada operación CRUD tiene su propia ruta acotada a un método:
+
+```go
+type API struct {
+	store *Store
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// The status line is already sent, so this can only be logged.
+		log.Printf("writeJSON: %v", err)
+	}
+}
+
+// fail writes a JSON error body. The message is for humans; clients should
+// branch on the status code, not on this string.
+func fail(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
+	// Never decode an unbounded body: one client could otherwise stream
+	// gigabytes into memory. 1 MiB is plenty for this API.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var body struct {
+		Text string `json:"text"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body.Text == "" {
+		fail(w, http.StatusBadRequest, "text is required")
+		return
+	}
+	task := a.store.Create(body.Text)
+	writeJSON(w, http.StatusCreated, task)
+}
+
+func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.store.List())
+}
+
+func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	task, err := a.store.Get(id)
+	switch {
+	case errors.Is(err, errNotFound):
+		fail(w, http.StatusNotFound, "task not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, task)
+	}
+}
+
+func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var body struct {
+		Done bool `json:"done"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		fail(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	task, err := a.store.Update(id, body.Done)
+	switch {
+	case errors.Is(err, errNotFound):
+		fail(w, http.StatusNotFound, "task not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, task)
+	}
+}
+
+func (a *API) deleteTask(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	switch err := a.store.Delete(id); {
+	case errors.Is(err, errNotFound):
+		fail(w, http.StatusNotFound, "task not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func main() {
+	api := &API{store: NewStore()}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /tasks", api.createTask)
+	mux.HandleFunc("GET /tasks", api.listTasks)
+	mux.HandleFunc("GET /tasks/{id}", api.getTask)
+	mux.HandleFunc("PATCH /tasks/{id}", api.updateTask)
+	mux.HandleFunc("DELETE /tasks/{id}", api.deleteTask)
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+<DeepDive title="Por qué un ListenAndServe desnudo es un bug de producción">`http.ListenAndServe` usa un `http.Server` con todos los timeout a cero, lo que significa ningún timeout en absoluto. Un cliente que abre una conexión y envía un byte por minuto puede retener un descriptor de archivo y una goroutine todo el tiempo que quiera; con suficientes clientes así, el servidor se queda sin ambos. `ReadHeaderTimeout` por sí solo mata el clásico ataque slowloris, y los otros tres acotan el resto de la vida de una petición: leer el body, escribir la respuesta y estar inactivo entre peticiones keep-alive. Los números de arriba son un punto de partida, no una ley: ajústalos a tu cliente legítimo más lento.</DeepDive>
+
+## Los códigos de estado son parte de la API
+
+Los handlers de arriba trazan una línea que reutilizarás en cada API que escribas: una petición malformada (parámetro de ruta inválido, JSON ilegible) es `400 Bad Request`; una petición bien formada para algo que no existe es `404 Not Found`; un fallo inesperado dentro de tu código es `500 Internal Server Error`; una creación exitosa es `201 Created`; un borrado exitoso sin nada más que decir es `204 No Content`.
+
+Ese último importa por una razón sutil: `DELETE` y `PUT` son idempotentes por diseño. Repetir la misma petición debería dejar al servidor en el mismo estado, y por eso un segundo `DELETE /tasks/1` que devuelve `404` es honesto y útil, mientras que un `POST /tasks` que crea un duplicado en silencio no lo es. Si quieres un borrado que siempre tenga éxito (una operación de «asegúrate de que ya no está»), devuelve `204` incluso cuando la fila ya faltaba, y documenta esa decisión. Lo que no deberías hacer es lo que hizo el primer borrador de estos handlers: colapsar todos los errores del almacén en `404`, lo que convierte un mutex bloqueado o una futura caída de la base de datos en una mentira sobre la URL del cliente.
+
+El error centinela es lo que hace posible la distinción. `errors.Is(err, errNotFound)` pregunta «¿es específicamente el error de no encontrado, posiblemente envuelto?» en lugar de «¿hay algún error?», así que los errores inesperados siguen apareciendo como `500` en vez de desaparecer en un `404` engañoso.
+
+**Petición:**
+
+```http
+POST /tasks HTTP/1.1
+Content-Type: application/json
+
+{"text": "Write chapter 4"}
+```
+
+**Respuesta:**
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"id":1,"text":"Write chapter 4","done":false}
+```
+
+---
+
+## Middleware: envolver handlers
+
+Las preocupaciones transversales (logging, recuperación de panics, medición de tiempos) pertenecen al middleware, no dispersas por cada handler. En `net/http`, un middleware no es más que una función que envuelve un `http.Handler` y devuelve otro:
+
+```go
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start))
+	})
+}
+
+func recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if err := recover(); err != nil {
+				log.Printf("panic recovered: %v", err)
+				http.Error(w, "internal server error",
+					http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Encadénalos alrededor del mux una sola vez, en el nivel superior:
+
+```go
+handler := loggingMiddleware(recoverMiddleware(mux))
+// then use handler as the http.Server's Handler field
+```
+
+Como cada middleware solo depende de `http.Handler`, puedes apilar tantos como necesites, en cualquier orden, sin tocar los handlers en sí.
+
+<DeepDive title="Por qué importa un middleware de recuperación de panics">Por defecto, un panic no manejado en la goroutine de una petición solo tumba esa goroutine: `net/http` ya recupera panics por petición para que el servidor entero no se caiga. Aun así vale la pena añadir un middleware de recuperación propio porque te permite registrar el panic con contexto y devolver un cuerpo de error JSON limpio en lugar de una conexión cerrada de golpe.</DeepDive>
+
+---
+
+## Apagado ordenado
+
+Los servicios en producción deberían dejar de aceptar conexiones nuevas y permitir que las peticiones en curso terminen antes de salir:
+
+```go
+// Needs "context", "os/signal" and "syscall" added to the imports.
+srv := &http.Server{
+	Addr:              ":8080",
+	Handler:           handler,
+	ReadHeaderTimeout: 5 * time.Second,
+	ReadTimeout:       15 * time.Second,
+	WriteTimeout:      15 * time.Second,
+	IdleTimeout:       60 * time.Second,
+}
+
+go func() {
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}()
+
+ctx, stop := signal.NotifyContext(
+	context.Background(), os.Interrupt, syscall.SIGTERM,
+)
+defer stop()
+<-ctx.Done()
+
+shutdownCtx, cancel := context.WithTimeout(
+	context.Background(), 10*time.Second,
+)
+defer cancel()
+if err := srv.Shutdown(shutdownCtx); err != nil {
+	log.Printf("graceful shutdown: %v", err)
+}
+```
+
+`Shutdown` deja de aceptar conexiones nuevas y espera a las peticiones en curso, que es exactamente lo que quieres en un despliegue: un cliente a mitad de subida puede terminar en lugar de ver la conexión desaparecer. El contexto de diez segundos es el límite superior: pasado ese tiempo, `Shutdown` devuelve un error y tú decides si salir de todas formas. Ignorar ese error, como hacía el borrador anterior, significa que una petición atascada puede colgar tu proceso para siempre sin registro de por qué.
+
+## Context: la vida de la propia petición
+
+Cada `*http.Request` lleva `r.Context()`, que se cancela en el momento en que el cliente se desconecta o el servidor se apaga. Pasarlo a cualquier cosa lenta (una llamada a la base de datos, una petición HTTP saliente, una publicación a una cola) es lo que hace que la cancelación se propague de verdad:
+
+```go
+upstream, err := http.NewRequestWithContext(
+	r.Context(), http.MethodGet, "https://api.example.com/rates", nil,
+)
+if err != nil {
+	fail(w, http.StatusInternalServerError, "bad upstream request")
+	return
+}
+resp, err := http.DefaultClient.Do(upstream)
+if err != nil {
+	// Includes context.Canceled when the client hung up first.
+	fail(w, http.StatusBadGateway, "upstream unavailable")
+	return
+}
+defer resp.Body.Close()
+```
+
+La misma regla aplica a la base de datos: `db.QueryRowContext(r.Context(), ...)` en lugar de `db.QueryRow(...)`. El almacén de este capítulo está en memoria, así que no tiene nada que cancelar, y por eso el código original puede permitirse ignorar el contexto. En el momento en que un handler habla con Postgres, Redis u otro servicio, usar `context.Background()` en lugar de `r.Context()` significa que el trabajo sigue corriendo después de que el usuario se rindió, y bajo carga así es como un pequeño timeout se convierte en un montón de consultas huérfanas.
+
+## Por qué quedarse con la biblioteca estándar
+
+Los frameworks como Gin y Fiber (que veremos a continuación) añaden comodidad: agrupación de rutas, binding integrado, ecosistemas de middleware más ricos. Pero `net/http` por sí solo es suficiente para la mayoría de los servicios, tiene cero dependencias que auditar o actualizar, y sus APIs son estables entre versiones de Go durante toda la vida de tu proyecto. Muchos equipos empiezan aquí y solo recurren a un framework cuando el boilerplate de enrutamiento o middleware se vuelve realmente doloroso.
+
+## Preguntas frecuentes
+
+**¿Por qué `Store` usa un `sync.Mutex` simple en lugar de un `sync.RWMutex` para un mapa que se lee mucho más de lo que se escribe?**
+Sería una optimización razonable para una lista de tareas con muchas lecturas, pero la complejidad extra no vale la pena en un ejemplo didáctico: un solo `Mutex` es más fácil de razonar e imposible de usar mal. Una vez que hayas perfilado un servicio real y descubierto que las lecturas concurrentes compiten de verdad por el lock, cambiar a un `RWMutex` es un cambio mecánico y de bajo riesgo.
+
+**¿Por qué llamar a `dec.DisallowUnknownFields()` en `createTask` pero no en `updateTask`?**
+`createTask` es el más estricto de los dos a propósito: es el punto de entrada donde un error tipográfico en el JSON del cliente (como `"txt"` en lugar de `"text"`) debería fallar ruidosamente en vez de crear en silencio una tarea con la descripción vacía. `updateTask` solo toca el flag `done`, así que el riesgo de un campo ignorado en silencio es menor, pero igual de razonable sería endurecerlo de la misma manera.
+
+**Mi handler devuelve un 404 para `GET /tasks/{id}` aunque la tarea existe: ¿qué suele estar mal?**
+Nueve de cada diez veces es un desajuste entre el ID numérico de la URL y el que está guardado en el mapa, a menudo porque `strconv.Atoi(r.PathValue("id"))` tuvo éxito pero parseó un valor que en realidad nunca se creó. Añade un log rápido del `id` parseado justo después de la llamada a `Atoi` y compáralo con `store.List()`: el bug casi siempre está antes del propio almacén.
+
+**¿Realmente necesito tanto un middleware de recuperación de panics como un apagado ordenado, si `net/http` ya recupera los panics por petición?**
+Sí, y resuelven problemas distintos. La recuperación por petición (integrada en `net/http` y reforzada por `recoverMiddleware`) evita que una sola petición mala tumbe el proceso entero; el apagado ordenado se asegura de que cuando *sí* detienes el proceso deliberadamente (un despliegue, un `SIGTERM` de tu orquestador), las peticiones en curso puedan terminar en lugar de cortarse a mitad de la respuesta.
+
+**¿Cómo se compara el enrutamiento de aquí con lo que me da Gin?**
+Los patrones de método y comodín en `http.ServeMux` (`"POST /tasks"`, `"GET /tasks/{id}"`) ya te dan la mayor parte de lo que proporciona una biblioteca de enrutamiento (coincidencia de método y parámetros de ruta), que es exactamente por qué este capítulo pudo construir una API CRUD completa sin ningún framework. Lo que Gin añade encima es comodidad: agrupación de rutas, binding y validación de JSON integrados, y un ecosistema de middleware más grande, no capacidades que falten fundamentalmente en la biblioteca estándar.
+
+A continuación veremos cómo Gin recorta ese boilerplate manteniendo los mismos principios REST.
+
+## Puntos clave
+
+- `net/http` más los patrones de método y comodín de `ServeMux` es suficiente para una API CRUD real; un framework compra comodidad, no capacidad.
+- Distingue `400`, `404`, `500`, `201` y `204` a propósito, y usa un error centinela con `errors.Is` para que los fallos inesperados no se disfracen de recursos inexistentes.
+- Limita siempre lo que un cliente puede enviar: `http.MaxBytesReader` antes de decodificar, y un decodificador con `DisallowUnknownFields` cuando la estrictez ayude.
+- Un `http.Server` de producción configura `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout` e `IdleTimeout`; un `ListenAndServe` desnudo no configura ninguno.
+- Propaga `r.Context()` a cada llamada lenta para que un cliente desconectado detenga el trabajo que inició.
+- El middleware es solo `func(http.Handler) http.Handler`, así que se compone en cualquier orden sin tocar tus handlers.
+- El apagado ordenado ante `SIGTERM` es lo que hace invisibles los despliegues: deja de aceptar, permite que las peticiones en curso terminen y luego sal.

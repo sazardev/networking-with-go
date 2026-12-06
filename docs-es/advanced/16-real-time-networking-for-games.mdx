@@ -1,0 +1,201 @@
+---
+id: "[4.16.0]"
+title: "Redes en tiempo real para juegos"
+---
+
+# Redes en tiempo real para juegos
+
+> "TCP es una carta certificada: entrega garantizada, orden garantizado y un acuse de recibo que lo demuestra. Un juego multijugador necesita más bien un walkie-talkie: di la posición del jugador *ahora*, y si esta actualización se pierde, no te molestes en reenviarla, porque para cuando llegue el jugador ya se movió otra vez."
+
+## Por qué la entrega fiable y ordenada es el valor por defecto equivocado
+
+Todo lo que sabes sobre las garantías de TCP se convierte en un lastre en un juego multijugador frenético. Si se descarta una actualización de posición, TCP lo detecta y la retransmite, pero para cuando llega la retransmisión hay tres actualizaciones de posición más nuevas encoladas detrás, todas esperando su turno porque TCP también garantiza el orden. El jugador ve el paquete retransmitido y obsoleto aplicado tarde, y luego una ráfaga de movimiento de puesta al día: exactamente el tartamudeo que los juegos competitivos no pueden tolerar.
+
+Los juegos en tiempo real prefieren, en cambio:
+
+- **Baja latencia antes que completitud.** Una actualización tardía suele ser peor que una perdida: el estado del juego avanza de todas formas.
+- **UDP como transporte base**, porque no impone orden ni retransmisión que no pediste.
+- **Fiabilidad selectiva**, superpuesta sobre UDP solo para los mensajes que de verdad la necesitan (por ejemplo, "el jugador disparó", no "el pie del jugador está en x=102.3").
+- **Una tasa de tick de simulación fija**, para que cliente y servidor coincidan en pasos de tiempo discretos en lugar de reaccionar a eventos de red en momentos arbitrarios.
+
+## Construir un canal de estado de juego sobre UDP en Go
+
+Las piezas siguientes esbozan el núcleo de un transporte multijugador en tiempo real: un servidor que ejecuta un tick de simulación a tasa fija y difunde el estado a los clientes conectados por UDP, con un número de secuencia para que los clientes descarten al llegar los paquetes obsoletos y desordenados en vez de confiar en que la red lo ordene todo.
+
+### El formato en el cable
+
+```go
+package main
+
+import (
+	"encoding/binary"
+	"math"
+)
+
+type PlayerState struct {
+	PlayerID uint32
+	Seq      uint32
+	X, Y     float32
+}
+
+// Encode packs a PlayerState into a fixed-size binary packet.
+// Fixed-size binary encoding keeps packets small and parsing allocation-free,
+// which matters when you're sending dozens of these per second per client.
+func (p PlayerState) Encode() []byte {
+	buf := make([]byte, 16)
+	binary.BigEndian.PutUint32(buf[0:4], p.PlayerID)
+	binary.BigEndian.PutUint32(buf[4:8], p.Seq)
+	binary.BigEndian.PutUint32(buf[8:12], math.Float32bits(p.X))
+	binary.BigEndian.PutUint32(buf[12:16], math.Float32bits(p.Y))
+	return buf
+}
+
+func DecodePlayerState(buf []byte) PlayerState {
+	return PlayerState{
+		PlayerID: binary.BigEndian.Uint32(buf[0:4]),
+		Seq:      binary.BigEndian.Uint32(buf[4:8]),
+		X:        math.Float32frombits(binary.BigEndian.Uint32(buf[8:12])),
+		Y:        math.Float32frombits(binary.BigEndian.Uint32(buf[12:16])),
+	}
+}
+```
+
+`math.Float32bits`/`math.Float32frombits` (biblioteca estándar) reinterpretan el patrón de bits de un `float32` como un `uint32` y viceversa, que es exactamente lo que hace falta para meter un float en un paquete binario de ancho fijo.
+
+### Un bucle de servidor con tick fijo
+
+```go
+package main
+
+import (
+	"net"
+	"sync"
+	"time"
+)
+
+type Server struct {
+	conn    *net.UDPConn
+	mu      sync.Mutex
+	clients map[string]*net.UDPAddr
+	seq     uint32
+}
+
+func NewServer(addr string) (*Server, error) {
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{conn: conn, clients: make(map[string]*net.UDPAddr)}, nil
+}
+
+// receiveLoop registers clients as soon as they send anything (a simple
+// "join" handshake) and could be extended to read client input packets.
+func (s *Server) receiveLoop() {
+	buf := make([]byte, 512)
+	for {
+		n, addr, err := s.conn.ReadFromUDP(buf)
+		if err != nil || n == 0 {
+			continue
+		}
+		s.mu.Lock()
+		s.clients[addr.String()] = addr
+		s.mu.Unlock()
+	}
+}
+
+// tickLoop runs the authoritative simulation at a fixed rate and broadcasts
+// state to every known client. 20 Hz is a common baseline tick rate.
+func (s *Server) tickLoop(
+	tickRate time.Duration, currentState func() []PlayerState,
+) {
+	ticker := time.NewTicker(tickRate)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		s.seq++
+		states := currentState()
+
+		s.mu.Lock()
+		targets := make([]*net.UDPAddr, 0, len(s.clients))
+		for _, addr := range s.clients {
+			targets = append(targets, addr)
+		}
+		s.mu.Unlock()
+
+		for _, state := range states {
+			state.Seq = s.seq
+			packet := state.Encode()
+			for _, addr := range targets {
+				s.conn.WriteToUDP(packet, addr)
+			}
+		}
+	}
+}
+```
+
+Ejecutar la difusión en un `time.Ticker` a tasa fija (digamos, 50ms para 20 actualizaciones por segundo) desacopla la tasa de envío por red de lo rápido que calcule la propia simulación: los clientes reciben un ritmo constante de actualizaciones independientemente de la variabilidad momentánea de la simulación.
+
+### Del lado del cliente: descartar paquetes obsoletos
+
+Como UDP no garantiza el orden, un cliente puede recibir un paquete más viejo después de uno más nuevo; el número de secuencia es lo que le permite detectar y descartar ese caso en vez de dibujar el mundo moviéndose hacia atrás:
+
+```go
+package main
+
+type ClientState struct {
+	lastSeq map[uint32]uint32 // playerID -> last applied sequence
+}
+
+// Apply returns false (and does nothing) if this update is older than
+// one already applied for the same player.
+func (c *ClientState) Apply(update PlayerState) bool {
+	if c.lastSeq == nil {
+		c.lastSeq = make(map[uint32]uint32)
+	}
+	if last, ok := c.lastSeq[update.PlayerID]; ok && update.Seq <= last {
+		return false
+	}
+	c.lastSeq[update.PlayerID] = update.Seq
+	// ... apply update.X, update.Y to the local game world ...
+	return true
+}
+```
+
+## Fiabilidad selectiva para eventos que importan
+
+Las actualizaciones de posición se pueden descartar sin problema porque el siguiente tick las sustituye. Algunos mensajes no admiten ese trato ("el jugador disparó", "el jugador recogió un objeto", "la partida terminó"), porque perder uno cambia el resultado de la partida, no solo su fluidez. El patrón estándar es un acuse de recibo ligero a nivel de aplicación solo para esos mensajes: etiquetarlos con un ID, reenviarlos si no llega un acuse dentro de un timeout corto, y dejar que el receptor deduplice por ID. Esto es exactamente la fiabilidad que TCP te da gratis, reimplementada a propósito en la capa de aplicación para que solo se aplique al puñado de mensajes que de verdad la necesitan, en lugar de a cada byte del cable.
+
+<DeepDive title="¿Por qué no usar QUIC directamente?">QUIC (implementado en bibliotecas Go reales y de producción como `quic-go`) te da streams multiplexados con orden independiente sobre UDP y cifrado incorporado, lo que resuelve el bloqueo de cabeza de línea entre streams no relacionados, un punto de dolor real de TCP. Es una elección legítima para transportes de juegos que quieren algunos streams fiables (chat, inventario) junto a otros no fiables (posición), sin escribir a mano la capa de fiabilidad por encima. No es universal en las redes de juegos sobre todo porque su sobrecarga por paquete y el coste de establecimiento de conexión pueden importar más que UDP puro a tasas de tick muy altas o en plataformas muy limitadas.</DeepDive>
+
+## Reducir el ancho de banda: compresión delta
+
+Enviar el estado completo de cada jugador en cada tick escala mal a medida que crece el número de jugadores. Una optimización habitual es la **compresión delta**: enviar solo los campos que cambiaron desde el último estado confirmado, en lugar de toda la estructura. Esto cambia CPU (rastrear qué cambió) por ancho de banda (enviar menos), que casi siempre es el intercambio correcto para un servidor que empuja actualizaciones a muchos clientes a la vez.
+
+## Preguntas frecuentes
+
+**Si UDP pierde paquetes y no garantiza el orden, ¿no es simplemente peor que TCP?**
+Es peor para algunas cosas y mejor para otras, y todo el capítulo depende de distinguirlas. Una actualización de posición descartada no importa porque el siguiente tick la sustituye: no hay valor en retransmitir una ubicación que el jugador ya abandonó. La insistencia de TCP en entregar ese paquete obsoleto en orden es exactamente lo que provoca el tartamudeo con el que abre este capítulo, así que para estado continuo, "no fiable pero actual" le gana a "fiable pero tardío".
+
+**¿Necesito construir mi propia capa de fiabilidad para cada mensaje?**
+No: solo para el pequeño conjunto de mensajes en los que perder uno realmente cambia la partida, como "el jugador disparó" o "la partida terminó". El patrón es etiquetarlos con un ID, reenviarlos tras un timeout si no vuelve un acuse, y deduplicar al llegar. Las actualizaciones de posición y rotación se saltan toda esa maquinaria, que es justo el objetivo de la fiabilidad selectiva.
+
+**Mi cliente dibuja a los jugadores moviéndose hacia atrás en el tiempo, ¿qué está pasando?**
+Es un síntoma clásico de aplicar los paquetes UDP en el orden en que llegan en lugar del orden en que se enviaron. La solución es exactamente lo que hace `ClientState.Apply` en este capítulo: comparar el `Seq` entrante con el último aplicado para ese jugador, y descartar en silencio lo que no sea más nuevo. Si te saltas esa comprobación, un paquete desordenado arrastrará la posición de un jugador hacia atrás durante un frame antes de que la siguiente actualización lo corrija.
+
+**¿Por qué 20 Hz en concreto para la tasa de tick de simulación?**
+20 Hz (un tick cada 50ms) es una base habitual porque equilibra ancho de banda y capacidad de respuesta: los títulos competitivos más rápidos suelen ir más alto, y los más pausados pueden permitirse menos. Lo que importa más que el número exacto es que el tick sea fijo y esté desacoplado de la variabilidad de la simulación, vía `time.Ticker`, para que los clientes reciban un ritmo constante en vez de ráfagas de actualizaciones cada vez que el servidor termina un frame.
+
+**¿Debería usar QUIC directamente en lugar de escribir todo esto a mano?**
+Es una opción legítima, y `quic-go` es herramienta Go real y de nivel producción para ello: QUIC te da streams multiplexados con garantías de orden por stream, así que podrías mantener el chat y el inventario fiables mientras dejas la posición como no fiable, sin escribir tú mismo la lógica de acuse y reenvío. El compromiso es la sobrecarga por paquete y el coste de establecimiento de conexión, y por eso UDP puro sigue ganando a tasas de tick muy altas o en plataformas limitadas.
+
+## Puntos clave
+
+- Los juegos en tiempo real prefieren la baja latencia y la frescura antes que la entrega garantizada y ordenada de TCP: UDP es el transporte base correcto.
+- Un número de secuencia por mensaje basta para que un cliente detecte y descarte actualizaciones obsoletas y desordenadas.
+- Una tasa de tick de simulación fija (impulsada por `time.Ticker`) desacopla la cadencia de envío por red de la variabilidad de la simulación.
+- Solo un pequeño subconjunto de mensajes (eventos que afectan a la partida, no estado continuo) necesita fiabilidad a nivel de aplicación sobre UDP.
+- QUIC (vía bibliotecas Go reales como `quic-go`) es una alternativa legítima cuando quieres algunos streams fiables y otros no fiables sin construir a mano la capa de fiabilidad.

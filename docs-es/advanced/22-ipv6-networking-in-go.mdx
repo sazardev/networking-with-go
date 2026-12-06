@@ -1,0 +1,184 @@
+---
+id: "[4.22.0]"
+title: "Redes IPv6 en Go"
+---
+
+# Redes IPv6 en Go
+
+> "El capítulo de direccionamiento IP en la Parte 1 explicó por qué existe IPv6: 340 sextillones de direcciones en lugar de 4 mil millones. Todos los ejemplos de Go desde entonces funcionaron sin más, ya les dieras una dirección IPv4 o IPv6, porque el paquete `net` se construyó con doble pila desde el primer día. Este capítulo vuelve explícito ese soporte: cómo Go parsea, marca y escucha específicamente en IPv6, y los pocos lugares donde de verdad no es solo IPv4 con números más largos."
+
+## Qué es realmente distinto para el código de aplicación
+
+Cada ejemplo a nivel de socket en este libro (`net.Dial`, `net.Listen`, `net.ListenUDP`) ha funcionado con direcciones IPv6 sin una sola línea de código específico de IPv6, porque el paquete `net` de Go trata IPv4 e IPv6 como familias de direcciones distintas detrás de la misma API, no como rutas de código diferentes entre las que tengas que elegir. `net.Dial("tcp", "[2001:db8::1]:443")` y `net.Dial("tcp", "93.184.216.34:443")` pasan por código idéntico en tu programa; la familia de direcciones la resuelve el string que pasas.
+
+Dicho eso, unas cuantas cosas sí necesitan manejo consciente de IPv6: parsear direcciones que contienen dos puntos (que chocan sintácticamente con los separadores de puerto), escuchar de forma que de verdad alcances ambas familias de direcciones, direcciones link-local que requieren especificar en qué interfaz de red están, y probar tu código contra IPv6 cuando casi todo el desarrollo local usa IPv4 por defecto.
+
+<Axiom>El paquete `net` de Go no tiene un "modo IPv6": tiene una sola API que resulta funcionar para ambas familias de direcciones, y esa es exactamente la razón por la que la mayoría del código anterior de este libro nunca tuvo que pensar en ello.</Axiom>
+
+## Parsear direcciones con `net/netip`
+
+Go 1.18 agregó `net/netip`, un tipo de dirección más pequeño, comparable y sin asignaciones, pensado para reemplazar a `net.IP` en código nuevo; vale la pena usarlo específicamente con IPv6, donde la ambigüedad del viejo `net.IP` entre una representación de 4 bytes y otra de 16 bytes de la misma dirección causa bugs reales.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/netip"
+)
+
+func main() {
+	addr, err := netip.ParseAddr("2001:db8::1")
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println("is IPv6:", addr.Is6())
+	fmt.Println("is IPv4:", addr.Is4())
+	fmt.Println("is loopback:", addr.IsLoopback())
+	fmt.Println("is link-local unicast:", addr.IsLinkLocalUnicast())
+
+	// AddrPort pairs an address with a port — the netip equivalent of
+	// the "[addr]:port" string this book has used since the IP/ports
+	// chapter, but structured instead of stringly-typed.
+	ap := netip.AddrPortFrom(addr, 443)
+	fmt.Println("addr:port:", ap.String())
+}
+```
+
+<DeepDive title="Por qué net/netip en lugar de net.IP para código nuevo">`net.IP` es un slice `[]byte` que puede medir 4 o 16 bytes y (este es el filo) una dirección IPv4 de 4 bytes y su equivalente de 16 bytes "IPv4-en-IPv6" (`::ffff:192.0.2.1`) pueden compararse como desiguales con `bytes.Equal` aunque representen la misma dirección, según la forma en que esté cada valor. `netip.Addr` es un tipo de valor pequeño y comparable (usable directamente como clave de mapa, a diferencia de un slice `[]byte`) que hace la distinción explícita mediante `Is4In6()` y `Unmap()`; no trata en silencio a `192.0.2.1` y `::ffff:192.0.2.1` como iguales, así que llama a `Unmap()` antes de comparar si quieres ese comportamiento.</DeepDive>
+
+<Warning title="Los corchetes son obligatorios en los strings host:port de IPv6">Una dirección IPv6 ya contiene dos puntos, que es exactamente el carácter que usan los strings `host:port` para separar el puerto. `net.Dial("tcp", "2001:db8::1:443")` falla con `too many colons in address`, porque `net.SplitHostPort` no puede saber dónde termina la dirección y dónde empieza el puerto. El arreglo es la notación de corchetes de los capítulos de URL y HTTP: `net.Dial("tcp", "[2001:db8::1]:443")`, o construir el string de forma segura con `net.JoinHostPort(host, port)` en lugar de concatenarlo a mano.</Warning>
+
+## Escuchar en doble pila
+
+`net.Listen("tcp", ":8080")`, la forma que se usa en toda la Parte 2, ya escucha en IPv4 e IPv6 en la mayoría de las plataformas, porque Go le pide al sistema operativo un socket IPv6 y se apoya en el soporte de doble pila del propio sistema (direcciones IPv6 mapeadas desde IPv4) para aceptar conexiones IPv4 en el mismo socket:
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	// ":8080" with no host resolves to the unspecified address for
+	// both families — on a dual-stack host this accepts both IPv4
+	// and IPv6 clients on one listener.
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		panic(err)
+	}
+	defer ln.Close()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		fmt.Println("connection from:", conn.RemoteAddr())
+		conn.Close()
+	}
+}
+```
+
+Fuerza una sola familia de direcciones explícitamente con `"tcp4"` o `"tcp6"` en lugar de `"tcp"` cuando el comportamiento de doble pila no sea lo que quieres; por ejemplo, un servicio que nunca debe aceptar tráfico IPv4 heredado.
+
+<Warning title="tcp6 es solo IPv6 en Go">`net.Listen("tcp6", ":8080")` es solo IPv6: Go pone `IPV6_V6ONLY=1` para cualquier red cuyo nombre termine en `6`, sin importar el valor por defecto de `net.ipv6.bindv6only` del host. El default del sistema operativo importa para sockets crudos o para otros lenguajes, no para el `tcp6` de Go. Si necesitas ambas familias, usa `"tcp"`; si necesitas rechazar IPv4, `"tcp6"` ya lo hace.</Warning>
+
+## Happy Eyeballs: conectar a hosts de doble pila sin el camino lento
+
+Un nombre de host que resuelve a una dirección IPv4 y una IPv6 crea un problema real para un cliente ingenuo: intenta IPv6 primero, y si el camino de red hacia él está roto (un caso común en el mundo real: IPv6 configurado pero no realmente enrutable), el cliente puede quedarse colgado muchos segundos antes de caer a IPv4. La RFC 8305 ("Happy Eyeballs v2") especifica competir ambas familias de direcciones con una pequeña ventaja inicial para la preferida; `net.Dialer` lo implementa automáticamente por ti, sin código extra, siempre que marques un nombre de host que resuelva a ambas familias:
+
+```go
+dialer := net.Dialer{
+	// FallbackDelay controls how long the dialer waits for an IPv6
+	// attempt before also starting a parallel IPv4 attempt — the
+	// "happy eyeballs" race. The zero value uses a sane default
+	// (300ms); a negative value disables the race and dials serially.
+	FallbackDelay: 300 * time.Millisecond,
+}
+conn, err := dialer.Dial("tcp", "example.com:443")
+```
+
+Es el mismo tipo `net.Dialer` de los capítulos de TCP y DNS: Happy Eyeballs no es una API aparte a la que adherirse, es lo que `Dial`/`DialContext` ya hace internamente en el momento en que un nombre de host resuelve a más de una familia de direcciones.
+
+<DeepDive title="Por qué esto importa más específicamente en IPv6">Los problemas de conectividad IPv4 suelen ser todo o nada: si IPv4 está roto, nada IPv4 funciona, y los usuarios lo notan de inmediato. La mala configuración de IPv6 a menudo es parcial: un host tiene una dirección IPv6 y una ruta que parecen válidas, pero el tráfico se pierde en silencio en algún punto aguas arriba. Sin Happy Eyeballs, ese modo de falla significa que cada nombre de host de doble pila tarda un timeout de conexión TCP completo (que puede ser de decenas de segundos) antes de caer a la dirección IPv4 que habría funcionado de inmediato; exactamente el estancamiento lento y visible para el usuario que el comportamiento de competencia existe para evitar.</DeepDive>
+
+## Direcciones link-local e IDs de zona
+
+Las direcciones link-local de IPv6 (`fe80::/10`) están limitadas a una sola interfaz de red por diseño: la misma dirección link-local puede existir legítimamente en todas las interfaces de una máquina a la vez, ya que solo tiene sentido en el enlace al que fue asignada. Por eso, una dirección link-local por sí sola es ambigua; Go (como todo stack consciente de IPv6) requiere un **ID de zona** que nombre la interfaz para desambiguarla, agregado después de un `%`:
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		panic(err)
+	}
+
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet.IP.To4() != nil {
+				continue
+			}
+			if !ipNet.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			fmt.Printf("%s%%%s\n", ipNet.IP, iface.Name)
+		}
+	}
+}
+```
+
+Conectar a una de esas direcciones requiere el ID de zona adjunto exactamente como se imprimió arriba: `net.Dial("tcp", "[fe80::1%eth0]:8080")`. Omitir la zona en una dirección link-local falla directamente o, peor, resuelve en silencio a la interfaz que el sistema operativo adivine; nunca confíes en la adivinanza.
+
+<Warning title="Los IDs de zona no sobreviven cuando se pasan a otro host">Un ID de zona como `%eth0` solo tiene sentido en la máquina que tiene una interfaz llamada `eth0`: enviar ese string a otra máquina, o incluso usarlo después de que la interfaz se renombre o se reemplace, lo vuelve inútil. Las direcciones link-local son para comunicación en el mismo enlace (un nodo hablando con su propio gateway por defecto, por ejemplo), no para nada que vayas a guardar en un archivo de configuración o pasar entre servicios.</Warning>
+
+## Probar IPv6 localmente
+
+Toda máquina tiene una dirección de loopback IPv6, `::1`, que funciona igual que `127.0.0.1` para pruebas locales, sin importar si la máquina tiene conectividad real a internet IPv6:
+
+```go
+ln, err := net.Listen("tcp", "[::1]:8080")
+```
+
+```go
+conn, err := net.Dial("tcp", "[::1]:8080")
+```
+
+Esta es la forma más rápida de ejercitar código específico de IPv6 (parseo, comportamiento de listener de doble pila, formateo de direcciones) sin depender de que tu ISP o proveedor de nube realmente soporte IPv6 de extremo a extremo.
+
+## Preguntas frecuentes
+
+**¿Necesito escribir rutas de código separadas para IPv4 e IPv6 en una aplicación de red en Go?**
+Casi nunca para código ordinario de cliente y servidor: `net.Dial`, `net.Listen` y `net.Resolver` manejan ambas familias de direcciones a través de la misma API, y el comportamiento Happy Eyeballs integrado de `net.Dialer` ya compite ambas cuando un nombre de host resuelve a más de una. Los lugares que sí necesitan conciencia explícita son el parseo de direcciones (notación de corchetes, `net/netip`) y las direcciones link-local, ambos cubiertos en este capítulo.
+
+**¿Por qué `net.Dial("tcp", "2001:db8::1:443")` falla con un error confuso en lugar de simplemente funcionar?**
+Porque una dirección IPv6 ya contiene dos puntos, que chocan con los dos puntos que usan los strings `host:port` para separar el puerto: Go no tiene forma de saber dónde termina la dirección y dónde empieza el puerto sin la notación de corchetes (`[2001:db8::1]:443`) que este libro usa desde los capítulos de URL y HTTP. `net.JoinHostPort` lo construye correctamente para ambas familias de direcciones, así que no tienes que tratar IPv6 como caso especial a mano.
+
+**¿Debería migrar código existente basado en `net.IP` a `net/netip`?**
+Para código nuevo, sí: `netip.Addr` es un tipo de valor pequeño y comparable que evita el bug específico donde una dirección IPv4 y su forma IPv4-en-IPv6 pueden compararse como desiguales siendo slices de bytes crudos aunque sean la misma dirección. El código existente de `net.IP` que funciona no necesita una reescritura urgente, pero `net/netip` (agregado en Go 1.18) es la dirección recomendada por la propia biblioteca estándar de cara al futuro.
+
+**Mi servidor solo escucha en `tcp6` pero los clientes IPv4 siguen conectándose, ¿por qué?**
+En Go no debería: `"tcp6"` pone `IPV6_V6ONLY=1`, así que el socket es solo IPv6 sin importar el default `net.ipv6.bindv6only` del host. Si los clientes IPv4 siguen conectándose, revisa que el listener realmente use `"tcp6"` y que no haya un proxy o un listener `"tcp"` de doble pila delante de él. El default del sistema operativo importa para sockets crudos y otros lenguajes, no para el `tcp6` de Go.
+
+## Conclusiones clave
+
+- El paquete `net` de Go maneja IPv4 e IPv6 a través de la misma API: la mayoría del código de aplicación necesita cero ramas específicas de IPv6.
+- La notación de corchetes (`[addr]:port`) o `net.JoinHostPort` es obligatoria para direcciones IPv6 en strings host:port, ya que los dos puntos crudos son ambiguos.
+- `net/netip` es el tipo de dirección moderno y comparable para código nuevo; expone `Is4In6()`/`Unmap()` para que la distinción IPv4-en-IPv6 sea explícita en lugar de una sorpresa de slice de bytes.
+- El comportamiento Happy Eyeballs de `net.Dialer` compite automáticamente los intentos IPv4 e IPv6 para hosts de doble pila: no hace falta código extra.
+- Las direcciones link-local requieren un ID de zona (`%eth0`) que nombre la interfaz, y ese ID de zona solo tiene sentido en la máquina que lo tiene.

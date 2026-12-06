@@ -1,0 +1,235 @@
+---
+id: "[4.14.0]"
+title: "Redes en malla y enrutamiento dinámico"
+---
+
+# Redes en malla y enrutamiento dinámico
+
+> "Un aeropuerto con modelo hub-and-spoke es elegante hasta que el hub cierra por el clima: entonces todos los vuelos quedan en tierra. Una malla se parece más a una cadena humana de cubetas en un incendio: nadie lleva el agua todo el trayecto, pero todos la van pasando, y la fila se reorganiza alrededor de quien se sale. Las redes en malla cambian un único punto de fallo por una responsabilidad compartida y adaptativa."
+
+## Qué convierte a una red en una malla
+
+En una red tradicional en estrella o jerárquica, el tráfico fluye por puntos centrales: un router, una estación base, un punto de acceso. En una **red en malla**, cada nodo puede tanto originar tráfico como retransmitir tráfico en nombre de otros, y no hay un nodo único cuya caída particione la red. De ahí se siguen directamente dos propiedades:
+
+- **Caminos redundantes.** Si un enlace o un nodo desaparece, el tráfico se redirige por los vecinos que sigan siendo alcanzables.
+- **Enrutamiento dinámico.** Como la topología puede cambiar (un nodo se mueve, un enlace se degrada, un dispositivo se une o se va), la red no puede depender de una tabla de enrutamiento fija. Los nodos tienen que descubrir continuamente a sus vecinos y recalcular las rutas.
+
+Es el mismo problema que resuelven los routers centrales de internet con protocolos como OSPF y BGP, solo que a menor escala y a menudo con enlaces mucho menos estables (piensa en redes móviles ad hoc, mallas de sensores IoT o Wi-Fi municipal en malla).
+
+## Vector de distancias frente a estado de enlaces, en breve
+
+Los protocolos de enrutamiento en malla reales (AODV, OLSR, B.A.T.M.A.N.) son variaciones de dos estrategias clásicas:
+
+- **Vector de distancias**: cada nodo les dice a sus vecinos «este es mi costo más conocido para alcanzar cada destino del que sé». Los vecinos usan eso para actualizar sus propias tablas (una relajación al estilo Bellman-Ford). Simple de implementar, puede tardar en converger tras un cambio de topología.
+- **Estado de enlaces**: cada nodo inunda toda la red con «estos son mis vecinos directos y los costos de los enlaces», y cada nodo calcula por su cuenta los caminos más cortos a partir del panorama completo (Dijkstra). Converge más rápido, cuesta más ancho de banda y memoria por nodo.
+
+Para una malla de tamaño moderado, un esquema de vector de distancias simplificado es directo de construir y una buena forma de interiorizar cómo se comportan estos protocolos, así que es lo que vamos a implementar.
+
+## Implementación en Go: un nodo de malla mínimo con vector de distancias
+
+Cada nodo anuncia periódicamente su tabla de enrutamiento por UDP a sus vecinos, y fusiona los anuncios entrantes con la regla estándar del vector de distancias: adopta una ruta si es más barata que la que ya tienes, o si viene del vecino por el que ya estás enrutando (así se propagan también los aumentos de costo, no solo las bajadas).
+
+### La tabla de enrutamiento
+
+```go
+package main
+
+import (
+	"sync"
+	"time"
+)
+
+type Route struct {
+	NextHop string
+	Cost    int
+	Updated time.Time
+}
+
+type RoutingTable struct {
+	mu     sync.Mutex
+	routes map[string]Route // destination -> best known route
+}
+
+func NewRoutingTable() *RoutingTable {
+	return &RoutingTable{routes: make(map[string]Route)}
+}
+
+// Update applies one advertised route and reports whether it changed anything.
+func (rt *RoutingTable) Update(dest, viaNeighbor string, advertisedCost int) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	newCost := advertisedCost + 1 // one more hop to reach the neighbor itself
+	current, exists := rt.routes[dest]
+
+	// Adopt the route if it's better, new, or a refresh from our current
+	// next hop (so a neighbor's own cost increases propagate to us too).
+	if !exists || newCost < current.Cost || current.NextHop == viaNeighbor {
+		sameNextHop := exists && current.NextHop == viaNeighbor
+		if sameNextHop && newCost == current.Cost {
+			rt.routes[dest] = Route{
+				NextHop: viaNeighbor,
+				Cost:    newCost,
+				Updated: time.Now(),
+			}
+			return false // refreshed, but no meaningful change
+		}
+		rt.routes[dest] = Route{
+			NextHop: viaNeighbor,
+			Cost:    newCost,
+			Updated: time.Now(),
+		}
+		return true
+	}
+	return false
+}
+
+func (rt *RoutingTable) Snapshot() map[string]Route {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make(map[string]Route, len(rt.routes))
+	for k, v := range rt.routes {
+		out[k] = v
+	}
+	return out
+}
+```
+
+### Anunciar por UDP
+
+Cada nodo difunde su tabla actual a los vecinos conocidos en un intervalo fijo. Usar UDP es deliberado: los enlaces de malla suelen tener pérdidas, y un anuncio perdido lo corrige el siguiente unos segundos después; pagar la sobrecarga de retransmisión y ordenamiento de TCP por un mensaje que será reemplazado en breve no compra nada.
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"time"
+)
+
+type Advertisement struct {
+	From   string
+	Routes map[string]int // destination -> this node's cost to reach it
+}
+
+func advertiseLoop(
+	nodeName string,
+	rt *RoutingTable,
+	neighbors []string,
+	interval time.Duration,
+) {
+	conn, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		fmt.Println("advertise listen error:", err)
+		return
+	}
+	defer conn.Close()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		snap := rt.Snapshot()
+		ad := Advertisement{
+			From:   nodeName,
+			Routes: map[string]int{nodeName: 0},
+		}
+		for dest, r := range snap {
+			ad.Routes[dest] = r.Cost
+		}
+
+		payload, err := json.Marshal(ad)
+		if err != nil {
+			continue
+		}
+		for _, neighbor := range neighbors {
+			addr, err := net.ResolveUDPAddr("udp", neighbor)
+			if err != nil {
+				continue
+			}
+			conn.WriteTo(payload, addr)
+		}
+	}
+}
+```
+
+### Recibir y reenviar
+
+El bucle de recepción fusiona los anuncios entrantes en la tabla local. Una ruta de reenvío real (retransmitir un paquete de datos de verdad, no un anuncio de enrutamiento) también necesita una comprobación de número de saltos o TTL para evitar bucles durante las breves ventanas en las que la tabla aún no ha convergido:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net"
+)
+
+func listenLoop(nodeName string, rt *RoutingTable, listenAddr string) error {
+	conn, err := net.ListenPacket("udp", listenAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 4096)
+	for {
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			continue
+		}
+
+		var ad Advertisement
+		if err := json.Unmarshal(buf[:n], &ad); err != nil {
+			continue
+		}
+		if ad.From == nodeName {
+			continue // ignore our own advertisement bounced back
+		}
+
+		for dest, cost := range ad.Routes {
+			if dest == nodeName {
+				continue // no need to route to ourselves
+			}
+			rt.Update(dest, from.String(), cost)
+		}
+	}
+}
+```
+
+<Warning title="La prevención de bucles necesita más que este esbozo">Este ejemplo simplificado omite el split-horizon y el manejo del límite de saltos, ambos necesarios para que los protocolos de vector de distancias reales eviten bucles de enrutamiento y el problema de «count-to-infinity» cuando una ruta desaparece. Las implementaciones de producción (como el split-horizon con poison reverse de RIP) los añaden explícitamente; no despliegues el esbozo de arriba sin modificarlo.</Warning>
+
+## Redes en malla reales en Go
+
+No necesitas construir el enrutamiento en malla desde cero para usarlo en producción; vale la pena conocer dos proyectos Go reales y ampliamente desplegados:
+
+- **Tailscale**, escrito en gran parte en Go, construye una VPN en malla sobre WireGuard, encargándose del descubrimiento de pares y de la traversía NAT para que cada dispositivo tenga un camino cifrado directo (o retransmitido, cuando hace falta) hacia cualquier otro.
+- **Yggdrasil Network**, también escrito en Go, implementa una malla independiente de los nombres y enrutable globalmente usando un esquema de enrutamiento distribuido basado en árbol de expansión, diseñado para escalar a cantidades de nodos del tamaño de internet sin coordinación central.
+
+Vale la pena leer ambos como código fuente una vez que los fundamentos de arriba te resulten sólidos: resuelven los mismos problemas de estilo vector de distancias que cubre este capítulo, a una escala y con un nivel de robustez a los que vale la pena aspirar.
+
+## Preguntas frecuentes
+
+**¿Por qué `RoutingTable.Update` adopta una ruta «del vecino por el que ya estamos enrutando» incluso cuando el nuevo costo es peor?**
+Esta es la parte que confunde a todo el mundo: parece que solo debería aceptar rutas mejores, pero los protocolos de vector de distancias también necesitan que las malas noticias se propaguen, no solo las buenas. Si un enlace se degrada y tu siguiente salto actual reporta un costo mayor, tienes que actualizarte también a ese costo mayor; de lo contrario, tu tabla sigue creyendo que una ruta que ya no existe sigue siendo la barata, que es exactamente como empieza el clásico problema de «count-to-infinity».
+
+**¿Por qué UDP en lugar de TCP para el bucle de anuncios, si TCP garantiza la entrega?**
+Porque esa garantía aquí es esfuerzo desperdiciado. Un anuncio de enrutamiento describe una foto de «mis costos ahora mismo», y el siguiente anuncio lo reemplaza unos segundos después de todos modos; pagar la maquinaria de retransmisión y ordenamiento de TCP para entregar de forma fiable un mensaje que está a punto de quedar obsoleto no compra nada. La naturaleza de UDP, con pérdidas pero barata, encaja de hecho con el diseño autocorregible del protocolo: un paquete perdido simplemente se corrige en el siguiente intervalo.
+
+**¿Es seguro ejecutar tal cual en producción el esbozo de vector de distancias de este capítulo?**
+No, y el recuadro de advertencia lo dice directamente: omite el split-horizon y el manejo del límite de saltos, que protocolos reales como RIP necesitan para evitar bucles de enrutamiento cuando una ruta desaparece. Esta implementación es deliberadamente un vehículo de aprendizaje para interiorizar cómo se comporta la convergencia del vector de distancias, no un router de malla desplegable; el código de producción necesita la maquinaria de prevención de bucles encima.
+
+**¿Por qué este capítulo elige vector de distancias en lugar de estado de enlaces para el ejemplo práctico?**
+Sobre todo porque es más simple de construir y de razonar a la escala de un ejercicio de aprendizaje: cada nodo solo necesita saber «costo al destino a través de este vecino», no la topología completa de la red. Los protocolos de estado de enlaces convergen más rápido y son lo que suelen preferir las mallas reales a escala de internet, pero requieren inundar toda la topología a cada nodo y ejecutar Dijkstra localmente, que es más maquinaria de la que necesita una primera implementación de enrutamiento en malla.
+
+**¿Cómo se relaciona esto con Tailscale o Yggdrasil? ¿Son solo versiones más grandes de este código?**
+Conceptualmente sí, en tanto resuelven el mismo problema central de descubrir vecinos y calcular rutas sobre una topología cambiante. Pero añaden capas enteras que este capítulo no toca: Tailscale monta una malla sobre WireGuard con traversía NAT y descubrimiento de pares, e Yggdrasil usa un esquema independiente de los nombres y basado en árbol de expansión, construido para escalar a redes del tamaño de internet sin coordinación central. Leer su código fuente una vez que los fundamentos del vector de distancias te resulten sólidos es el siguiente paso natural hacia el que apunta este capítulo.
+
+## Ideas clave
+
+- Las redes en malla cambian un punto central de fallo por caminos redundantes y rutas recalculadas continuamente.
+- El enrutamiento por vector de distancias (cada nodo contando a sus vecinos sus mejores costos conocidos) es simple de implementar y un buen vehículo de aprendizaje, aunque necesita maquinaria de prevención de bucles para uso en producción.
+- UDP es el transporte correcto para anuncios de enrutamiento periódicos: con pérdidas por diseño, pero autocorregible en el siguiente intervalo.
+- Tailscale e Yggdrasil son bases de código Go reales y de producción que resuelven exactamente este problema a escala.

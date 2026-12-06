@@ -1,0 +1,159 @@
+---
+id: "[5.3.0]"
+title: "Ataques de red comunes (DoS, MITM, spoofing, etc.)"
+---
+
+# Ataques de red comunes (DoS, MITM, spoofing, etc.)
+
+> "Un carterista, un estafador y una turba bloqueando la puerta quieren cosas distintas, pero todos aprovechan la misma calle abarrotada. Los ataques de red no son diferentes: el cable es la calle abarrotada."
+
+---
+
+## Guía de campo, no un manual de armas
+
+Este capítulo cataloga las categorías de ataque de las que escucharás hablar constantemente en el trabajo de redes y seguridad: denegación de servicio, man-in-the-middle y spoofing, además de algunos parientes cercanos. El objetivo es el reconocimiento y la defensa: entender cómo funciona mecánicamente cada ataque para que puedas detectar las condiciones que lo habilitan y cerrarlas, no una guía paso a paso para causar caídas en infraestructura que no es tuya.
+
+<Warning title="Solo para uso autorizado">Probar cualquiera de las técnicas descritas a continuación (inundar un servicio, interceptar tráfico, falsificar paquetes) solo es apropiado contra sistemas que te pertenecen o contra un objetivo cubierto explícitamente por una autorización firmada (un laboratorio, un CTF, una prueba de penetración con alcance definido). Hacer esto contra redes que no controlas es ilegal en la mayoría de las jurisdicciones y puede causar daños reales e imprevistos.</Warning>
+
+---
+
+## Denegación de servicio (DoS) y denegación de servicio distribuida (DDoS)
+
+El objetivo de un ataque DoS es simple: dejar un servicio no disponible para los usuarios legítimos, ya sea agotando un recurso del que depende o desbordando su capacidad.
+
+- **Ataques volumétricos:** inundan un objetivo con más tráfico del que su enlace o su infraestructura puede manejar; el equivalente en red a bloquear todas las líneas telefónicas a la vez.
+- **Ataques de protocolo:** abusan de la mecánica del propio protocolo. Un ejemplo clásico es una **inundación SYN** (SYN flood): el atacante envía muchos paquetes TCP SYN y nunca completa el handshake, agotando la tabla de conexiones a medio abrir del servidor.
+- **Ataques en la capa de aplicación:** apuntan a operaciones costosas a nivel de aplicación (por ejemplo, pedir repetidamente una página que dispara una consulta lenta a la base de datos), usando comparativamente poco ancho de banda para causar mucha carga.
+- Los ataques **distribuidos** (DDoS) reparten el tráfico entre muchos hosts de origen, a menudo una botnet, lo que hace más difícil bloquear la inundación con un simple filtrado por IP de origen.
+
+**Defensas:** limitación de tasa, timeouts de conexión, cookies SYN (gestionadas por la mayoría de las pila TCP de los sistemas operativos modernos), servicios de scrubbing upstream y, a nivel arquitectónico, diseñar los servicios para que una sola dependencia lenta no pueda agotar toda la capacidad de workers disponible (bulkheads, circuit breakers, timeouts sensatos en cada `net.Conn` y `http.Client`).
+
+---
+
+## Man-in-the-middle (MITM)
+
+Un ataque MITM coloca al atacante en la ruta entre dos partes que se comunican, capaz de leer y a menudo alterar el tráfico que ambos lados creen privado y directo.
+
+Habilitadores comunes:
+
+- **ARP spoofing** en una red local: el atacante envía respuestas ARP falsificadas para que el tráfico destinado al gateway o host real se encamine por la máquina del atacante.
+- **Puntos de acceso Wi-Fi falsos** que imitan el nombre de una red de confianza, para que las víctimas se conecten directamente a través del atacante.
+- **DNS spoofing/envenenamiento de caché**, que redirige a la víctima a un servidor controlado por el atacante que se hace pasar por el real (ver más abajo).
+- **Intentos de TLS stripping o downgrade**, donde un atacante intercepta una petición inicial sin cifrar e impide la actualización a HTTPS, manteniendo a la víctima en texto plano.
+
+**Defensas:** TLS con una validación de certificados adecuada (capítulos 5.11–5.12) cierra la puerta a leer o alterar el tráfico incluso si un atacante se sienta en la ruta; HSTS evita el downgrade de HTTPS a HTTP; las entradas ARP estáticas o la seguridad de puerto en los switches mitigan el ARP spoofing en segmentos sensibles.
+
+---
+
+## Spoofing
+
+Spoofing significa falsificar un campo identificador para que el tráfico parezca venir de un lugar (o de alguien) que no es.
+
+- **IP spoofing:** falsificar la dirección de origen en el header de un paquete. A menudo se usa para ocultar el verdadero origen de un ataque o como pieza para un DDoS de reflexión/amplificación.
+- **ARP spoofing:** cubierto arriba, falsificar la correspondencia entre una IP y una dirección MAC en un segmento local.
+- **DNS spoofing:** devolver una respuesta DNS falsificada para que un nombre de host resuelva a una IP controlada por el atacante en vez de la legítima.
+- **Spoofing al estilo email/caller-ID:** fuera de las redes puras, pero el mismo principio: falsificar un campo en el que un humano confía.
+
+**Defensas:** filtrado de entrada/salida en las fronteras de la red (rechazar paquetes cuya dirección de origen no podría originarse legítimamente desde ese enlace: BCP 38), DNSSEC para respuestas DNS autenticadas y, de nuevo, TLS, ya que un par falsificado sigue sin poder presentar un certificado válido para un dominio que no controla.
+
+---
+
+## Secuestro de sesión y ataques de repetición
+
+Una vez que dos partes están hablando, un atacante que obtiene un token de sesión válido o captura un mensaje válido a veces puede reutilizarlo:
+
+- **Secuestro de sesión (session hijacking):** robar o predecir un identificador de sesión (una cookie, un token) para hacerse pasar por un usuario ya autenticado.
+- **Ataques de repetición (replay attacks):** capturar un mensaje legítimo (como un handshake de autenticación) y reenviarlo más tarde para repetir su efecto.
+
+**Defensas:** tokens de vida corta, vincular la sesión a contexto adicional (IP, canal TLS), nonces o timestamps que hagan que un mensaje capturado sea inutilizable una segunda vez, y cifrado de transporte para que el token no pueda capturarse de entrada.
+
+---
+
+## Un pequeño patrón defensivo en Go
+
+La mayoría de estos ataques se mitigan de forma arquitectónica más que con un solo fragmento de código, pero un ejemplo simple y concreto es un limitador de tasa por cliente: una defensa directa tanto contra el DoS de capa de aplicación como contra el abuso tipo fuerza bruta:
+
+```go
+package main
+
+import (
+	"net"
+	"sync"
+	"time"
+)
+
+// limiter tracks a simple token count per client address, refilled
+// once per interval. It's a minimal illustration, not a production
+// rate limiter (consider golang.org/x/time/rate for real services).
+type limiter struct {
+	mu     sync.Mutex
+	tokens map[string]int
+	max    int
+}
+
+func newLimiter(max int) *limiter {
+	return &limiter{tokens: make(map[string]int), max: max}
+}
+
+func (l *limiter) allow(addr net.Addr) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	host, _, _ := net.SplitHostPort(addr.String())
+	if _, seen := l.tokens[host]; !seen {
+		l.tokens[host] = l.max
+	}
+	if l.tokens[host] <= 0 {
+		return false
+	}
+	l.tokens[host]--
+	return true
+}
+
+func (l *limiter) refill(host string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tokens[host] = l.max
+}
+
+func main() {
+	l := newLimiter(5)
+	go func() {
+		for range time.Tick(time.Second) {
+			l.mu.Lock()
+			hosts := make([]string, 0, len(l.tokens))
+			for host := range l.tokens {
+				hosts = append(hosts, host)
+			}
+			l.mu.Unlock()
+			for _, host := range hosts {
+				l.refill(host)
+			}
+		}
+	}()
+	_ = l // wire l.allow(conn.RemoteAddr()) into your Accept loop
+}
+```
+
+Los números concretos importan menos que el patrón: todo servicio que acepta conexiones debería tener una respuesta a "qué pasa si una fuente envía muchas más peticiones de las que enviaría un cliente normal".
+
+---
+
+## Preguntas frecuentes
+
+**Si nunca veo cookies SYN ni limitadores de tasa en mi propio código, ¿significa que mi servicio es vulnerable a DoS?**
+No necesariamente: las cookies SYN normalmente las gestiona el stack TCP del sistema operativo de forma transparente, no tu aplicación, así que ya te beneficias de esa defensa sin escribir una línea de código. Las protecciones de capa de aplicación, como la limitación de tasa y los timeouts sensatos, sí corren de tu cuenta y debes añadirlas explícitamente; un bucle de `net.Listen` sin tope de conexiones ni throttling por cliente es exactamente el hueco que el ejemplo de limitador de este capítulo pretende cerrar.
+
+**¿Por qué TLS sigue apareciendo como la defensa para MITM, spoofing y secuestro de sesión?**
+Porque los tres ataques dependen, en última instancia, de que el atacante pueda leer texto plano o hacerse pasar por una parte de forma convincente, y una conexión TLS bien validada niega ambas cosas: cifra el canal y exige que el par presente un certificado que no podría falsificar sin la clave privada. No es coincidencia: es por eso que los capítulos 5.11 y 5.12 dedican dos capítulos completos a TLS y a la PKI que hace funcionar su modelo de confianza.
+
+**¿Es el ARP spoofing algo de lo que deba preocuparme en la internet pública?**
+No: ARP solo opera en un segmento de red local, así que el ARP spoofing requiere que el atacante ya esté en la misma LAN o red Wi-Fi que la víctima. Es exactamente por eso que suele ir de la mano con puntos de acceso falsos en la sección MITM de arriba: el primer paso real del atacante es entrar en tu segmento local, y el ARP spoofing es lo que hace una vez que está ahí.
+
+**Quiero intentar construir una pequeña prueba de SYN flood o de límite de tasa: ¿dónde está el límite de lo "seguro para experimentar"?**
+Cualquier cosa de este capítulo está bien para construir y ejecutar contra una máquina de laboratorio, una VM local o un servicio que hayas levantado tú mismo específicamente para probar: el ejemplo del limitador de arriba está pensado para conectarse a tu propio bucle `Accept` y someterse a tu propio tráfico de prueba. La línea es la autorización: en el momento en que el objetivo es un sistema que no es tuyo y para el que no tienes permiso explícito de probar, el mismo código deja de ser un ejercicio de aprendizaje y se convierte en el ataque contra el que este capítulo te enseña a defenderte.
+
+---
+
+## Reconocer el patrón
+
+Fíjate en que casi todas las defensas anteriores se reducen a un pequeño conjunto de ideas repetidas a lo largo de este libro: autentica y cifra (TLS), valida lo que confías implícitamente (direcciones de origen, respuestas DNS) y acota lo que cualquier actor individual puede consumir (timeouts, límites de tasa, topes de conexión). El capítulo 5.4 te pone al otro lado de esta ecuación: usar Go para descubrir qué está expuesto en una red antes de que lo haga un atacante.

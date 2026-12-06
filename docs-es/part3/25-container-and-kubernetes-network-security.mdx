@@ -1,0 +1,100 @@
+---
+id: "[5.25.0]"
+title: "Seguridad de red en contenedores y Kubernetes"
+---
+
+# Seguridad de red en contenedores y Kubernetes
+
+> Los contenedores son como apartamentos que comparten la plomería y la instalación eléctrica de un mismo edificio: cada unidad se siente autónoma, pero un problema lo bastante grave en la infraestructura compartida de abajo puede afectar a todos los inquilinos a la vez. Entender exactamente dónde está esa frontera de infraestructura compartida es todo el juego en la seguridad de red de contenedores.
+
+---
+
+## Qué proporciona realmente el aislamiento de contenedores
+
+Los contenedores no son máquinas virtuales ligeras: son procesos normales sobre un kernel de host compartido, aislados entre sí mediante namespaces de Linux (vistas separadas de la pila de red, el árbol de procesos y el sistema de archivos) y límites de recursos impuestos por cgroups. Ese aislamiento es real y útil, pero es más débil que la frontera impuesta por hardware que proporciona un hipervisor entre máquinas virtuales: una vulnerabilidad del kernel lo suficientemente grave, o un contenedor ejecutándose con privilegios excesivos, puede potencialmente afectar al host o a contenedores hermanos de maneras que una frontera de VM bien configurada evitaría. Entender esta distinción da forma a gran parte de la práctica de seguridad de contenedores: ejecuta contenedores con el mínimo privilegio que la carga de trabajo realmente necesita, evita correr como root dentro del contenedor cuando sea posible y trata el kernel compartido como la verdadera frontera de confianza en lugar de la abstracción del contenedor.
+
+---
+
+## Fundamentos de redes en contenedores
+
+Por defecto, los runtimes de contenedores suelen crear una red bridge privada donde cada contenedor recibe una dirección IP interna y puede alcanzar a otros contenedores en el mismo host, con un mapeo de puertos explícito necesario para exponer un servicio más allá del host. Las redes de contenedores multi-host añaden una red overlay encima, tunelizando tráfico entre hosts para que los contenedores se alcancen de forma transparente sin importar en qué máquina física se programen; es el mismo problema fundamental que la especificación **Container Network Interface (CNI)** estandariza para Kubernetes, permitiendo que distintos plugins de red (cada uno con capacidades distintas de rendimiento, cifrado y políticas) implementen el mismo contrato de redes de pods.
+
+---
+
+## El modelo de redes de Kubernetes
+
+Kubernetes impone una regla de red específica e importante: cada pod recibe su propia dirección IP y, por defecto, cada pod puede alcanzar a cualquier otro pod del clúster entero sin traducción de direcciones de red; un modelo de red plano que simplifica enormemente el desarrollo de aplicaciones, pero significa que, sin controles adicionales, un pod comprometido en un namespace puede alcanzar libremente servicios de un namespace completamente ajeno.
+
+**Services** proporcionan una IP virtual estable y un nombre DNS delante de un conjunto cambiante de réplicas de pods, para que otras cargas de trabajo no necesiten rastrear las IPs individuales de los pods a medida que se crean y destruyen. Los recursos **Ingress** exponen rutas HTTP/HTTPS desde fuera del clúster hacia servicios internos, normalmente a través de un controlador que también gestiona la terminación TLS, en espíritu similar a los patrones de proxy inverso cubiertos en la Parte 2 de este libro.
+
+---
+
+## NetworkPolicies: la herramienta de segmentación de Kubernetes
+
+Como la red de pods por defecto es plana y permisiva, los recursos **NetworkPolicy** son la forma en que Kubernetes implementa a nivel de pod los principios de microsegmentación presentados antes en esta parte. Una NetworkPolicy selecciona un conjunto de pods (por etiqueta) y define exactamente qué otros pods, namespaces o rangos de IP pueden comunicarse con ellos, y en qué puertos.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-api
+  namespace: production
+spec:
+  podSelector:
+    matchLabels:
+      app: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: frontend
+      ports:
+        - protocol: TCP
+          port: 8080
+```
+
+Esta política permite que solo los pods etiquetados `app: frontend` alcancen los pods `api` en el puerto 8080, y deniega implícitamente cualquier otra conexión entrante a esos pods una vez que alguna NetworkPolicy los selecciona: un modelo de denegación por defecto que refleja la postura de "permitir explícitamente" recomendada para recursos cloud en el capítulo anterior.
+
+<Warning title="Sin NetworkPolicy no hay restricción">Un clúster sin ningún recurso NetworkPolicy definido no tiene segmentación de red pod a pod en absoluto, independientemente de los límites de namespace. Los namespaces organizan recursos lógicamente; no restringen el tráfico de red por sí mismos. Tratar la separación por namespaces como aislamiento de red es uno de los malentendidos de seguridad de Kubernetes más comunes y peligrosos.</Warning>
+
+---
+
+## Service mesh y mTLS
+
+Un service mesh (Istio, Linkerd y proyectos similares) inyecta un proxy sidecar ligero junto a cada contenedor de aplicación, interceptando de forma transparente todo el tráfico de red hacia y desde él. Esto permite imponer mutual TLS entre cada servicio del clúster automáticamente (cifrando y autenticando el tráfico pod a pod sin ningún cambio en el código de la aplicación), junto con políticas de tráfico granulares, reintentos y observabilidad que de otro modo tendrían que implementarse en cada aplicación por separado.
+
+---
+
+## Seguridad de la cadena de suministro y en runtime
+
+La seguridad de contenedores va más allá de la capa de red y llega a las propias imágenes: escanear imágenes en busca de dependencias vulnerables conocidas antes del despliegue, firmar imágenes criptográficamente para que un clúster pueda verificar que lo que está ejecutando proviene realmente de un pipeline de build de confianza (una práctica que se explora más a fondo en el capítulo de amenazas emergentes), y herramientas de seguridad en runtime (Falco es un ejemplo de código abierto ampliamente usado) que vigilan comportamiento anómalo de procesos o conexiones de red inesperadas desde un contenedor en ejecución, aplicando la misma filosofía de detección de comportamiento del capítulo de IDS/IPS directamente a cargas de trabajo en contenedores.
+
+---
+
+## Preguntas frecuentes
+
+**Si los contenedores no son realmente VMs ligeras, ¿eso significa que el aislamiento de contenedores es básicamente falso?**
+No, pero vale la pena respetarlo por lo que realmente es. Los namespaces y cgroups separan de verdad lo que un proceso puede ver y cuánto del host puede consumir, y esa frontera se sostiene en la gran mayoría de la operación diaria. La advertencia honesta es que se trata de una frontera de software impuesta por un kernel compartido y no de una frontera de hardware impuesta por un hipervisor, que es exactamente por lo que ejecutar como no-root y descartar privilegios innecesarios dentro del contenedor importa mucho más aquí que en una VM.
+
+**Tenemos namespaces separando nuestros equipos en Kubernetes; ¿eso no significa que sus pods no pueden alcanzarse entre sí?**
+Este es el malentendido más común que aborda este capítulo, y vale la pena repetirlo claramente: los namespaces son una frontera organizativa y de control de acceso, no una frontera de red. A menos que una NetworkPolicy restrinja explícitamente el tráfico, un pod en el namespace `billing` puede abrir una conexión a un pod en `payments` con la misma libertad con la que alcanza a su propio vecino. Si el objetivo es la segmentación, una NetworkPolicy tiene que hacer ese trabajo.
+
+**¿Es legal o ético ejecutar un escaneo de vulnerabilidades contra las imágenes de contenedor o el clúster de mi propia empresa?**
+Escanear imágenes y clústeres que posees o estás autorizado a probar (como parte de tu propio pipeline CI/CD, una revisión de seguridad interna sancionada o un programa de bug bounty que cubra explícitamente tu infraestructura) es exactamente el tipo de práctica defensiva que este capítulo fomenta. La línea que nunca hay que cruzar es escanear o sondear contenedores, registros o clústeres que pertenecen a otra persona sin su permiso por escrito; todo en esta parte del libro asume un uso exclusivamente autorizado y ético.
+
+**Apliqué una NetworkPolicy y mis pods todavía parecen hablar con todo; ¿qué se me pasó?**
+Revisa tres cosas en orden: si tu plugin CNI realmente aplica NetworkPolicy (algunos no lo hacen por defecto, ya que el recurso no es más que un objeto de API hasta que un plugin compatible lo implementa), si las etiquetas del `podSelector` en la política coinciden realmente con las etiquetas de tus pods, y si tienes o no una política de denegación por defecto. Recuerda que una NetworkPolicy es puramente aditiva, así que una política que permita tráfico frontend-a-api no hace nada para restringir un par de pods completamente ajenos que ninguna política menciona.
+
+**¿Cómo se relaciona el mTLS de un service mesh con el capítulo de TLS anterior en esta parte?**
+Es la misma idea criptográfica aplicada en otra capa de la pila. Donde un desarrollador de aplicaciones podría terminar TLS dentro de su propio código usando los patrones del capítulo de TLS/PKI, un sidecar de service mesh maneja el handshake, la rotación de certificados y el cifrado de forma transparente fuera de la aplicación por completo; lo cual es potente para la consistencia a lo largo de un clúster, pero también significa que el plano de control del mesh se convierte en un componente crítico para la confianza que merece protegerse con el mismo cuidado que cualquier autoridad certificadora.
+
+---
+
+## Resumen
+
+- El aislamiento de contenedores se apoya en un kernel de host compartido, que es una frontera más débil que el aislamiento de VMs basado en hipervisor; el mínimo privilegio dentro de los contenedores importa en consecuencia.
+- La red de pods por defecto de Kubernetes es plana y permisiva; se requieren recursos NetworkPolicy para imponer cualquier segmentación pod a pod que sea significativa.
+- Los límites de namespace organizan recursos pero no restringen el tráfico de red por sí solos.
+- Los service meshes automatizan mutual TLS y la política de tráfico en todo un clúster; el escaneo, la firma de imágenes y la monitorización en runtime extienden la seguridad más allá de la capa de red y hacia la cadena de suministro.

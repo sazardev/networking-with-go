@@ -1,0 +1,199 @@
+---
+id: "[6.16.0]"
+title: "Rendimiento, monitoreo y observabilidad de APIs"
+---
+
+# Rendimiento, monitoreo y observabilidad de APIs
+
+Una API corriendo en producción sin visibilidad de su propio comportamiento es una caja negra: te enteras de que algo va mal cuando un usuario se queja, no cuando empieza a pasar. La observabilidad cubre tres señales complementarias: logs estructurados (qué pasó), métricas (cuánto, con qué frecuencia, a qué velocidad) y trazas (el camino que recorrió una petición concreta por tu sistema). Este capítulo integra las tres en una API de Go usando herramientas estándar y ampliamente adoptadas.
+
+---
+
+## Logging estructurado con log/slog
+
+Desde Go 1.21, la biblioteca estándar incluye `log/slog` para hacer logging estructurado y con niveles; no necesitas ninguna dependencia de terceros para un logging de producción sólido:
+
+```go
+import "log/slog"
+
+logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+logger.Info("request handled",
+	"method", r.Method,
+	"path", r.URL.Path,
+	"status", status,
+	"duration_ms", time.Since(start).Milliseconds(),
+)
+```
+
+Esto emite una sola línea JSON por llamada:
+
+```json
+{
+  "time": "2026-07-14T10:00:00Z",
+  "level": "INFO",
+  "msg": "request handled",
+  "method": "GET",
+  "path": "/tasks/1",
+  "status": 200,
+  "duration_ms": 4
+}
+```
+
+Los logs JSON estructurados, con una línea por evento, son lo que permite a un sistema de agregación de logs (Loki, Elasticsearch, CloudWatch Logs Insights) filtrar y consultar por campo (`status >= 500` o `path = "/tasks/1"`) en lugar de hacer grep sobre líneas de texto libre.
+
+Envuelve esto en el mismo tipo de middleware que usaste en el capítulo 4, para que cada petición quede registrada de forma consistente sin tocar los handlers individuales:
+
+```go
+func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		logger.Info("request handled",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+	})
+}
+```
+
+(`statusRecorder` es un pequeño wrapper sobre `http.ResponseWriter` que captura el código de estado pasado a `WriteHeader`, ya que la interfaz estándar no lo expone después de los hechos.)
+
+---
+
+## Métricas con Prometheus
+
+`github.com/prometheus/client_golang` es el cliente estándar de Go para exponer métricas compatibles con Prometheus: contadores, gauges e histogramas que un scraper recolecta periódicamente por HTTP.
+
+```sh
+go get github.com/prometheus/client_golang/prometheus
+go get github.com/prometheus/client_golang/prometheus/promhttp
+```
+
+```go
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var requestDuration = promauto.NewHistogramVec(
+	prometheus.HistogramOpts{
+		Name:    "http_request_duration_seconds",
+		Help:    "HTTP request duration in seconds",
+		Buckets: prometheus.DefBuckets,
+	},
+	[]string{"method", "path", "status"},
+)
+
+func metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		requestDuration.WithLabelValues(
+			r.Method, r.URL.Path, strconv.Itoa(rec.status),
+		).Observe(time.Since(start).Seconds())
+	})
+}
+
+mux.Handle("/metrics", promhttp.Handler())
+```
+
+Prometheus (o cualquier scraper compatible) consulta `/metrics` a intervalos y almacena las series temporales, que herramientas como Grafana convierten después en dashboards y alertas; por ejemplo, alertar cuando el percentil 99 de `http_request_duration_seconds` cruza un umbral para una ruta dada.
+
+<DeepDive title="Histograma, no solo un promedio">Una latencia promedio simple esconde los valores atípicos: un servicio con respuestas de 5 ms en su mayoría y unos pocos rezagados de 5 segundos puede seguir reportando un promedio que parece saludable. Un histograma (como el de arriba) agrupa las observaciones en buckets para que puedas calcular percentiles (p50, p95, p99) después de los hechos, que es lo que realmente te dice qué tan malas son las peticiones más lentas, no solo la típica.</DeepDive>
+
+---
+
+## Trazabilidad distribuida con OpenTelemetry
+
+Cuando una petición se ramifica por varios servicios (tu API llama a una base de datos, a una caché y a un servicio downstream), los logs y las métricas por sí solos no pueden mostrarte dónde se fue realmente el tiempo en una petición lenta concreta. El tracing lo resuelve adjuntando un trace ID compartido a cada paso:
+
+```sh
+go get go.opentelemetry.io/otel
+go get go.opentelemetry.io/otel/sdk
+go get go.opentelemetry.io/otel/exporters/otlp/otlptracehttp
+```
+
+```go
+tracer := otel.Tracer("myapi")
+
+func getTask(w http.ResponseWriter, r *http.Request) {
+	ctx, span := tracer.Start(r.Context(), "getTask")
+	defer span.End()
+
+	// ctx joins this span when passed downstream.
+	_ = ctx
+	task, err := store.Get(id) // Store.Get, unchanged from Chapter 6.4/6.13
+	// ...
+}
+```
+
+Cada llamada a `tracer.Start` crea un span; los spans iniciados con un contexto derivado de un span padre (como `ctx` aquí) se anidan automáticamente debajo de él, así que un visor de trazas (Jaeger, Tempo o el producto APM de un proveedor) puede renderizar la petición completa como un waterfall: este handler, luego la consulta a la base de datos que hizo, cada uno con su propia duración.
+
+---
+
+## Endpoints de health y readiness
+
+Orquestadores como Kubernetes necesitan una forma barata y rápida de preguntar «¿esta instancia está bien para recibir tráfico?»: ese es el trabajo de endpoints de salud dedicados, mantenidos separados de la lógica de negocio:
+
+```go
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK) // process is alive
+})
+
+mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	if err := db.PingContext(r.Context()); err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+`/healthz` (liveness) solo debería fallar si el proceso en sí está roto sin remedio: una dependencia que falla no debería hacerlo fallar, o el orquestador reiniciará un proceso perfectamente sano por un problema que un reinicio no arreglará. `/readyz` (readiness) es donde van las comprobaciones de dependencias como un ping a la base de datos, ya que controla si el tráfico se enruta a esta instancia o no, no si se la mata.
+
+---
+
+## Profiling con net/http/pprof
+
+Para problemas de CPU o memoria que los logs y las métricas pueden señalar pero no explicar del todo, importar `net/http/pprof` por sus efectos secundarios conecta automáticamente un conjunto de endpoints de profiling:
+
+```go
+import _ "net/http/pprof"
+```
+
+```sh
+go tool pprof http://localhost:8080/debug/pprof/profile?seconds=30
+```
+
+<Warning title="Nunca expongas pprof públicamente">Los endpoints `/debug/pprof/` revelan la disposición interna de la memoria y se pueden usar para degradar el rendimiento (una petición de perfil de CPU de 30 segundos obliga al servidor a perfilarse durante toda esa ventana). Átalos a un puerto separado, solo interno, o ponlos detrás de autenticación: nunca los expongas en el mismo listener público que tu API.</Warning>
+
+---
+
+## Ejemplo real: un endpoint lento, diagnosticado
+
+Salta una alerta de `p99_latency` para `/orders`. Las métricas muestran la cola del histograma disparada. La traza de una de las peticiones lentas muestra 4 ms en el handler, pero 800 ms en un único span downstream etiquetado como `db.query: orders_by_user`. Eso basta para saber exactamente dónde mirar después (muy probablemente, un índice faltante) sin adivinar solo a partir de los logs.
+
+## Preguntas frecuentes
+
+**¿No basta con un simple promedio de latencia para saber si mi API va lenta?**
+En realidad no, y es una trampa común: un servicio con respuestas de 5 ms en su mayoría y un puñado de rezagados de 5 segundos puede seguir reportando un promedio que parece perfectamente sano. Es exactamente por eso que la sección de Prometheus recurre a un histograma: agrupar las observaciones en buckets te permite calcular p50, p95 y p99 después de los hechos, que es lo que te dice qué tan malas son realmente las peticiones más lentas, no solo la típica.
+
+**¿Por qué `/healthz` y `/readyz` tienen que ser dos endpoints separados en vez de una sola comprobación de salud combinada?**
+Porque responden a preguntas distintas del orquestador, y mezclarlas causa caídas reales. `/healthz` solo debería fallar si el proceso en sí está roto sin posibilidad de recuperación: si un ping a la base de datos que falla también lo tumba, Kubernetes reiniciará un proceso perfectamente sano por un problema que un reinicio no puede arreglar. `/readyz` es donde van las comprobaciones de dependencias como `db.PingContext`, ya que solo controla si el tráfico se enruta a esta instancia, no si se la mata.
+
+**Si `net/http/pprof` es solo un import de la biblioteca estándar, ¿es seguro dejarlo conectado en el mismo puerto que el resto de la API en producción?**
+No: esto se señala directamente como una advertencia seria en el capítulo, no como una preferencia estilística. Los endpoints `/debug/pprof/` exponen la disposición interna de la memoria y se pueden usar para degradar el servicio, ya que incluso una petición legítima de perfil de CPU de 30 segundos obliga al servidor a perfilarse durante toda esa ventana. Átalos a un puerto separado, solo interno, o ponlos detrás de autenticación, y nunca dejes que compartan un listener con el tráfico público.
+
+**Con logs, métricas y trazas en juego, ¿cómo sé cuál revisar primero cuando algo va mal?**
+El ejemplo final del capítulo recorre exactamente este orden: una alerta de `p99_latency` (métricas) te dice que algo va lento, una traza te muestra dónde se fue realmente el tiempo (un span downstream concreto, en ese ejemplo una consulta lenta a `orders_by_user`) y solo entonces miras los logs de la petición específica si necesitas más detalle. Las métricas te dicen que algo va mal, las trazas te dicen dónde, y los logs rellenan los detalles una vez que sabes dónde mirar.
+
+**¿Necesito tracing con OpenTelemetry incluso para una API pequeña que solo habla con una base de datos?**
+Probablemente no el primer día: el tracing se gana su lugar cuando una petición se ramifica por varios servicios o saltos, donde los logs y las métricas por sí solos no pueden mostrar dónde se fue el tiempo en una petición lenta concreta. Para una API de un solo servicio que habla con una sola base de datos, los logs estructurados más un histograma de latencia normalmente responden «qué va lento» sin problema; añade tracing cuando el grafo de llamadas crezca lo suficiente como para necesitarlo.
+
+Los logs, las métricas y las trazas responden cada uno a una pregunta distinta (los logs el *qué*, las métricas el *cuánto*, las trazas el *dónde*) y juntos convierten «la API se siente lenta» en un hallazgo concreto y accionable. A continuación veremos qué hace falta para ejecutar de verdad esta API en producción: despliegue y escalado.

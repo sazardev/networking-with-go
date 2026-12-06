@@ -1,0 +1,157 @@
+---
+id: "[4.3.0]"
+title: "MQTT, AMQP y protocolos de mensajería para IoT"
+---
+
+# MQTT, AMQP y protocolos de mensajería para IoT
+
+> "Una emisora de radio no sabe ni le importa quién está escuchando. Simplemente emite en una frecuencia, y cualquiera que tenga un receptor sintonizado en esa frecuencia la oye. Compáralo con una oficina de correos, que necesita una dirección concreta, clasifica el correo en casillas concretas y garantiza que una carta concreta llegue a un destinatario concreto. Ambos mueven información de un lugar a muchos, pero resuelven problemas muy distintos. MQTT es la emisora de radio. AMQP es la oficina de correos."
+
+Todo lo que has construido en este libro hasta ahora ha sido punto a punto: un cliente habla con un servidor, recibe una respuesta y listo. Los protocolos de mensajería existen para una forma distinta de problema -- un emisor, muchos posibles receptores, y ninguno de ellos necesita estar en línea al mismo tiempo que el emisor. Ese desacoplamiento es exactamente lo que necesita un sensor alimentado por batería en un almacén: no debería tener que saber ni importarle cuál de tus doce servicios de backend quiere su lectura de temperatura.
+
+## El modelo publicación/suscripción
+
+Tanto MQTT como AMQP giran en torno a un broker situado entre publicadores y suscriptores. Un publicador envía un mensaje etiquetado con un topic (MQTT) o enrutado a través de un exchange (AMQP); el broker decide quién lo recibe según las suscripciones, no según ninguna dirección que haya especificado el publicador. Ninguno de los dos lados necesita saber que el otro existe.
+
+## MQTT: pensado para dispositivos con recursos limitados
+
+MQTT (Message Queuing Telemetry Transport) se diseñó en 1999 para monitorizar oleoductos a través de enlaces de satélite poco fiables y de bajo ancho de banda, y esa herencia sigue notándose: el header fijo de un paquete MQTT puede ser tan pequeño como dos bytes. Es la opción por defecto para IoT porque asume muy poco del dispositivo que lo envía -- poca memoria, poca CPU, un enlace poco fiable.
+
+Mecánicas clave que conviene conocer antes de escribir código:
+
+- **Topics** son cadenas jerárquicas como `sensors/warehouse-3/temperature`, y los suscriptores pueden usar comodines (`+` para un nivel, `#` para todo lo que haya por debajo de un punto) para recibir categorías enteras de mensajes.
+- **QoS (Quality of Service)** tiene tres niveles: 0 (dispara y olvida, sin acuse de recibo), 1 (al menos una vez, puede duplicar) y 2 (exactamente una vez, a costa de viajes de ida y vuelta adicionales). Elegir QoS es elegir qué modo de fallo puedes tolerar.
+- **Mensajes retenidos** permiten que el broker recuerde el último mensaje de un topic y lo entregue de inmediato a cualquier suscriptor nuevo -- útil para que un dashboard que acaba de conectarse no tenga que esperar a la siguiente lectura del sensor para conocer el estado actual.
+- **Last Will and Testament (LWT)** es un mensaje que el broker envía en nombre de un dispositivo si ese dispositivo se desconecta de forma abrupta -- lo más parecido que tiene MQTT a una señal incorporada de "me quedé sin conexión inesperadamente".
+
+## AMQP: pensado para garantías de mensajería empresarial
+
+AMQP (Advanced Message Queuing Protocol) apunta a un problema distinto: entrega fiable entre sistemas de backend que necesitan una lógica de enrutamiento más rica que una cadena de topic. En lugar de publicar directamente en un topic, un publicador envía a un **exchange**, que enruta el mensaje a una o más **colas** según los **bindings** (reglas que pueden coincidir por routing key exacta, por patrón o por los headers del mensaje). Los consumidores leen de las colas, y el broker (habitualmente RabbitMQ) puede conservar los mensajes de forma duradera en disco hasta que un consumidor los confirme, incluso entre reinicios del broker.
+
+Donde MQTT optimiza para "muchos dispositivos baratos, enrutamiento simple, sobrecarga mínima", AMQP optimiza para "menos servicios, más pesados, que necesitan garantías transaccionales y enrutamiento flexible". Una canalización de procesamiento de pagos encaja más naturalmente con AMQP; una flota de diez mil sensores de temperatura encaja más naturalmente con MQTT.
+
+## Implementación en Go: MQTT
+
+El cliente de Go estándar de facto es [eclipse/paho.mqtt.golang](https://github.com/eclipse/paho.mqtt.golang). Conectar, suscribirse y publicar:
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+)
+
+func main() {
+	opts := mqtt.NewClientOptions().
+		AddBroker("tcp://localhost:1883").
+		SetClientID("warehouse-sensor-01")
+
+	client := mqtt.NewClient(opts)
+	if token := client.Connect(); token.Wait() && token.Error() != nil {
+		panic(token.Error())
+	}
+	defer client.Disconnect(250)
+
+	handler := func(c mqtt.Client, msg mqtt.Message) {
+		fmt.Printf("[%s] %s\n", msg.Topic(), string(msg.Payload()))
+	}
+
+	client.Subscribe("sensors/warehouse-3/#", 1, handler)
+
+	for {
+		payload := fmt.Sprintf(`{"celsius": %.1f}`, 21.5)
+		client.Publish("sensors/warehouse-3/temperature", 0, false, payload)
+		time.Sleep(5 * time.Second)
+	}
+}
+```
+
+Aquí importan dos detalles: el segundo argumento de `Subscribe` es el nivel de QoS de esa suscripción, y el tercer argumento de `Publish` es el flag de retención -- ponerlo a `true` haría que este fuera el valor que ven de inmediato los suscriptores nuevos al conectarse, sin esperar al siguiente tick.
+
+## Implementación en Go: AMQP
+
+Para AMQP, el cliente de Go mantenido es `github.com/rabbitmq/amqp091-go`. Declarar una cola y publicar un mensaje duradero:
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+func main() {
+	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ch.Close()
+
+	q, err := ch.QueueDeclare("orders", true, false, false, false, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	err = ch.PublishWithContext(
+		context.Background(), "", q.Name, false, false,
+		amqp.Publishing{
+			ContentType:  "application/json",
+			DeliveryMode: amqp.Persistent,
+			Body:         []byte(`{"order_id": 1042}`),
+		},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+`amqp.Persistent` le dice al broker que escriba el mensaje en disco para que sobreviva a un reinicio -- el tipo de garantía de durabilidad que los niveles de QoS de MQTT ni siquiera intentan ofrecer, porque MQTT asume que el propio broker puede estar tan limitado de recursos como los dispositivos que hablan con él.
+
+<DeepDive title="Cómo elegir entre ellos">Pregúntate qué habla con qué. Miles de dispositivos baratos, a menudo desconectados y alimentados por batería, publicando payloads de telemetría pequeños: MQTT. Un puñado de servicios de backend que necesitan entrega garantizada, enrutamiento complejo y semántica transaccional: AMQP. Muchas arquitecturas IoT reales usan ambos -- MQTT en el borde, con un puente que traduce a AMQP (o Kafka) una vez que los mensajes llegan al centro de datos.</DeepDive>
+
+<Warning title="QoS no es un interruptor mágico de fiabilidad">MQTT QoS 2 garantiza la entrega exactamente una vez del mensaje entre cliente y broker, no el procesamiento exactamente una vez por parte de tu aplicación. Si tu handler de suscriptor no es idempotente, un mensaje reentregado tras una reconexión puede seguir causando un efecto secundario duplicado.</Warning>
+
+## Brokers que realmente vas a ejecutar
+
+MQTT necesita un broker que enrute mensajes entre publicadores y suscriptores -- Mosquitto y EMQX son las dos opciones más habituales, y ambas son fáciles de ejecutar en un contenedor para desarrollo local. El broker de AMQP más desplegado es RabbitMQ, que además está escrito en Erlang, elegido específicamente por su fortaleza gestionando grandes cantidades de procesos concurrentes y ligeros -- el mismo tipo de problema que resuelven las goroutines de Go, aplicado al enrutamiento de mensajes en lugar de a la lógica de aplicación. Ninguno de los dos brokers requiere que escribas código Go para operarlos; tus programas Go son puramente clientes que se conectan a infraestructura que ya existe.
+
+## Fiabilidad de conexión en la práctica
+
+Ambas librerías cliente mostradas arriba gestionan la reconexión, pero los detalles importan especialmente en IoT: un sensor en un enlace celular poco fiable se desconectará a menudo, y `ClientOptions` de `paho.mqtt.golang` expone `SetAutoReconnect` y `SetConnectRetry` precisamente porque las conexiones caídas son lo normal, no la excepción, en esta clase de dispositivos. Diseñar la estructura de topics y las elecciones de QoS en torno a "este dispositivo se reconectará con frecuencia" en lugar de "este dispositivo permanece conectado" es la diferencia entre un sistema IoT que se degrada con elegancia y uno que pierde datos en silencio durante los tropiezos normales de la red.
+
+## Preguntas frecuentes
+
+**¿Tengo que elegir MQTT o AMQP para todo mi sistema?**
+No necesariamente -- como señala el DeepDive sobre cómo elegir entre ellos, muchas arquitecturas IoT reales usan ambos a la vez: MQTT en el borde, donde los dispositivos son baratos y a menudo están desconectados, con un puente que traduce a AMQP (o Kafka) una vez que los mensajes llegan al centro de datos. Trata la elección como algo por salto, no para todo el sistema -- pregúntate qué habla con qué en cada etapa.
+
+**Si pongo MQTT QoS a 2, ¿puedo dejar de preocuparme por el procesamiento duplicado en mi suscriptor?**
+No, y ese es exactamente el problema que señala el cuadro de Warning de este capítulo. QoS 2 garantiza la entrega exactamente una vez del mensaje entre el cliente y el broker, no el procesamiento exactamente una vez de tu lado -- un mensaje reentregado tras una reconexión todavía puede disparar tu handler dos veces, así que tu lógica de suscriptor sigue necesitando ser idempotente elijas el nivel de QoS que elijas.
+
+**¿Por qué MQTT se molesta en tener un header fijo de dos bytes cuando AMQP tiene toda esa maquinaria de enrutamiento?**
+Porque se construyeron para resolver problemas distintos, exactamente como sugiere la analogía de la emisora de radio frente a la oficina de correos con la que abre este capítulo. MQTT se diseñó en 1999 para monitorizar oleoductos a través de enlaces de satélite poco fiables, así que cada byte en el cable era un coste real; AMQP apunta a sistemas de backend que necesitan garantías transaccionales y un enrutamiento rico a través de exchanges y bindings, donde unos pocos bytes extra de sobrecarga son un intercambio justo por esa flexibilidad.
+
+**Mi sensor no deja de desconectarse -- ¿es un bug de mi código Go?**
+Probablemente no. El punto final de este capítulo es que las desconexiones frecuentes son lo normal en dispositivos IoT sobre enlaces celulares u otros enlaces poco fiables, no una excepción que haya que sortear al diseñar. Apóyate en las opciones `SetAutoReconnect` y `SetConnectRetry` de `paho.mqtt.golang`, y asegúrate de que la estructura de topics y las elecciones de QoS asumen que la reconexión ocurrirá a menudo en lugar de tratarla como un fallo raro.
+
+**¿Tengo que escribir yo mismo un broker para usar cualquiera de los dos protocolos desde Go?**
+No -- tus programas Go son clientes, no infraestructura. Para MQTT apuntas `paho.mqtt.golang` a un broker que ya está en marcha, como Mosquitto o EMQX; para AMQP te conectas a RabbitMQ con `amqp091-go`. Ambos brokers son fáciles de ejecutar en un contenedor para desarrollo local, y ninguno requiere que implementes en Go lógica alguna del lado del broker.
+
+## Puntos clave
+
+- MQTT y AMQP desacoplan por igual a publicadores y suscriptores mediante un broker, pero optimizan para problemas distintos: muchos dispositivos baratos y a menudo desconectados frente a menos servicios que necesitan garantías transaccionales.
+- La jerarquía de topics de MQTT, sus niveles de QoS, los mensajes retenidos y el Last Will and Testament están pensados para enlaces limitados y poco fiables.
+- AMQP enruta a través de exchanges y bindings hacia colas, y brokers como RabbitMQ pueden persistir mensajes de forma duradera entre reinicios.
+- QoS 2 garantiza la entrega exactamente una vez al broker, no el procesamiento exactamente una vez -- los handlers de suscriptor siguen necesitando ser idempotentes.
+- Las reconexiones frecuentes son lo normal en los dispositivos IoT, no una excepción; diseña la estructura de topics y tus elecciones de QoS en torno a esa realidad.

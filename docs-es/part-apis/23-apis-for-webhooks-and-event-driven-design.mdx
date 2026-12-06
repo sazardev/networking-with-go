@@ -1,0 +1,164 @@
+---
+id: "[6.23.0]"
+title: "APIs para webhooks y diseño orientado a eventos"
+---
+
+# APIs para webhooks y diseño orientado a eventos
+
+Gran parte de este libro hasta ahora ha tratado de APIs en las que el cliente pregunta y el servidor responde. Un webhook le da la vuelta a eso: el servidor llama al cliente, sin que este lo haya pedido, cuando ocurre algo. Stripe le dice a tu servidor que un pago se completó; GitHub le dice a tu servidor que se abrió un pull request; tu propio sistema podría decirle al servidor de un socio que un pedido se envió. Los webhooks son la forma en que los servicios se notifican eventos entre sí en lugar de hacer que todos consulten si hay cambios, y traen consigo un conjunto específico de problemas de diseño: ¿cómo sabe el receptor que la petición vino realmente de ti?, ¿qué pasa cuando el receptor está caído un rato?, y ¿qué pasa si el mismo evento llega dos veces?
+
+## Enviar un webhook: firmar el payload
+
+Si tu API envía webhooks a terceros, el servidor receptor necesita una forma de verificar que la petición vino realmente de ti y que no fue falsificada ni manipulada en tránsito. El enfoque estándar es una firma HMAC sobre el cuerpo crudo de la petición, enviada en un header, calculada con un secreto que ambas partes comparten:
+
+```go
+package main
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func sendWebhook(url, secret string, event any) error {
+	body, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Webhook-Signature", "sha256="+signature)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook rejected with status %d", resp.StatusCode)
+	}
+	return nil
+}
+```
+
+La firma cubre los bytes exactos que se enviaron, y por eso se calcula a partir del JSON serializado y no de la estructura original: si el receptor vuelve a serializar el payload de otra forma antes de comprobar la firma, la comprobación fallará incluso para una petición legítima.
+
+## Recibir un webhook: verificar antes de confiar
+
+Del lado receptor se hace el mismo cálculo HMAC sobre el cuerpo crudo, y la comparación debe usar una función de tiempo constante para no filtrar información de temporización sobre cuánto de la firma coincidía:
+
+```go
+func webhookHandler(secret string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		expected := hex.EncodeToString(mac.Sum(nil))
+		sigHeader := r.Header.Get("X-Webhook-Signature")
+		received := strings.TrimPrefix(sigHeader, "sha256=")
+
+		if !hmac.Equal([]byte(expected), []byte(received)) {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+
+		var event OrderShippedEvent
+		if err := json.Unmarshal(body, &event); err != nil {
+			http.Error(w, "malformed event", http.StatusBadRequest)
+			return
+		}
+
+		if alreadyProcessed(event.EventID) {
+			w.WriteHeader(http.StatusOK) // acknowledge, don't reprocess
+			return
+		}
+
+		handleOrderShipped(event)
+		markProcessed(event.EventID)
+		w.WriteHeader(http.StatusOK)
+	}
+}
+```
+
+`hmac.Equal` hace más trabajo que una comparación simple con `==`: compara slices de bytes en tiempo constante sin importar dónde difieren por primera vez, lo que impide que un atacante use la temporización de intentos repetidos para reconstruir una firma válida byte a byte.
+
+## Idempotencia: el mismo evento puede llegar más de una vez
+
+Las redes fallan en medio de las cosas. Si el emisor no recibe un `200 OK` a tiempo (por un timeout, no necesariamente porque el procesamiento haya fallado), normalmente reintentará el mismo evento. Eso significa que tu receptor debe tratar la entrega como "al menos una vez", nunca "exactamente una vez", y manejar los duplicados con elegancia. El par `alreadyProcessed` / `markProcessed` de arriba es la versión mínima viable: cada evento lleva un `EventID` único, y el receptor registra qué IDs ya procesó (en Redis, o en una tabla dedicada con una restricción de unicidad) antes de hacer nada con efectos secundarios, como cobrar una tarjeta o enviar un pedido dos veces.
+
+<Axiom>Un receptor de webhooks que no es idempotente no es realmente un receptor de webhooks: es un bug esperando a que el emisor reintente.</Axiom>
+
+## Reintentar del lado del emisor
+
+De forma simétrica, el emisor necesita una política de reintentos para cuando el receptor está caído o lento, con backoff exponencial para no martillear aún más a un receptor que ya está sufriendo:
+
+```go
+func sendWithRetry(url, secret string, event any) error {
+	backoff := 1 * time.Second
+	for attempt := 0; attempt < 5; attempt++ {
+		err := sendWebhook(url, secret, event)
+		if err == nil {
+			return nil
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+	}
+	return fmt.Errorf("webhook delivery failed after retries")
+}
+```
+
+La mayoría de los emisores de webhooks en producción encolan esta lógica de reintentos a través del sistema de trabajos en segundo plano de un capítulo anterior en lugar de bloquear la petición original: el evento que dispara el webhook (el envío de un pedido) no debería retrasarse por un receptor lento o inalcanzable.
+
+<DeepDive title="Dale a los receptores una forma de reproducir el historial">Por buena que sea tu lógica de reintentos, los receptores a veces se pierden eventos: un despliegue durante la ventana de reintentos, un endpoint mal configurado que se arregla un día después. Un endpoint `GET /events?since=...`, o un panel que liste las entregas recientes de webhooks con un botón manual de "reenviar", convierte un hueco irrecuperable en un arreglo de dos minutos, y todo proveedor de webhooks maduro (Stripe, GitHub) ofrece exactamente eso.</DeepDive>
+
+## Diseño orientado a eventos más allá de los webhooks
+
+Los webhooks son la forma más simple de arquitectura orientada a eventos: una llamada HTTP por evento, sin broker de por medio. Para volúmenes más altos, o cuando necesitas garantías de orden y reproducción entre muchos consumidores, los equipos suelen pasar a un broker de mensajes (Kafka, NATS o un servicio de pub/sub en la nube) en lugar de llamadas HTTP punto a punto. Aun así, los principios de diseño se mantienen sin cambios: cada mensaje necesita un identificador estable para la deduplicación, los consumidores deben ser idempotentes, y los productores necesitan una estrategia de reintentos para cuando un consumidor no está disponible temporalmente. Los webhooks son la forma más pequeña y accesible del diseño orientado a eventos: entenderlos bien es lo que hace que la versión basada en brokers tenga sentido más adelante.
+
+## Versionar los payloads de los webhooks
+
+Los consumidores de webhooks, a diferencia de tu propio frontend, son código que no controlas y que a menudo no puedes forzar a redesplegar según tu calendario. Agregar un campo a un payload de evento es seguro para consumidores bien portados, pero quitar uno o renombrarlo rompe en silencio a cualquiera que todavía dependa de él. Incluye una versión explícita del esquema del evento en cada payload, y trata el cambio de esa versión con la misma seriedad que cualquier otra decisión de versionado de una API pública:
+
+```go
+type OrderShippedEvent struct {
+	SchemaVersion int       `json:"schema_version"`
+	EventID       string    `json:"event_id"`
+	OrderID       string    `json:"order_id"`
+	ShippedAt     time.Time `json:"shipped_at"`
+}
+```
+
+<DeepDive title="Deja que los consumidores se suscriban solo a los eventos que necesitan">Un sistema de webhooks que envía a cada consumidor todos los tipos de evento obliga a cada receptor a filtrar los eventos que no le interesan, y aumenta el radio de impacto cuando cambia el payload de un tipo de evento. Un modelo de suscripción, en el que cada endpoint registrado declara qué tipos de evento quiere, mantiene los payloads relevantes y hace posible evolucionar el esquema de un tipo de evento sin tocar a los consumidores que nunca se suscribieron a él.</DeepDive>
+
+## Preguntas frecuentes
+
+**¿Por qué firmar los bytes del JSON serializado en lugar de calcular el HMAC sobre la estructura Go original?**
+El receptor solo ve los bytes crudos que viajaron por la red, no tu estructura en memoria, así que la firma tiene que calcularse sobre exactamente lo que se envió. Si el receptor vuelve a serializar el payload de otra forma antes de comprobar, o si el emisor firmó la estructura en lugar de los bytes, las firmas simplemente no coincidirán ni siquiera para una petición completamente legítima.
+
+**¿Por qué el receptor usa `hmac.Equal` en lugar de una comparación simple con `==` sobre las firmas?**
+Una comparación normal de strings o slices de bytes en Go retorna en cuanto encuentra el primer byte diferente, y esa pequeña diferencia de temporización le basta a un atacante para reconstruir una firma válida byte a byte a lo largo de muchas peticiones. `hmac.Equal` compara en tiempo constante sin importar dónde difieren los valores, lo que cierra del todo ese ataque de temporización.
+
+**Mi receptor recibió exactamente el mismo evento dos veces, ¿es señal de que algo está roto?**
+No necesariamente: la entrega de webhooks es "al menos una vez", no "exactamente una vez", porque un emisor que no recibe un `200 OK` a tiempo reintentará aunque el primer intento haya funcionado. Es exactamente por eso que existe el patrón `alreadyProcessed` / `markProcessed` del capítulo: cada evento lleva un `EventID` único para que el receptor pueda ignorar un duplicado con seguridad en lugar de cobrar una tarjeta o enviar un pedido dos veces.
+
+**Si los webhooks ya resuelven la notificación de eventos, ¿por qué un equipo se pasaría a Kafka o NATS?**
+Los webhooks son llamadas HTTP punto a punto, lo que funciona bien hasta que necesitas garantías de orden, reproducción entre muchos consumidores independientes, o un volumen mucho mayor del que una llamada HTTP por evento puede manejar cómodamente. Aun así, los principios de diseño subyacentes se mantienen sin cambios (IDs estables para la deduplicación, consumidores idempotentes, estrategias de reintentos para consumidores no disponibles), y por eso entender bien los webhooks es lo que hace que la versión basada en brokers tenga sentido más adelante.

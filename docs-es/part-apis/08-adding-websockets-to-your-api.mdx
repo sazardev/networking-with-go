@@ -1,0 +1,251 @@
+---
+id: "[6.8.0]"
+title: "Agregar WebSockets a tu API"
+---
+
+# Agregar WebSockets a tu API
+
+REST está construido en torno a solicitud-respuesta: el cliente siempre habla primero. Algunas funcionalidades — chat, paneles en vivo, estado multijugador, edición colaborativa — necesitan que el servidor envíe datos en el momento en que ocurren, en ambas direcciones, sobre una única conexión de larga duración. Para eso existen los WebSockets. Este capítulo usa `github.com/gorilla/websocket`, la biblioteca WebSocket estándar de facto en el ecosistema de Go, para agregar un canal en tiempo real a una API. La Parte 2, Capítulo 12 cubrió el protocolo WebSocket en sí, incluyendo una implementación nativa del handshake; este capítulo se enfoca en la integración con la API basada en gorilla.
+
+---
+
+## HTTP vs WebSocket
+
+Una conexión WebSocket nace como una solicitud HTTP normal con un header `Upgrade: websocket`. El servidor acepta la actualización y, a partir de ese momento, la conexión TCP se reutiliza para transportar tramas WebSocket en lugar de más solicitudes HTTP: un único canal persistente y dúplex completo que permanece abierto hasta que alguno de los dos lados lo cierre.
+
+---
+
+## Instalando gorilla/websocket
+
+```sh
+go get github.com/gorilla/websocket
+```
+
+---
+
+## Actualizando una conexión
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+
+	"github.com/gorilla/websocket"
+)
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
+	CheckOrigin: func(r *http.Request) bool {
+		return r.Header.Get("Origin") == "https://app.example.com"
+	},
+}
+
+func wsHandler(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("upgrade failed:", err)
+		return
+	}
+	defer conn.Close()
+
+	for {
+		msgType, msg, err := conn.ReadMessage()
+		if err != nil {
+			log.Println("read error:", err)
+			return
+		}
+		if err := conn.WriteMessage(msgType, msg); err != nil {
+			log.Println("write error:", err)
+			return
+		}
+	}
+}
+```
+
+Este es un servidor de eco simple: actualiza la conexión y luego entra en un bucle leyendo un mensaje y escribiéndolo de vuelta tal cual. `CheckOrigin` importa en producción: la política por defecto rechaza las solicitudes de actualización de origen cruzado, y deberías reemplazarla por una lista explícita de permitidos en lugar de una función que siempre devuelva `true`.
+
+<Warning title="Un escritor a la vez por conexión">`gorilla/websocket` documenta explícitamente que una conexión soporta solo un lector concurrente y un escritor concurrente. Si varias goroutines podrían escribir en la misma conexión — algo común en cuanto agregas difusión — debes serializar las escrituras tú mismo, normalmente con un mutex o canalizando todas las escrituras a través de una sola goroutine que lee de un channel.</Warning>
+
+---
+
+## Un hub de difusión
+
+La mayoría de las funcionalidades en tiempo real no son un eco uno a uno, sino una difusión de uno a muchos: una sala de chat, un marcador en vivo, la posición compartida de un cursor. El patrón común es un hub central que posee el conjunto de clientes conectados y serializa todas las escrituras a través de una sola goroutine:
+
+```go
+type Hub struct {
+	clients    map[*websocket.Conn]bool
+	broadcast  chan []byte
+	register   chan *websocket.Conn
+	unregister chan *websocket.Conn
+	mu         sync.Mutex
+}
+
+func newHub() *Hub {
+	return &Hub{
+		clients:    make(map[*websocket.Conn]bool),
+		broadcast:  make(chan []byte),
+		register:   make(chan *websocket.Conn),
+		unregister: make(chan *websocket.Conn),
+	}
+}
+
+func (h *Hub) run() {
+	for {
+		select {
+		case conn := <-h.register:
+			h.mu.Lock()
+			h.clients[conn] = true
+			h.mu.Unlock()
+
+		case conn := <-h.unregister:
+			h.mu.Lock()
+			if _, ok := h.clients[conn]; ok {
+				delete(h.clients, conn)
+				conn.Close()
+			}
+			h.mu.Unlock()
+
+		case msg := <-h.broadcast:
+			h.mu.Lock()
+			for conn := range h.clients {
+				err := conn.WriteMessage(websocket.TextMessage, msg)
+				if err != nil {
+					conn.Close()
+					delete(h.clients, conn)
+				}
+			}
+			h.mu.Unlock()
+		}
+	}
+}
+
+func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	h.register <- conn
+
+	go func() {
+		defer func() { h.unregister <- conn }()
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			h.broadcast <- msg
+		}
+	}()
+}
+```
+
+Como `run()` es la única goroutine que escribe en `h.clients` o llama a `WriteMessage` en una difusión, no hay condición de carrera de datos y no hace falta bloqueo de escritura por conexión más allá de lo que el hub ya garantiza.
+
+---
+
+## Manteniendo las conexiones vivas
+
+Las conexiones WebSocket inactivas pueden ser descartadas silenciosamente por proxies y balanceadores de carga. La solución estándar es un latido de ping/pong:
+
+```go
+conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+conn.SetPongHandler(func(string) error {
+	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	return nil
+})
+
+ticker := time.NewTicker(30 * time.Second)
+defer ticker.Stop()
+for range ticker.C {
+	if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+		return
+	}
+}
+```
+
+El servidor envía un ping cada 30 segundos; la implementación WebSocket del cliente responde con un pong automáticamente, reiniciando el deadline de lectura y demostrando que la conexión sigue viva.
+
+---
+
+## Autenticando una conexión WebSocket
+
+El handshake `Upgrade: websocket` sigue siendo una solicitud HTTP normal antes del cambio de protocolo, así que puede llevar el mismo bearer token que se usa en otras partes de la API: ya sea como header `Authorization`, si la biblioteca del cliente soporta establecer uno en la solicitud de actualización, o como parámetro de query cuando no lo hace (la API nativa `WebSocket` de los navegadores no puede establecer headers personalizados):
+
+```go
+func wsHandler(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	// parseToken is the same JWT-parsing helper Chapter 6.10 covers in
+	// full; borrowed a couple of chapters early because this handshake
+	// needs it before the protocol switches away from plain HTTP.
+	claims, err := parseToken(token)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	// claims.UserID is now available for the lifetime of this connection
+}
+```
+
+Validar el token *antes* de llamar a `upgrader.Upgrade` importa: una vez que la actualización tiene éxito, quedas comprometido con el protocolo WebSocket en esa conexión y ya no puedes enviar una respuesta de error HTTP normal.
+
+---
+
+## Ejemplo real: un mensaje de chat
+
+**El cliente envía (como una trama de texto):**
+
+```json
+{"user": "ada", "text": "hello, room"}
+```
+
+**El servidor difunde la misma trama a todos los demás clientes conectados**, sin cambios: el hub de este ejemplo no necesita parsear el mensaje en absoluto; solo retransmite bytes. Un hub más avanzado decodificaría el JSON para agregar una marca de tiempo generada por el servidor o filtrar por ID de sala antes de volver a difundir.
+
+---
+
+## Cerrando conexiones de forma limpia
+
+El protocolo WebSocket tiene un handshake de cierre adecuado; no dejes que la conexión TCP simplemente se caiga:
+
+```go
+conn.WriteMessage(websocket.CloseMessage,
+	websocket.FormatCloseMessage(
+		websocket.CloseNormalClosure, "server shutting down",
+	))
+```
+
+Enviar una trama de cierre permite al cliente distinguir un apagado ordenado de un fallo de red, lo cual importa para la lógica de reconexión del lado del cliente.
+
+---
+
+## Preguntas frecuentes
+
+**Mi servidor hace panic o corrompe tramas en cuanto agrego difusión: ¿qué salió mal?**
+Casi con seguridad dos goroutines llamaron a `WriteMessage` sobre el mismo `*websocket.Conn` a la vez, algo sobre lo que el `<Warning>` anterior en este capítulo advierte explícitamente: `gorilla/websocket` solo soporta un escritor concurrente por conexión. El patrón de hub evita esto por completo al hacer que `run()` sea la única goroutine que escribe en cualquier conexión de cliente, así que cada difusión se serializa naturalmente en lugar de competir.
+
+**¿Por qué el hub usa channels (`register`, `unregister`, `broadcast`) en lugar de simplemente bloquear el mapa `clients` directamente desde cada goroutine?**
+Es la misma disciplina de un solo escritor aplicada a todo el hub, no solo a las escrituras individuales: canalizar cada cambio de estado por el bucle `select` de `run()` significa que nunca tienes que razonar sobre qué goroutine tiene permitido tocar `h.clients` en un momento dado. Un mutex alrededor del mapa funcionaría técnicamente para el mapa en sí, pero no evitaría que dos goroutines llamen a `WriteMessage` sobre la misma conexión de forma concurrente, que es el fallo real que este diseño evita.
+
+**¿Por qué validar el token de autenticación antes de llamar a `upgrader.Upgrade` en lugar de después?**
+Porque la actualización es una puerta de un solo sentido: una vez que `Upgrade` tiene éxito, la conexión HTTP ya fue reutilizada para hablar el protocolo WebSocket, y ya no puedes devolver un `http.Error` normal con un estado 401. Verificar `parseToken` primero, mientras la solicitud sigue siendo HTTP plano, es el único punto donde rechazar a un cliente no autenticado con un código de estado adecuado es siquiera posible.
+
+**Si los navegadores no pueden establecer headers personalizados en un handshake WebSocket, ¿no es inseguro poner el token en un parámetro de query?**
+Es la solución alternativa aceptada dada la restricción, pero sí implica que el token puede terminar en los logs de acceso del servidor o en el historial del navegador, así que tokens de corta vida y HTTPS (que se actualiza a `wss://`) son lo que mantiene la práctica razonablemente segura. Cuando el cliente no es un navegador y puede establecer headers libremente, un header `Authorization` en la solicitud de actualización evita esa exposición por completo.
+
+**¿Por qué molestarse con latidos de ping/pong si la conexión TCP de todos modos terminaría por timeout sola?**
+Porque las conexiones inactivas suelen ser las primeras en morir silenciosamente: los proxies y balanceadores de carga entre cliente y servidor a menudo descartan conexiones que se quedan calladas demasiado tiempo, mucho antes de que se dispare cualquier timeout TCP a nivel de sistema operativo. El ping cada 30 segundos de este capítulo mantiene la conexión visiblemente activa para cada salto intermedio, y el reinicio del deadline de lectura en cada pong es lo que le permite al servidor darse cuenta de verdad cuando un cliente se fue, en lugar de mantener una conexión muerta abierta indefinidamente.
+
+---
+
+## Cuándo los WebSockets son la herramienta adecuada
+
+Los WebSockets se ganan su complejidad cuando necesitas actualizaciones bidireccionales, de baja latencia y alta frecuencia: colaboración en vivo, videojuegos, paneles de trading. Si el servidor solo necesita enviar actualizaciones al cliente, y el cliente nunca necesita enviar datos de vuelta por el mismo canal, el tema del próximo capítulo — Server-Sent Events — es un protocolo más simple que resuelve ese problema más acotado con HTTP plano.

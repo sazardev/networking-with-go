@@ -1,0 +1,240 @@
+---
+id: "[3.19.0]"
+title: "Seguridad en redes con Go: TLS, cifrado y buenas prácticas"
+---
+
+# Seguridad en redes con Go: TLS, cifrado y buenas prácticas
+
+> "Enviar datos por TCP a secas es como gritar en una sala llena de gente: cualquiera que esté entre tú y quien escucha puede oír cada palabra, y nada impide que te grite de vuelta haciéndose pasar por la persona con la que querías hablar. TLS es el sobre sellado y a prueba de manipulación que convierte ese grito en una conversación privada con un destinatario verificado."
+
+---
+
+**Dónde encaja esto:** este es el capítulo práctico de TLS para programadores de Go: servidores y clientes que verifican, TLS mutuo y los ajustes de producción que mantienen a ambos a salvo. El capítulo 5.11 revisa el mismo protocolo desde el lado del profesional de seguridad (garantías del handshake, política de versiones y cifrados, pruebas de configuración), y el capítulo 5.12 se ocupa de los certificados y del ciclo de vida de la PKI.
+
+## Qué te aporta TLS en realidad
+
+Cada conexión TCP que has construido hasta ahora ha enviado bytes en claro. TLS (Transport Layer Security) envuelve esa conexión con tres garantías:
+
+- **Confidencialidad:** los datos van cifrados, así que quien espíe la red ve texto cifrado, no tus bytes.
+- **Integridad:** cualquier manipulación de los datos en tránsito se puede detectar.
+- **Autenticación:** el cliente puede verificar que el servidor es quien dice ser (y, con TLS mutuo, el servidor también puede verificar al cliente), usando certificados firmados por una autoridad de confianza.
+
+Bajo el capó, el handshake de TLS usa criptografía asimétrica (pares de claves pública/privada) para acordar de forma segura una clave simétrica compartida, y luego cambia a cifrado simétrico rápido para los datos en sí: la criptografía asimétrica es demasiado lenta para cifrar un flujo entero, pero es justo lo que hace falta para establecer confianza e intercambiar una clave en primer lugar.
+
+<DeepDive title="Anatomía del handshake">Un handshake de TLS 1.2 requiere dos viajes de ida y vuelta antes de que se mueva el primer byte de aplicación: el cliente envía un `ClientHello` con las versiones y suites de cifrado que admite, más una lista ALPN de protocolos de aplicación (HTTP/2, HTTP/1.1); el servidor responde con la suite que eligió, su certificado y un mensaje de intercambio de claves; ambos lados derivan la misma clave de sesión simétrica sin enviarla nunca por el cable, normalmente mediante ECDHE (Diffie-Hellman de curva elíptica con un par de claves efímero y nuevo generado solo para ese handshake); después cada lado envía un mensaje `Finished`, cifrado con la nueva clave, que demuestra que nada se manipuló. TLS 1.3 lo reduce a un solo viaje de ida y vuelta. La parte «efímera» de ECDHE es lo que le da a TLS moderno el **secreto hacia adelante** (forward secrecy): como el par de claves del intercambio se descarta justo después del handshake, un atacante que más tarde robe la clave privada de largo plazo del servidor sigue sin poder descifrar el tráfico de sesión grabado en el pasado.</DeepDive>
+
+<Axiom>Un certificado demuestra quién firmó una clave pública; un intercambio de claves efímero y fresco por encima de eso es lo que mantiene a salvo el tráfico capturado ayer incluso si la clave privada de mañana se filtra.</Axiom>
+
+---
+
+## Certificados en breve
+
+Un certificado vincula una clave pública a una identidad (como un nombre de dominio) y lo firma una autoridad de certificación (CA) en la que ambas partes ya confían. Cuando un cliente se conecta, comprueba que el certificado del servidor esté firmado por una CA de su almacén de confianza y que el nombre del certificado coincida con el host al que marcó: la misma razón por la que los navegadores avisan de los certificados autofirmados: no hay un tercero de confianza que responda por ellos.
+
+Para desarrollo local, un certificado autofirmado basta para ejercitar código TLS, siempre que tu cliente esté configurado explícitamente para confiar en él (nunca con un «saltarse la verificación» a lo bruto).
+
+---
+
+## Implementación en Go: un servidor TLS
+
+`crypto/tls` se apoya directamente en el paquete `net` que ya conoces: `tls.Listen` se comporta exactamente como `net.Listen`, solo que envuelve cada conexión aceptada en un handshake TLS primero:
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+)
+
+func main() {
+	cert, err := tls.LoadX509KeyPair("server.crt", "server.key")
+	if err != nil {
+		panic(err)
+	}
+
+	config := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+
+	ln, err := tls.Listen("tcp", ":9500", config)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("TLS server listening on :9500")
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		fmt.Println("shutting down, closing listener")
+		ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return // graceful shutdown, not a real failure
+			}
+			fmt.Println("accept error:", err)
+			continue
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			_, err := fmt.Fprintln(c, "hello over an encrypted channel")
+			if err != nil {
+				fmt.Println("write to client failed:", err)
+			}
+		}(conn)
+	}
+}
+```
+
+[Ejercicio: servidor TLS](../../exercises/part2/19-tls-server/main.go)
+
+<Warning title="Un bucle de accept apretado puede quedarse girando para siempre">El bucle original de arriba hacía `if err != nil { continue }` ante cada fallo de `Accept`. Si el listener entra en un mal estado (cerrado por otra goroutine, sin descriptores de archivo), `Accept` puede fallar en cada llamada, y `continue` vuelve directo a otra llamada fallida sin ninguna pausa, clavando un núcleo de CPU sin hacer nada útil. El arreglo distingue un apagado deliberado (`net.ErrClosed`, comprobado con `errors.Is`), donde lo correcto es retornar, de un error transitorio que merece registrarse y reintentarse, idealmente con un breve backoff ante fallos repetidos.</Warning>
+
+<Warning title="Una escritura que no compruebas bien podría no haber ocurrido">`fmt.Fprintln(c, ...)` devuelve un error como cualquier otra escritura, y el ejemplo original lo descartaba. Si el cliente se desconectaba a mitad de la escritura, la goroutine terminaba vía `defer c.Close()` sin rastro de que algo hubiera salido mal: el mismo riesgo de fallo silencioso que ignorar `Write` en un `net.Conn` normal. Comprobar y registrar el error convierte un misterio («¿por qué ese cliente no vio nada?») en una línea en tus logs.</Warning>
+
+Para un servidor HTTP, `http.ListenAndServeTLS(addr, certFile, keyFile, handler)` hace lo mismo en la capa HTTP, y es la forma estándar de servir HTTPS con el servidor `net/http` que construiste en el capítulo de HTTP.
+
+Para pruebas locales, puedes generar un certificado autofirmado y su clave con la CLI de OpenSSL:
+
+```
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout server.key -out server.crt -days 365 -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost"
+```
+
+---
+
+## Implementación en Go: un cliente TLS
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"os"
+	"time"
+)
+
+func main() {
+	caCert, err := os.ReadFile("server.crt")
+	if err != nil {
+		panic(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caCert) {
+		panic("no valid certificates found in server.crt")
+	}
+
+	config := &tls.Config{
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	conn, err := tls.Dial("tcp", "localhost:9500", config)
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if err != nil {
+		panic(fmt.Errorf("read from server failed: %w", err))
+	}
+	fmt.Println(string(buf[:n]))
+}
+```
+
+[Ejercicio: cliente TLS](../../exercises/part2/19-tls-client/main.go)
+
+<Warning title="AppendCertsFromPEM falla en silencio si lo ignoras">`pool.AppendCertsFromPEM` devuelve un `bool`, no un `error`, así que es fácil ignorarlo por completo, como hacía el ejemplo original. Si `server.crt` falta, está malformado o está vacío, la llamada no hace nada en silencio y deja `pool` vacío; el cliente entonces falla mucho después con un confuso error de «certificate signed by unknown authority» en lugar de un mensaje claro sobre la causa real: un archivo de CA malo o ausente.</Warning>
+
+`RootCAs` le dice al cliente exactamente en qué certificados de CA confiar: aquí, el propio certificado autofirmado, ya que actúa como su propia CA para este ejemplo local. En producción, `tls.Config{}` sin `RootCAs` ajustado recurre al almacén de confianza del sistema operativo, que es lo que quieres al conectarte a un servidor con un certificado de una CA pública.
+
+<DeepDive title="Por qué importa el nombre de host al que marcas">Pasar `"localhost:9500"` a `tls.Dial` cumple dos funciones: es la dirección TCP a la que conectarse y, salvo que lo sobrescribas con `tls.Config.ServerName`, también es el nombre que se comprueba contra el certificado del servidor, enviado en la extensión SNI del ClientHello para que un servidor que aloja varios dominios tras una sola IP sepa qué certificado presentar. Conectarte por una IP cruda o por el nombre de host interno de un balanceador esperando validar un certificado emitido para el dominio público exige ajustar `ServerName` explícitamente al nombre para el que realmente se emitió el certificado, o la verificación falla aunque el certificado en sí sea válido.</DeepDive>
+
+<Warning title="InsecureSkipVerify no es un atajo">Ajustar `tls.Config{InsecureSkipVerify: true}` desactiva por completo la verificación de certificados, lo que significa que el cliente ya no puede distinguir un servidor real de un atacante suplantándolo, derrotando la garantía de autenticación que TLS existe para dar. Tiene usos legítimos en arneses de prueba aislados, pero nunca debería llegar a una build de producción.</Warning>
+
+---
+
+## TLS mutuo (mTLS)
+
+El TLS normal autentica el servidor ante el cliente. El TLS mutuo va más allá y autentica también el cliente ante el servidor, usando un certificado de cliente presentado durante el mismo handshake: útil para comunicación entre servicios donde ambos extremos necesitan una identidad fuerte, y que conecta directamente con los conceptos de autenticación del capítulo anterior.
+
+```go
+config := &tls.Config{
+	Certificates: []tls.Certificate{serverCert},
+	ClientAuth:   tls.RequireAndVerifyClientCert,
+	ClientCAs:    clientCAPool, // pool of CAs allowed to sign client certs
+	MinVersion:   tls.VersionTLS12,
+}
+```
+
+Con `ClientAuth: tls.RequireAndVerifyClientCert`, el handshake falla sin más a menos que el cliente presente un certificado firmado por una CA de `ClientCAs`: la autenticación se impone en la capa de transporte, antes de que se intercambie un solo byte de datos de aplicación.
+
+<Warning title="RootCAs y ClientCAs no son intercambiables">`RootCAs` le dice a un cliente en qué CAs confiar al verificar el certificado de un *servidor*; `ClientCAs` le dice a un servidor en qué CAs confiar al verificar el certificado de un *cliente* durante mTLS. Cumplen roles espejo, y apuntar ambos al mismo pool sin pensar en quién verifica a quién es una fuente común de confusión del tipo «¿por qué falla mi handshake mTLS?», sobre todo cuando los certificados de cliente y servidor comparten por casualidad una CA interna, lo que hace fácil pasar por alto la mezcla hasta que aparece una CA de verdad distinta.</Warning>
+
+---
+
+## Buenas prácticas
+
+- **Fija una versión mínima:** ajusta `MinVersion: tls.VersionTLS12` (o `TLS13`) explícitamente. El valor por defecto actual de Go ya es TLS 1.2, pero declararlo documenta la intención y mantiene la garantía si los valores por defecto cambian.
+- **Deja que Go elija las suites de cifrado:** la selección por defecto de suites de cifrado de Go para TLS 1.2+ ya es conservadora y está bien mantenida; solo sobrescribe `CipherSuites` si tienes un requisito de cumplimiento específico.
+- **Rota los certificados antes de que caduquen:** automatiza la renovación (por ejemplo, con herramientas ACME/Let's Encrypt) en lugar de seguir a mano las fechas de caducidad.
+- **Nunca registres claves privadas ni certificados completos con sus claves adjuntas.**
+- **Prefiere TLS 1.3 donde sea compatible:** elimina varias opciones criptográficas heredadas que fueron fuente de vulnerabilidades pasadas y completa el handshake en menos viajes de ida y vuelta.
+
+<DeepDive title="Fijar certificados en vez de saltarte la verificación">Si `InsecureSkipVerify: true` te tienta porque un servicio usa una CA interna que tu almacén de confianza no reconoce, casi siempre hay una opción mejor: instalar esa CA en un `x509.CertPool` propio y asignarlo como `RootCAs`, como ya hace el ejemplo del cliente de arriba. Para una garantía más estricta (confiar en un certificado concreto en lugar de en cualquier cosa que una CA pudiera emitir), `tls.Config.VerifyConnection` te permite dar un callback que se ejecuta después de la validación estándar de la cadena y rechaza todo lo que no coincida con un certificado o una huella de clave pública conocidos. Esto es el pinning de certificados: cambia flexibilidad (ahora rotar certificados exige actualizar el pin) por una superficie de ataque mucho menor que «confía en todo y no preguntes nada».</DeepDive>
+
+---
+
+## Pruébalo tú mismo: timeouts, apagado y fallos de verificación
+
+- **Fuerza un fallo de verificación.** Apunta el cliente a un certificado autofirmado *distinto* del que presenta el servidor, e identifica cuál de las tres garantías de TLS del inicio del capítulo protege ese fallo.
+- **Añade un timeout al handshake.** `tls.Dial` se bloquea hasta que el handshake termina o falla; usa mejor `(&tls.Dialer{Config: config}).DialContext(ctx, "tcp", addr)` con un `context.WithTimeout`, y confirma que una dirección inalcanzable falla rápido en lugar de colgarse.
+- **Prueba el arreglo del bucle de accept.** Arranca el servidor, mándale una señal de interrupción mientras un cliente está a mitad de conexión, y confirma que el listener se cierra limpiamente vía `net.ErrClosed` en lugar de necesitar un kill forzado.
+- **Construye un par mTLS mínimo.** Genera un certificado de cliente firmado por la CA del servidor, ajusta `ClientAuth: tls.RequireAndVerifyClientCert`, y confirma que un cliente que no presenta certificado es rechazado durante el propio handshake, antes de que se ejecute ningún código de aplicación.
+
+---
+
+## Preguntas frecuentes
+
+**¿Es `InsecureSkipVerify: true` alguna vez un atajo aceptable para hablar con un servidor autofirmado?**
+Solo dentro de un arnés de prueba aislado que nunca se publique. Ajustarlo desactiva por completo la verificación de certificados, así que el cliente pierde toda forma de distinguir un servidor real de un atacante que lo suplanta: exactamente la garantía de autenticación que TLS existe para dar. El propio ejemplo de pruebas locales del capítulo opta por un `x509.CertPool` adecuado cargado con el certificado autofirmado, que es el patrón que vale la pena reutilizar en código real.
+
+**¿Por qué importa un intercambio de claves ECDHE efímero si el servidor ya tiene un certificado?**
+Porque un certificado solo demuestra quién firmó una clave pública: no protege el tráfico pasado si esa clave privada de largo plazo llega a robarse. El par de claves del intercambio del handshake se genera nuevo y se descarta justo después de usarse, y eso es lo que le da a TLS el secreto hacia adelante (forward secrecy): un atacante que robe la clave privada de mañana sigue sin poder descifrar una sesión grabada hoy.
+
+**Mi cliente TLS falla con «certificate signed by unknown authority» aunque `server.crt` parece estar bien: ¿qué está pasando?**
+Comprueba si `pool.AppendCertsFromPEM` realmente tuvo éxito. Devuelve un `bool`, no un `error`, así que un archivo de CA ausente, malformado o vacío deja `pool` vacío en silencio en lugar de levantar algo al cargarlo: el confuso fallo solo aparece mucho después, durante el propio handshake, disfrazado de un error de autoridad que parece no tener relación.
+
+**¿Cuál es la diferencia entre `RootCAs` y `ClientCAs`, y por qué las configuraciones mTLS los confunden?**
+`RootCAs` es lo que usa un cliente para verificar el certificado del servidor; `ClientCAs` es lo que usa un servidor para verificar el certificado del cliente durante TLS mutuo: roles espejo que sirven a direcciones opuestas de confianza. Es fácil confundirlos justo cuando los certificados de cliente y servidor comparten una CA interna, ya que apuntar ambos campos al mismo pool sigue «funcionando» hasta que se introduce una CA de verdad distinta y la confusión se hace visible.
+
+**Conectarse a un servidor por dirección IP en lugar de por su nombre de host rompe la validación del certificado: ¿por qué?**
+Porque la dirección que se pasa a `tls.Dial` cumple dos funciones: es la dirección a la que conectarse y, salvo que `tls.Config.ServerName` se ajuste explícitamente, también es el nombre que se comprueba contra el certificado del servidor vía SNI. Una IP cruda o el nombre de host interno de un balanceador no coincidirán con un certificado emitido para el dominio público, así que la verificación falla aunque el certificado en sí sea perfectamente válido: el arreglo es ajustar `ServerName` al nombre para el que realmente se emitió el certificado.
+
+---
+
+## Puntos clave
+
+- TLS añade confidencialidad, integridad y autenticación sobre las conexiones TCP simples que construiste antes en el libro.
+- `tls.Listen`/`tls.Dial` reflejan de cerca `net.Listen`/`net.Dial`, así que actualizar código TCP existente a TLS es en gran medida un cambio directo.
+- `RootCAs` y `ClientCAs` controlan en qué certificados confía un cliente o un servidor: nunca te saltes esa comprobación con `InsecureSkipVerify` en producción.
+- El TLS mutuo extiende las garantías de autenticación también al cliente, impuestas durante el propio handshake.
+- El intercambio de claves efímero (ECDHE) es lo que le da a TLS moderno el secreto hacia adelante (forward secrecy): comprueba los errores en cada accept, lectura y escritura alrededor de una conexión TLS con el mismo cuidado que en una conexión simple.

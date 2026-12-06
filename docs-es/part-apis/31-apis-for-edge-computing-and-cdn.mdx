@@ -1,0 +1,142 @@
+---
+id: "[6.31.0]"
+title: "APIs para computación en el edge y CDN"
+---
+
+# APIs para computación en el edge y CDN
+
+Una API tradicional se ejecuta en una región (o en unas pocas) y cada cliente, esté donde esté en el mundo, paga la latencia de red de llegar hasta ella. La computación en el edge le da la vuelta a eso: tu código se ejecuta en decenas o cientos de puntos de presencia repartidos por el globo, físicamente cerca del usuario que hace la petición, y la capa de enrutamiento de una red de entrega de contenido envía cada petición al más cercano. Este capítulo analiza qué cambia cuando tu código Go se ejecuta en el edge en lugar de en un único centro de datos, usando como ejemplo concreto la plataforma Compute de Fastly, que ejecuta WebAssembly y tiene un SDK oficial de Go.
+
+## Por qué el edge es un modelo de ejecución diferente
+
+Un nodo de edge de una CDN no es una versión más pequeña de tu servidor habitual; es un runtime fundamentalmente distinto, normalmente un sandbox de WebAssembly con límites estrictos de tiempo de ejecución (de pocos milisegundos a unos pocos segundos como mucho, no la vida indefinida de un handler HTTP normal) y sin disco local persistente. La plataforma Compute de Fastly compila Go a WebAssembly mediante TinyGo y lo ejecuta en exactamente este tipo de entorno aislado y efímero, usando el paquete `github.com/fastly/compute-sdk-go` en lugar de `net/http` directamente:
+
+```go
+package main
+
+import (
+	"context"
+	"io"
+
+	"github.com/fastly/compute-sdk-go/fsthttp"
+)
+
+func main() {
+	fsthttp.ServeFunc(func(
+		ctx context.Context, w fsthttp.ResponseWriter, r *fsthttp.Request,
+	) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(fsthttp.StatusOK)
+			io.WriteString(w, "ok")
+			return
+		}
+
+		backendResp, err := r.Send(ctx, "origin")
+		if err != nil {
+			w.WriteHeader(fsthttp.StatusBadGateway)
+			return
+		}
+		defer backendResp.Body.Close()
+
+		w.Header().Set("X-Served-By", "edge")
+		w.WriteHeader(backendResp.StatusCode)
+		io.Copy(w, backendResp.Body)
+	})
+}
+```
+
+`fsthttp.ServeFunc` reemplaza por completo a `http.ListenAndServe`: no hay puerto que enlazar ni listener, porque la propia plataforma es el servidor e invoca tu función compilada en cada petición. `r.Send(ctx, "origin")` reenvía la petición a un backend con nombre configurado fuera de tu código (en la configuración del servicio de Fastly), que es como el código del edge suele comunicarse con tu servidor de origen real cuando necesita datos que no puede resolver por sí mismo.
+
+<Warning title="Esto no es un reemplazo directo de net/http">`fsthttp` imita la forma de `net/http` lo suficiente como para resultar legible, pero el modelo de ejecución subyacente (WebAssembly, sin planificador de goroutines en el sentido habitual, presupuestos estrictos de tiempo de CPU) hace que el código que lanza goroutines en segundo plano o espera seguir ejecutándose después de enviar la respuesta no se comporte como en un servidor normal. Las funciones del edge deberían hacer una cosa concreta por petición y retornar.</Warning>
+
+## Para qué sirve realmente el código en el edge
+
+Las funciones del edge destacan en transformaciones de petición/respuesta que no necesitan tu aplicación completa: reescribir una URL antes de que llegue al origen, añadir headers de seguridad, servir una respuesta cacheada enteramente desde el edge sin ningún viaje de ida y vuelta al origen, ejecutar la asignación de buckets de un test A/B a partir de una cookie o rechazar peticiones obviamente maliciosas antes de que le cuesten algo a tu origen. Todas comparten una propiedad: necesitan poco o ningún estado más allá del que lleva la propia petición, y se benefician enormemente de ejecutarse físicamente cerca del usuario en lugar de en una región central.
+
+```go
+fsthttp.ServeFunc(func(
+	ctx context.Context, w fsthttp.ResponseWriter, r *fsthttp.Request,
+) {
+	bucket := abTestBucket(r.Header.Get("Cookie"))
+	r.Header.Set("X-AB-Bucket", bucket)
+
+	resp, err := r.Send(ctx, "origin")
+	if err != nil {
+		w.WriteHeader(fsthttp.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	w.Header().Set("Set-Cookie", "ab_bucket="+bucket)
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+})
+```
+
+Esto asigna y persiste un bucket de test A/B enteramente en el edge, sin que tu servidor de origen necesite siquiera saber que el mecanismo existe: el origen solo recibe un header que le dice qué variante renderizar.
+
+## Caché en el edge
+
+Las CDN siempre han cacheado recursos estáticos; la computación en el edge te permite cachear respuestas dinámicas de API de forma inteligente, usando los headers de caché HTTP estándar que tu origen Go ya emite:
+
+```go
+func productHandler(w http.ResponseWriter, r *http.Request) {
+	product := fetchProduct(r.PathValue("id"))
+	w.Header().Set("Cache-Control",
+		"public, max-age=60, stale-while-revalidate=300")
+	writeJSON(w, http.StatusOK, product)
+}
+```
+
+`stale-while-revalidate` le dice a la CDN que puede servir de inmediato una respuesta cacheada ligeramente obsoleta mientras revalida contra el origen en segundo plano: una mejora de latencia significativa para datos que no necesitan estar perfectamente frescos en cada petición, como un listado de productos que cambia rara vez. La capa del edge respeta estos headers sin que tu función del edge necesite ninguna lógica de caché personalizada, siempre que tu origen los establezca correctamente.
+
+<DeepDive title="Las claves de caché deben coincidir con tu variación real, ni menos ni más">Si tu API devuelve contenido distinto por usuario (recomendaciones personalizadas) pero cachea solo por URL, le servirás los datos personalizados de un usuario a otro. Si devuelve contenido idéntico para todos pero incluye `Vary: Cookie` sin necesidad, fragmentas la caché en una entrada por sesión y consigues una tasa de aciertos casi nula. Haz que el header `Vary` (o la configuración equivalente de claves de caché de la CDN) coincida exactamente con lo que realmente varía en la respuesta.</DeepDive>
+
+## Dónde sigue importando el origen
+
+La computación en el edge no reemplaza tu API Go ejecutándose en un centro de datos: se coloca delante de ella, atendiendo las peticiones que no necesitan toda la lógica de tu aplicación y reenviando todo lo demás al origen exactamente como hace el primer ejemplo de este capítulo. La habilidad de diseño está en decidir qué parte de tu tráfico se beneficia de verdad de ejecutarse en el edge (lecturas cacheables, reescritura de headers, validación de peticiones, asignación A/B) frente a lo que sigue necesitando el contexto completo que solo tiene tu servidor de origen (una transacción de base de datos, lógica de negocio compleja, cualquier cosa que requiera consistencia fuerte).
+
+## Rechazar peticiones malas antes de que lleguen al origen
+
+Las funciones del edge son también el lugar más barato para rechazar tráfico que tu origen no debería tener que procesar nunca: peticiones malformadas, patrones obviamente abusivos o peticiones que carecen de un header obligatorio que tu API siempre necesita. Hacer esto en el edge significa que el rechazo ocurre cerca del atacante o del cliente que se comporta mal, no después de un viaje de ida y vuelta cruzando el globo hasta tu origen y de vuelta:
+
+```go
+fsthttp.ServeFunc(func(
+	ctx context.Context, w fsthttp.ResponseWriter, r *fsthttp.Request,
+) {
+	if r.Header.Get("X-Api-Key") == "" {
+		w.WriteHeader(fsthttp.StatusUnauthorized)
+		io.WriteString(w, `{"error":"missing api key"}`)
+		return
+	}
+
+	resp, err := r.Send(ctx, "origin")
+	if err != nil {
+		w.WriteHeader(fsthttp.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+})
+```
+
+Este es un pequeño ejemplo de un principio más amplio: cualquier comprobación que no requiera la base de datos ni la lógica de negocio de tu origen (presencia del header de autenticación, validación básica de la forma de la entrada, restricciones geográficas) es candidata a llevarse al edge, liberando capacidad de tu origen para las peticiones que de verdad la necesitan.
+
+<Axiom>El edge no es una versión más rápida de tu servidor: es un lugar distinto y más limitado donde ejecutar una porción pequeña y bien elegida de tu lógica más cerca del usuario, con todo lo demás delegando todavía en el origen.</Axiom>
+
+## Preguntas frecuentes
+
+**¿Puedo simplemente coger mis handlers de `net/http` existentes y ejecutarlos en Fastly Compute?**
+No directamente: `fsthttp` imita la forma de `net/http` lo suficiente como para que se lea de forma familiar, pero el modelo de ejecución subyacente es un sandbox de WebAssembly con presupuestos estrictos de tiempo de CPU y sin planificador de goroutines en el sentido habitual, como detalla el Warning de arriba. El código que lanza goroutines en segundo plano o asume que puede seguir ejecutándose después de enviar la respuesta necesita rediseñarse en torno a "hacer una cosa concreta por petición y retornar", no solo recompilarse.
+
+**¿Por qué la función del edge llama a `r.Send(ctx, "origin")` en lugar de hacer una petición HTTP saliente normal?**
+Porque `"origin"` se refiere a un backend configurado fuera de tu código, en la configuración del servicio de Fastly, y `r.Send` es la forma que tiene el SDK de enrutar a través de esa configuración en lugar de abrir una conexión arbitraria desde dentro del sandbox. Esto es también lo que hace que el mecanismo funcione dentro de los ajustados límites de tiempo de ejecución de la plataforma: el backend ya se conoce y está preconfigurado, en lugar de resolverse y conectarse de nuevo en cada petición.
+
+**Si mi API devuelve contenido personalizado por usuario, ¿es seguro simplemente añadir caché en el edge para ganar latencia?**
+No sin hacer que tu clave de caché coincida con lo que realmente varía: esa es exactamente la trampa que describe el DeepDive sobre claves de caché. Cachear recomendaciones personalizadas solo por URL servirá los datos de un usuario a otro, mientras que variar de más (por ejemplo, por una cookie que en realidad no afecta a la respuesta) fragmenta la caché hasta una tasa de aciertos casi nula; el header `Vary` debe reflejar la variación real, ni más ni menos.
+
+**¿Rechazar peticiones en el edge no duplica la validación que ya hago en mi API de origen?**
+Duplica la comprobación, pero a propósito, porque el perfil de coste es distinto: una petición a la que le falta una API key o que coincide con un patrón obviamente abusivo es más barata de rechazar cerca del cliente, antes de que cueste un viaje de ida y vuelta cruzando el globo hasta el origen. El capítulo lo plantea así: cualquier comprobación que no necesite la base de datos ni la lógica de negocio de tu origen es candidata a llevarse al edge, liberando capacidad del origen para peticiones que de verdad necesitan su contexto completo.
+
+**¿En qué se diferencia `stale-while-revalidate` de un simple `max-age`?**
+`max-age=60` por sí solo indica que la respuesta es fresca durante 60 segundos y que después debe volver a pedirse al origen antes de servirse de nuevo. Añadir `stale-while-revalidate=300` permite a la CDN seguir sirviendo de inmediato esa respuesta ya obsoleta durante hasta 300 segundos más mientras vuelve a pedirla al origen discretamente en segundo plano, lo que es una mejora de latencia significativa para datos como un listado de productos que no necesita estar perfectamente fresco en cada petición.

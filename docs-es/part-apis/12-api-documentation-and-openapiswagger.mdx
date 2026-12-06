@@ -1,0 +1,215 @@
+---
+id: "[6.12.0]"
+title: "Documentación de API y OpenAPI/Swagger"
+---
+
+# Documentación de API y OpenAPI/Swagger
+
+Un endpoint REST es tan útil como su documentación. OpenAPI (antes conocido como Swagger) es el formato estándar de la industria, legible por máquinas, para describir una API HTTP: sus rutas, formas de petición/respuesta, autenticación y códigos de error, de una manera que tanto humanos como herramientas (generadores de clientes, herramientas de pruebas, gateways de API) pueden consumir.
+
+---
+
+## Qué es realmente OpenAPI
+
+Un documento OpenAPI es un archivo YAML o JSON que describe la superficie de tu API. A grandes rasgos, tiene tres partes principales:
+
+- **`paths`**: cada ruta y método HTTP que expone tu API, con parámetros, cuerpos de petición y respuestas posibles.
+- **`components/schemas`**: formas de datos reutilizables (un `Product`, un `User`, un `Error`) referenciadas desde múltiples rutas para que definas cada forma una sola vez.
+- **`info`, `servers`, `security`**: metadatos: título y versión de la API, URLs base y cómo funciona la autenticación (API key, bearer token, OAuth2).
+
+Un extracto mínimo:
+
+```yaml
+openapi: 3.0.3
+info:
+  title: Task API
+  version: "1.0.0"
+paths:
+  /tasks/{id}:
+    get:
+      summary: Get a task by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The requested task
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "404":
+          description: Task not found
+components:
+  schemas:
+    Task:
+      type: object
+      properties:
+        id:
+          type: integer
+        text:
+          type: string
+        done:
+          type: boolean
+```
+
+Una vez que existe este documento, Swagger UI (o un renderizador equivalente) lo convierte en una página interactiva donde cualquiera puede explorar los endpoints y probar peticiones directamente desde el navegador, sin escribir una sola línea de código frontend.
+
+---
+
+## Spec-first vs code-first
+
+Hay dos maneras de llegar a ese archivo YAML:
+
+- **Spec-first**: escribe el documento OpenAPI a mano (o genéralo desde una herramienta de diseño) antes de escribir código, y luego implementa handlers que lo respeten. Esto mantiene el contrato estable y permite que los equipos de frontend y backend trabajen en paralelo a partir de una forma acordada.
+- **Code-first**: escribe primero los handlers en Go y anótalos con comentarios que una herramienta escanea para generar el documento OpenAPI automáticamente. `swaggo/swag` es la herramienta estándar para esto en el ecosistema Go.
+
+Ningún enfoque es universalmente "correcto": spec-first le va bien a equipos que valoran el contrato como fuente de verdad; code-first le va bien a equipos más pequeños que quieren que la documentación se quede físicamente junto al código que describe.
+
+---
+
+## Code-first con swaggo/swag
+
+```sh
+go install github.com/swaggo/swag/cmd/swag@latest
+go get github.com/swaggo/http-swagger
+```
+
+Anota un handler con comentarios estructurados directamente encima de su función:
+
+```go
+// GetTask godoc
+// @Summary      Get a task by ID
+// @Description  Returns a single task
+// @Tags         tasks
+// @Produce      json
+// @Param        id   path      int  true  "Task ID"
+// @Success      200  {object}  Task
+// @Failure      404  {object}  ErrorResponse
+// @Router       /tasks/{id} [get]
+func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
+	// ... handler body as in chapter 4 ...
+}
+```
+
+Ejecutar `swag init` escanea el código en busca de estas anotaciones con prefijo `@` y genera un paquete `docs/` que contiene el JSON/YAML de OpenAPI más un archivo Go que el router puede servir. Conectando los docs generados a tu mux de `net/http`:
+
+```go
+import httpSwagger "github.com/swaggo/http-swagger"
+
+mux.Handle("/swagger/", httpSwagger.WrapHandler)
+```
+
+Visitar `/swagger/index.html` ahora muestra una versión viva, navegable y testeable de la API, regenerada cada vez que vuelves a ejecutar `swag init` después de cambiar las anotaciones.
+
+<DeepDive title="Gin y Fiber tienen integraciones dedicadas">`swaggo` publica adaptadores específicos por framework: `gin-swagger` para Gin y un handler compatible con Fiber para Fiber, así que el mismo flujo de trabajo basado en anotaciones funciona sin importar qué framework de los capítulos anteriores estés usando; solo cambia la línea que conecta el handler de docs al router.</DeepDive>
+
+---
+
+## Ejemplo del mundo real: qué muestra Swagger UI
+
+Dada la anotación anterior, Swagger UI renderiza una entrada como:
+
+```
+GET /tasks/{id}
+  Parameters: id (integer, required, in path)
+  Responses:
+    200 - Task { id, text, done }
+    404 - ErrorResponse { error }
+  [Try it out]
+```
+
+Hacer clic en "Try it out", introducir un ID y ejecutar envía un `GET /tasks/3` real a tu servidor en marcha y muestra la respuesta real: útil para QA manual y para incorporar a un ingeniero nuevo que necesita entender rápidamente la forma de la API.
+
+---
+
+## Validar peticiones contra la spec
+
+Más allá de la visualización, un documento OpenAPI es verificable por máquinas: un middleware de validación de peticiones puede rechazar un payload que no coincide con el esquema antes de que tu handler lo vea, usando una biblioteca como `github.com/getkin/kin-openapi` para cargar la spec y comprobar las peticiones entrantes contra ella:
+
+```go
+import (
+	"log"
+	"net/http"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
+	legacyrouter "github.com/getkin/kin-openapi/routers/legacy"
+)
+
+var apiRouter routers.Router
+
+func init() {
+	loader := openapi3.NewLoader()
+	doc, err := loader.LoadFromFile("openapi.yaml")
+	if err != nil {
+		log.Fatal(err)
+	}
+	apiRouter, err = legacyrouter.NewRouter(doc)
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func validationMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		route, pathParams, err := apiRouter.FindRoute(r)
+		if err == nil {
+			reqValidationInput := &openapi3filter.RequestValidationInput{
+				Request: r, PathParams: pathParams, Route: route,
+			}
+			err := openapi3filter.ValidateRequest(
+				r.Context(), reqValidationInput,
+			)
+			if err != nil {
+				http.Error(
+					w, "request does not match API schema",
+					http.StatusBadRequest,
+				)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Esto convierte la spec de documentación pura en un contrato exigible: un cliente que envía un campo requerido extra o el tipo equivocado recibe un `400` de inmediato, sin necesidad de código en el handler para comprobarlo.
+
+---
+
+## Mantener la documentación honesta
+
+Una documentación que se desvía del comportamiento real de la API es peor que no tener documentación: engaña activamente. Algunas prácticas la mantienen fiable:
+
+- **Genera desde el código o el contrato, no mantengas a mano un documento separado.** Elijas la dirección que elijas (spec-first o code-first), deja que un artefacto sea la única fuente de verdad y deriva el otro de él.
+- **Valida la spec en CI.** Herramientas como `swag fmt` (para formatear anotaciones) o un linter de OpenAPI pueden detectar una spec rota o desactualizada antes de que se haga merge.
+- **Documenta las respuestas de error, no solo el camino feliz.** Un cliente que se integra contra tu API necesita saber cómo se ve un cuerpo `400` o `404` tanto como un `200`.
+- **Versiona la spec junto con la API misma**: cuando introduzcas `/v2/tasks`, publica un documento OpenAPI `v2` en lugar de mutar silenciosamente el `v1` (el versionado se cubre en profundidad en un capítulo posterior).
+
+<Axiom>La documentación que no se genera desde la misma fuente que tus handlers terminará mintiendo: trata la deriva entre ambas como un bug, no como un detalle de documentación.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**Ejecuté `swag init` pero `/swagger/index.html` sigue mostrando la forma de respuesta antigua: ¿qué se me escapa?**
+El paquete `docs/` generado solo refleja el estado de tus anotaciones con prefijo `@` en el momento de la última ejecución de `swag init`, así que cualquier comentario de handler que hayas editado desde entonces aún no se ha recogido. Vuelve a ejecutar `swag init` después de cada cambio de anotación, y trata olvidarlo como exactamente el tipo de deriva de spec contra el que advierte el capítulo.
+
+**¿Debo escribir el YAML de OpenAPI a mano o usar `swaggo/swag` para generarlo desde comentarios?**
+Depende de qué equipo es la fuente de verdad. Spec-first mantiene el contrato estable y permite que frontend y backend construyan en paralelo desde una forma acordada, mientras que code-first con `swaggo/swag` mantiene la documentación físicamente junto al handler que describe, que suele ser el valor por defecto más práctico para un equipo pequeño.
+
+**¿El botón "Try it out" de Swagger UI envía una petición falsa o de verdad llega a mi servidor?**
+Es una petición real: hacer clic en "Try it out" y ejecutar envía un `GET /tasks/3` honesto (o lo que describa la entrada) a tu servidor en marcha y muestra el cuerpo de respuesta real, no un ejemplo prefabricado. Eso es lo que lo hace útil para QA manual y para un ingeniero nuevo explorando el comportamiento real de la API.
+
+**Una vez que tengo un documento OpenAPI, ¿validar las peticiones contra él es opcional o pasa automáticamente?**
+Es totalmente opcional: la spec es solo documentación hasta que conectas algo como `github.com/getkin/kin-openapi` como middleware para comprobar de verdad las peticiones entrantes contra ella. Sin ese middleware, un cliente puede enviar un campo extra o el tipo equivocado y tu handler igual lo verá; el middleware mostrado en este capítulo es lo que convierte la spec en un contrato exigible que devuelve `400` cuando no coincide.
+
+**Si agrego un endpoint `/v2/tasks`, ¿edito el documento OpenAPI existente en su lugar?**
+No: publica un documento OpenAPI `v2` separado en lugar de mutar el `v1`, de la misma manera en que la API misma debería exponer `/v2/tasks` como una ruta nueva en lugar de cambiar silenciosamente el comportamiento de `/tasks`. Versionar la spec junto con la API evita que los clientes que siguen en `v1` se vean sorprendidos por un documento que ya no coincide con lo que están llamando.
+
+Con la superficie de la API ahora descubrible y documentada, el siguiente capítulo pasa a probar que realmente se comporta como se documenta: probar y mockear APIs en Go.

@@ -1,0 +1,167 @@
+---
+id: "[3.24.0]"
+title: "Proyectos del mundo real y estudios de caso"
+---
+
+# Proyectos del mundo real y estudios de caso
+
+> "Un arquitecto que solo ha mirado planos tarde o temprano necesita recorrer un edificio terminado. Este capítulo es ese recorrido: dar un paso atrás respecto a las técnicas individuales para ver cómo las piezas construidas a lo largo de la Parte 2 se combinan en los sistemas con los que realmente te encuentras en producción."
+
+---
+
+## La caja de herramientas hasta ahora
+
+A lo largo de esta parte del libro, ha surgido una y otra vez un conjunto coherente de bloques de construcción: sockets TCP y UDP, goroutines y channels para la concurrencia, context para la cancelación, HTTP y JSON para la comunicación estructurada, WebSockets para la mensajería bidireccional en tiempo real, enmarcado para la transferencia de archivos, manipulación de bytes para los proxies, resolución DNS, hole punching para conexiones peer-to-peer, autenticación y TLS para la seguridad, y prácticas de logging, testing y despliegue para que todo ello sea operable. Los sistemas reales rara vez son una técnica novedosa: son estas mismas primitivas, combinadas y superpuestas con un propósito concreto.
+
+Algunos estudios de caso lo hacen tangible.
+
+<Axiom>Los sistemas del mundo real rara vez se construyen con primitivas nuevas: son primitivas conocidas, compuestas bajo carga.</Axiom>
+
+---
+
+## Estudio de caso: un servidor de chat es un Slack simplificado
+
+La aplicación de chat de antes en esta parte (un servidor WebSocket que difunde mensajes a los clientes conectados) tiene arquitectónicamente la misma forma que una plataforma de chat en producción. Lo que separa la versión de juguete de algo como Slack no es un modelo de red distinto; es más de las mismas primitivas aplicadas a escala y superpuestas con preocupaciones adicionales:
+
+- **Persistencia:** los mensajes se escriben en una base de datos para que el historial sobreviva a un reinicio del servidor, en lugar de vivir solo en un slice en memoria.
+- **Escalado horizontal:** un solo proceso solo puede mantener un número limitado de conexiones WebSocket abiertas. Los sistemas en producción fragmentan a los usuarios entre muchas instancias y usan un bus de mensajes (como Redis pub/sub o Kafka) para repartir mensajes entre instancias: el mismo patrón de difusión a muchos receptores del capítulo de concurrencia, solo que con un broker de mensajes en lugar del channel en proceso.
+- **Autenticación:** cada conexión está vinculada a un usuario autenticado, usando los patrones de token del capítulo de autenticación, que normalmente se verifican durante el handshake de WebSocket antes de que se haga el upgrade de la conexión.
+- **Observabilidad:** los logs estructurados y las métricas de número de conexiones (del capítulo de logging y monitoreo) avisan a los operadores cuando el sistema está bajo estrés antes de que los usuarios empiecen a quejarse.
+
+Nada de esto requirió conceptos de red nuevos: requirió combinar los ya cubiertos con una capa de datos y una mentalidad operativa.
+
+<Warning title="Un lector lento puede bloquear toda la difusión">Un bucle de difusión ingenuo que hace `client.send <- msg` por cada cliente conectado se bloquea en el primer cliente cuyo channel de envío está lleno: una ruta de red lenta o un cliente que dejó de leer bloquea la entrega a todos los demás que esperan detrás en ese mismo bucle. Los servidores de chat en producción le dan al channel de salida de cada cliente un buffer acotado y un envío no bloqueante: si el buffer está lleno, o se descarta el mensaje para ese cliente y se cuenta como métrica, o se cierra directamente la conexión de ese cliente en lugar de dejar que un rezagado frene todo el fan-out.</Warning>
+
+<DeepDive title="Fan-out con una goroutine escritora por cliente">Una forma común para el lado de la difusión: una goroutine por cliente conectado, cada una leyendo de su propio channel con buffer y escribiendo en su propio socket, más una goroutine difusora compartida que reparte un mensaje entrante al channel de cada cliente con un `select` que también comprueba `default:` (descartar en vez de bloquear). Esto aísla la red lenta de un cliente de la conexión de todos los demás: la misma forma de «una goroutine propia por conexión, comunícate a través de un channel» de los capítulos de concurrencia, aplicada específicamente a la dirección de muchos escritores y un lector que requiere la difusión.</DeepDive>
+
+---
+
+## Estudio de caso: un balanceador de carga con proxy inverso
+
+El capítulo del proxy inverso construyó un `httputil.ReverseProxy` de un solo backend. Extenderlo a un balanceador de carga es cuestión de elegir *cuál* backend al que reenviar cada petición, y de rastrear la salud de los backends para que una instancia que falla deje de recibir tráfico:
+
+```go
+type backend struct {
+	url     *url.URL
+	healthy atomic.Bool
+}
+
+type loadBalancer struct {
+	backends []*backend
+	next     atomic.Uint64
+}
+
+func (lb *loadBalancer) pick() *backend {
+	// Simple round robin, skipping backends currently marked unhealthy.
+	for i := 0; i < len(lb.backends); i++ {
+		idx := lb.next.Add(1) % uint64(len(lb.backends))
+		b := lb.backends[idx]
+		if b.healthy.Load() {
+			return b
+		}
+	}
+	return nil
+}
+
+func (lb *loadBalancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b := lb.pick()
+	if b == nil {
+		http.Error(w, "no healthy backends", http.StatusServiceUnavailable)
+		return
+	}
+	proxy := httputil.NewSingleHostReverseProxy(b.url)
+	proxy.ServeHTTP(w, r)
+}
+```
+
+<Warning title="No reconstruyas el proxy en cada petición">`httputil.NewSingleHostReverseProxy` es lo bastante barato como para permitirte llamarlo por petición en un ejemplo de juguete, pero aun así asigna un nuevo `ReverseProxy` (y su `Director` por defecto) en cada llamada: trabajo desperdiciado bajo carga real, y tira cualquier personalización por backend (un `Transport` propio con connection pooling, un `ErrorHandler` propio) que querrías configurar una sola vez. Construye un `*httputil.ReverseProxy` por backend cuando se construye la lista de backends, guárdalo en la struct `backend`, y haz que `ServeHTTP` solo llame a `b.proxy.ServeHTTP(w, r)`.</Warning>
+
+Una goroutine en segundo plano consulta periódicamente el endpoint `/health` de cada backend (el mismo patrón de health check del capítulo de despliegue) y cambia `healthy` en consecuencia:
+
+```go
+func (lb *loadBalancer) healthCheckLoop(client *http.Client) {
+	for {
+		for _, b := range lb.backends {
+			req, err := http.NewRequest(
+				http.MethodGet, b.url.String()+"/health", nil,
+			)
+			if err != nil {
+				b.healthy.Store(false)
+				continue
+			}
+			resp, err := client.Do(req)
+			ok := err == nil && resp.StatusCode == http.StatusOK
+			b.healthy.Store(ok)
+			if resp != nil {
+				resp.Body.Close()
+			}
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+```
+
+<Warning title="Un http.Get sin más nunca expira por sí solo">La llamada original `http.Get(url)` no tiene deadline: si un backend acepta la conexión TCP pero luego se cuelga sin responder, ese health check se bloquea hasta que entren en juego los límites de conexión/lectura del sistema operativo, mucho más que el intervalo de comprobación de 5 segundos, retrasando cada health check de los demás backends detrás de él en el mismo bucle. Pasar un `client` construido con `&http.Client{Timeout: 2 * time.Second}` (como se usa arriba) acota cada comprobación, para que un backend atascado no pueda estancar los health checks del resto del pool.</Warning>
+
+```go
+go lb.healthCheckLoop(&http.Client{Timeout: 2 * time.Second})
+```
+
+<DeepDive title="Por qué el round robin que «salta los no sanos» puede ser desigual">El bucle de `pick` de arriba incrementa un contador compartido y salta los backends no sanos, lo que lo mantiene simple y sin bloqueos, pero no es perfectamente justo: si un backend oscila entre sano y no sano, las peticiones que habrían ido a él las absorbe de forma desigual el backend que toque a continuación en la rotación en ese momento, en lugar de repartirse uniformemente entre los supervivientes. Los balanceadores de carga en producción suelen mantener una lista aparte de backends actualmente sanos (reconstruida cada vez que corre el bucle de health check) y hacen round robin solo sobre esa lista, o ponderan la selección según el número de conexiones actuales o la latencia de respuesta de cada backend en lugar de una rotación pura.</DeepDive>
+
+[Ejercicio: balanceador de carga round robin](../../exercises/part2/24-load-balancer/main.go)
+
+Esto es el capítulo del proxy inverso, los health checks del capítulo de despliegue y el patrón de goroutine en segundo plano del capítulo de concurrencia, combinados en una pieza de infraestructura pequeña pero genuinamente útil: la misma arquitectura, simplificada, que hay detrás de herramientas como NGINX o el pool de backends de un balanceador de carga en la nube.
+
+**Pruébalo tú mismo:** agrega un contador `requests atomic.Uint64` a `backend`, increméntalo en `ServeHTTP` justo antes de hacer el proxy, y expón un pequeño endpoint `/stats` en el propio balanceador de carga que imprima la URL, la salud y el número de peticiones de cada backend como JSON. Observar esos contadores mientras matas y reinicias un backend es una forma rápida y concreta de confirmar que el bucle de health check y la lógica de salto de `pick` realmente funcionan juntos, en lugar de confiar en que lo hacen.
+
+---
+
+## Estudio de caso: una herramienta de sincronización de archivos
+
+Combina el protocolo de enmarcado del capítulo de transferencia de archivos con los capítulos de DNS y de travesía de NAT, y tienes el esbozo de una herramienta de sincronización de archivos peer-to-peer: los peers se registran en un servidor de rendezvous, perforan el NAT para alcanzarse directamente, y luego intercambian archivos usando el protocolo de enmarcado con prefijo de longitud, con un checksum (como en la sección de integridad del capítulo de transferencia de archivos) que confirma que cada archivo llegó intacto. Añade TLS para la transferencia real y autenticación basada en tokens para que solo los dispositivos emparejados puedan sincronizarse entre sí, y la forma es reconociblemente similar a las herramientas de sincronización de archivos de consumo que evitan enrutar cada transferencia a través de un servidor central.
+
+<DeepDive title="El hole punching no siempre funciona">La técnica de hole punching del capítulo de travesía de NAT falla directamente contra NATs simétricos, que asignan un puerto externo diferente a cada destino con el que habla el cliente, lo que derrota el truco de «decirle al peer qué puerto esperar» en el que se basa toda la técnica. Las herramientas peer-to-peer en producción lo manejan recurriendo a un relay: si un intento de conexión directa agota el timeout tras una ventana corta, ambos peers transmiten sus datos a través de un servidor relay con el que ambos ya tienen una conexión (el mismo papel que juega el servidor de rendezvous, extendido para también reenviar bytes). Es más lento y le cuesta ancho de banda al operador del relay, pero es la diferencia entre «funciona en la mayoría de las redes» y «funciona en todas las redes», que es exactamente el tradeoff que hacen protocolos como el fallback TURN de WebRTC.</DeepDive>
+
+---
+
+## Estudio de caso: un agente de monitoreo
+
+Un agente pequeño que corre en muchas máquinas, recopila métricas (CPU, memoria, conexiones abiertas) y las reporta a un colector central toca casi todos los capítulos de esta parte a la vez: un cliente UDP o HTTP que envía datos con un temporizador, `context.WithTimeout` acotando cada envío para que un colector lento no frene al agente, logging estructurado para sus propios eventos operativos, y un apagado ordenado para que un reinicio no pierda el último lote de métricas pendientes. Esto es, en miniatura, lo que realmente hacen herramientas como node_exporter o el agente de monitoreo de un proveedor de nube.
+
+<Warning title="Los reintentos ingenuos pueden convertir un parpadeo en una caída">Un agente que reintenta un envío fallido de inmediato, con un intervalo fijo, en miles de máquinas a la vez, las sincroniza a todas para enviar sus reintentos en el mismo momento: una estampida autoinfligida que puede convertir un hipo breve del colector en una sobrecarga sostenida solo por el tráfico de reintentos. La solución estándar es el backoff exponencial con jitter: cada reintento espera aproximadamente el doble que el anterior, más una fracción aleatoria, para que los reintentos de distintos agentes se repartan en el tiempo en lugar de llegar a la vez: ```go func backoff(attempt int) time.Duration { base := time.Second * time.Duration(1<<attempt) // 1s, 2s, 4s, ... jitter := time.Duration(rand.Int63n(int64(base) / 2)) return base + jitter } ```</Warning>
+
+---
+
+## Qué tienen en común estos estudios de caso
+
+Ninguno introdujo un concepto de red fundamentalmente nuevo más allá de lo que ya cubrieron los capítulos anteriores. Lo que cambió fue la composición: tomar un proxy y añadirle selección de backends, tomar un protocolo de transferencia de archivos y añadirle descubrimiento de peers, tomar un cliente HTTP y añadirle planificación y resiliencia. Esta es la imagen honesta de la mayoría del software de red del mundo real: un conjunto pequeño de primitivas bien entendidas, combinadas deliberadamente, con las preocupaciones operativas (logging, testing, despliegue, seguridad) tratadas como partes de primera clase del diseño en lugar de como una idea de último momento.
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué el bucle de difusión del servidor de chat se bloquea para todos cuando solo un cliente es lento?**
+Porque una difusión ingenua que hace `client.send <- msg` en un bucle simple se bloquea en el primer channel que está lleno, y todos los clientes que esperan detrás de ese en el mismo bucle también se ven retrasados. La solución no es una estructura de datos más inteligente, sino un buffer acotado por cliente más un envío no bloqueante: si el channel de un cliente está lleno, descarta el mensaje para ese cliente (y cuéntalo) o cierra su conexión, en lugar de dejar que un rezagado frene la entrega a todos los demás.
+
+**Si `httputil.NewSingleHostReverseProxy` es tan fácil de llamar, ¿por qué no llamarlo simplemente dentro de `ServeHTTP` como muestra la versión más simple?**
+Porque asigna un nuevo `ReverseProxy` y su `Director` por defecto en cada petición, lo cual es trabajo desperdiciado bajo carga real y descarta cualquier personalización por backend (un `Transport` propio con su pool de conexiones, un `ErrorHandler` propio) que de otro modo querrías configurar una sola vez. Construye un `*httputil.ReverseProxy` por backend cuando se construye la lista de backends y reutilízalo en cada petición.
+
+**¿Por qué el round robin del balanceador de carga se siente desigual cuando un backend no deja de oscilar entre sano y no sano?**
+El bucle de `pick` incrementa un contador compartido y simplemente salta los backends no sanos, lo cual es simple y sin bloqueos pero no perfectamente justo: las peticiones que habrían ido a un backend oscilante las absorbe de forma desigual el backend en el que cae el contador a continuación, en lugar de repartirse uniformemente. Los balanceadores de carga en producción suelen mantener una lista aparte de backends actualmente sanos, reconstruida a medida que se completan los health checks, y hacen round robin solo sobre esa lista.
+
+**¿Por qué el estudio de caso del agente de monitoreo se molesta con el backoff exponencial en lugar de reintentar los envíos fallidos de inmediato?**
+Porque un reintento inmediato y con intervalo fijo en miles de agentes los sincroniza a todos para reenviar en el mismo instante, convirtiendo un hipo breve del colector en una estampida autoinfligida. El backoff exponencial con jitter reparte los reintentos en el tiempo en lugar de hacerlos a la vez, que es la diferencia entre un parpadeo que se resuelve solo y una caída causada por el propio tráfico de reintentos.
+
+**¿Requieren estos estudios de caso aprender técnicas de red nuevas más allá de lo que ya cubrió la Parte 2?**
+No, y ese es precisamente el punto de este capítulo: un balanceador de carga es un proxy inverso más selección de backends y health checks, una herramienta de sincronización de archivos es enmarcado más travesía de NAT más autenticación, y un agente de monitoreo es un cliente HTTP o UDP más planificación y apagado ordenado. Cada estudio de caso aquí recombina primitivas de capítulos anteriores en lugar de introducir algo genuinamente nuevo, que es exactamente lo que hace que los sistemas reales de producción intimiden menos una vez que has visto el patrón.
+
+---
+
+## Puntos clave
+
+- Los sistemas de red en producción rara vez se construyen con técnicas nuevas y exóticas: componen las mismas primitivas cubiertas a lo largo de esta parte.
+- Un balanceador de carga es un proxy inverso más selección de backends más health checks.
+- Una herramienta de sincronización peer-to-peer es un protocolo de transferencia de archivos más travesía de NAT más autenticación y TLS.
+- Un agente de monitoreo es un cliente HTTP o UDP más planificación, timeouts y apagado ordenado.
+- Leer los sistemas reales de esta manera, como combinaciones de piezas conocidas, los hace mucho menos intimidantes de estudiar o construir por tu cuenta.

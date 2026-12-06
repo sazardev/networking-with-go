@@ -1,0 +1,312 @@
+---
+id: "[3.25.0]"
+title: "Protocolos de correo: teoría e implementación en Go"
+---
+
+# Protocolos de correo: teoría e implementación en Go
+
+> "Allá en el capítulo de DNS, `net.LookupMX("example.com")` devolvía los servidores de correo responsables de un dominio, y el capítulo pasaba a otra cosa sin explicar qué hacen realmente esos servidores con un mensaje cuando llega. Esta es esa explicación — y, desde el otro extremo, cómo un programa Go construye desde cero un mensaje que vale la pena enviar."
+
+---
+
+## Repaso: tres protocolos, tres tareas
+
+El capítulo de la Parte 1 sobre protocolos comunes ya dejaba claro por qué el correo necesita tres protocolos separados en lugar de uno: SMTP solo envía, POP3 descarga y borra, IMAP sincroniza. Este capítulo da por sentada esa división del trabajo y le da a cada lado código Go de verdad, además de suficiente formato de transmisión — headers, MIME — como para entender qué está haciendo realmente ese código.
+
+Un repaso rápido, ahora con el detalle que importa cuando empiezas a escribir código:
+
+- **SMTP** (puerto 25 entre servidores, 587 para que un cliente envíe correo nuevo, 465 históricamente para TLS implícito) — un protocolo **push**. Solo mueve un mensaje hacia su siguiente salto; nunca recoge nada de vuelta.
+- **POP3** (puerto 110, 995 con TLS implícito) — descarga los mensajes a un solo dispositivo y normalmente los borra del servidor después. Simple, y pensado para un mundo en el que "un solo dispositivo" era una suposición segura.
+- **IMAP** (puerto 143, 993 con TLS implícito) — mantiene el correo en el servidor y sincroniza el estado leído/no leído y la estructura de carpetas entre todos los dispositivos que se conectan.
+
+La biblioteca estándar de Go refleja esa división de forma desigual, y a propósito: `net/smtp` incluye un cliente SMTP completo, porque *enviar* un correo de notificación es lo bastante común como para que la biblioteca estándar lo cubra directamente. Leer la estructura de un mensaje que ya tienes es trabajo de `net/mail`. Ni POP3 ni IMAP tienen cliente en la biblioteca estándar — una carencia que este capítulo explica en lugar de disimular.
+
+<Axiom>La biblioteca estándar de Go te ayuda a enviar una carta y a leer una que ya está en tu escritorio — no va a caminar hasta el buzón por ti.</Axiom>
+
+---
+
+## Anatomía de un mensaje de correo
+
+Cada correo, sin importar qué protocolo lo transportó, es un bloque de texto que sigue la RFC 5322 (las reglas de header/cuerpo) y, para todo lo que va más allá de texto plano, MIME (RFC 2045-2049) por encima.
+
+**Los headers** van primero, uno por línea, `Name: value`:
+
+```
+From: "Ada Lovelace" <ada@example.com>
+To: alan@example.com
+Subject: Re: the analytical engine
+Date: Tue, 14 Jul 2026 10:15:00 -0500
+Message-ID: <20260714151500.GA1234@example.com>
+Content-Type: text/plain; charset=utf-8
+```
+
+luego una **línea en blanco**, y después el **cuerpo** — la misma forma header/línea en blanco/cuerpo que una petición HTTP del capítulo de HTTP, y no es casualidad: ambos protocolos descienden de la misma era de formatos de transmisión simples, orientados a líneas y basados en texto.
+
+`Content-Type` es donde MIME toma el control. Un mensaje de texto plano declara `text/plain`; algo más rico — HTML, una imagen inline, un adjunto — necesita `multipart/*`, que anida varios subcuerpos dentro de un mismo mensaje, cada uno separado por una cadena boundary que declara el header de nivel superior:
+
+```
+Content-Type: multipart/mixed; boundary="sep123"
+
+--sep123
+Content-Type: text/plain; charset=utf-8
+
+Here's the file you asked for.
+
+--sep123
+Content-Type: application/pdf; name="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJ...
+--sep123--
+```
+
+Los adjuntos binarios se codifican como texto base64 precisamente porque SMTP, nacido en 1982 (RFC 821), solo prometía transporte seguro de ASCII de 7 bits — una restricción que MIME sorteó en lugar de eliminar.
+
+<DeepDive title="¿Por qué no simplemente ampliar SMTP para que transporte bytes crudos?">Extensiones posteriores (8BITMIME, SMTPUTF8) sí permiten que un servidor moderno acepte contenido de 8 bits y UTF-8 directamente, pero un mensaje aún puede cruzar servidores que no las soportan, y nunca hubo una forma práctica de forzar a todos los servidores de correo del mundo a actualizarse a la vez. Base64 esquiva toda la cuestión: recodifica datos binarios arbitrarios como texto ASCII de 7 bits, así que sobrevive a ser retransmitido por cualquier servidor SMTP jamás construido, viejo o nuevo, sin que ninguno de los dos lados necesite conocer o importarle la extensión.</DeepDive>
+
+<Axiom>MIME no cambió lo que SMTP podía transportar — solo le enseñó a cada adjunto a disfrazarse de texto plano.</Axiom>
+
+---
+
+## Implementación en Go: enviar correo con net/smtp
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/smtp"
+)
+
+func main() {
+	from := "sender@example.com"
+	to := []string{"recipient@example.com"}
+	msg := []byte(
+		"From: sender@example.com\r\n" +
+			"To: recipient@example.com\r\n" +
+			"Subject: Hello from Go\r\n" +
+			"\r\n" +
+			"This is a plain-text email sent from net/smtp.\r\n")
+
+	auth := smtp.PlainAuth(
+		"", from, "app-password", "smtp.example.com")
+	err := smtp.SendMail(
+		"smtp.example.com:587", auth, from, to, msg)
+	if err != nil {
+		fmt.Println("send error:", err)
+		return
+	}
+	fmt.Println("sent")
+}
+```
+
+Fíjate en que el mensaje lleva sus propios headers `From`/`To`/`Subject`, completamente separados de los argumentos `from`/`to` que se pasan a `SendMail`. Esos argumentos controlan el sobre SMTP (`MAIL FROM`/`RCPT TO`), que es lo que realmente enruta el mensaje; los headers son solo texto que muestra un cliente de correo. Un mensaje puede tener legalmente un header `From` que no coincida en absoluto con el remitente de su sobre — exactamente el hueco que SPF y DKIM, cubiertos más adelante en este capítulo, existen para vigilar.
+
+<DeepDive title="Qué negocia realmente SendMail">`smtp.SendMail` se conecta en texto plano, envía `EHLO`, y — solo si el servidor anuncia la extensión `STARTTLS` en su respuesta — actualiza esa misma conexión TCP a TLS antes de que ocurra nada más. Por eso el puerto 587 funciona sobre un socket que empieza sin cifrar: STARTTLS lo convierte en uno cifrado a mitad de la conversación, a diferencia del puerto 465 (`smtps`), que está cifrado desde el primer byte. `smtp.PlainAuth` va un paso más allá por su cuenta: su método `Start` se niega a entregar credenciales a menos que la conexión ya esté protegida con TLS (o el servidor sea literalmente `localhost`), y devuelve un error de "unencrypted connection" en lugar de emitir alguna vez `AUTH PLAIN` en claro.</DeepDive>
+
+<Warning title="net/smtp es intencionalmente minimalista">`net/smtp` no tiene lógica de reintentos, ni pool de conexiones, ni helpers para construir MIME — te entrega un `Client` que habla comandos SMTP crudos y un wrapper de conveniencia `SendMail` para el caso común. Para todo lo que vaya más allá de un correo de notificación simple y ocasional, la mayoría de los programas Go o construyen los mensajes MIME a mano (lo verás a continuación) o recurren a una biblioteca de correo de terceros mantenida, en lugar de manejar `net/smtp` directamente contra las manías de un proveedor real.</Warning>
+
+---
+
+## Construir un mensaje MIME con un adjunto
+
+`net/smtp` solo acepta bytes crudos para el mensaje — construir algo más allá de texto plano significa armar tú mismo la estructura MIME, que es exactamente para lo que sirve `mime/multipart`:
+
+```go
+func buildMessage(
+	from, to, subject, bodyText, filename string, attachment []byte,
+) []byte {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+
+	fmt.Fprintf(&buf, "From: %s\r\n", from)
+	fmt.Fprintf(&buf, "To: %s\r\n", to)
+	fmt.Fprintf(&buf, "Subject: %s\r\n", subject)
+	fmt.Fprintf(&buf, "MIME-Version: 1.0\r\n")
+	fmt.Fprintf(&buf,
+		"Content-Type: multipart/mixed; boundary=%q\r\n\r\n",
+		writer.Boundary())
+
+	textPart, _ := writer.CreatePart(textproto.MIMEHeader{
+		"Content-Type": {"text/plain; charset=utf-8"},
+	})
+	textPart.Write([]byte(bodyText))
+
+	attachPart, _ := writer.CreatePart(textproto.MIMEHeader{
+		"Content-Type":              {"application/octet-stream"},
+		"Content-Transfer-Encoding": {"base64"},
+		"Content-Disposition": {
+			fmt.Sprintf(`attachment; filename=%q`, filename),
+		},
+	})
+	encoded := make(
+		[]byte, base64.StdEncoding.EncodedLen(len(attachment)))
+	base64.StdEncoding.Encode(encoded, attachment)
+	attachPart.Write(encoded)
+
+	writer.Close()
+	return buf.Bytes()
+}
+```
+
+[Ejercicio: Enviar correo con adjunto](../../exercises/part2/25-email-send/main.go)
+
+`multipart.NewWriter` genera su propio boundary aleatorio al crearse; llamar a `writer.Boundary()` recupera esa cadena exacta para que el header y los separadores reales del cuerpo siempre coincidan — elegir a mano tu propia cadena boundary arriesga que choque accidentalmente con algo que ya está dentro del texto del cuerpo. `writer.Close()` al final escribe el marcador de cierre `--boundary--`; olvidarlo deja la última parte técnicamente sin terminar.
+
+<Warning title="El MIME real divide base64 cada 76 caracteres">Este ejemplo escribe todo el bloque base64 en una sola línea sin cortes por legibilidad. La RFC 2045 en realidad exige líneas codificadas de no más de 76 caracteres, y aunque la mayoría de los clientes modernos toleran líneas más largas de todos modos, un servidor estricto o un cliente antiguo podría no hacerlo. `base64.NewEncoder` envuelto alrededor de un `io.Writer` que divide líneas (o una biblioteca como `gomail`) te da un corte de líneas totalmente conforme a la especificación sin tener que implementarlo a mano.</Warning>
+
+---
+
+## Implementación en Go: analizar correo con net/mail
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/mail"
+	"strings"
+)
+
+const raw = "From: \"Ada Lovelace\" <ada@example.com>\r\n" +
+	"To: alan@example.com\r\n" +
+	"Subject: Re: the analytical engine\r\n" +
+	"MIME-Version: 1.0\r\n" +
+	"Content-Type: multipart/mixed; boundary=\"sep123\"\r\n" +
+	"\r\n" +
+	"--sep123\r\n" +
+	"Content-Type: text/plain; charset=utf-8\r\n" +
+	"\r\n" +
+	"Looking forward to your notes.\r\n" +
+	"--sep123--\r\n"
+
+func main() {
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		fmt.Println("parse error:", err)
+		return
+	}
+
+	from, err := mail.ParseAddress(msg.Header.Get("From"))
+	if err == nil {
+		fmt.Printf("From: %s <%s>\n", from.Name, from.Address)
+	}
+	fmt.Println("Subject:", msg.Header.Get("Subject"))
+
+	mediaType, params, err := mime.ParseMediaType(
+		msg.Header.Get("Content-Type"))
+	if err != nil {
+		fmt.Println("content-type error:", err)
+		return
+	}
+	if !strings.HasPrefix(mediaType, "multipart/") {
+		body, _ := io.ReadAll(msg.Body)
+		fmt.Println("Body:", string(body))
+		return
+	}
+
+	reader := multipart.NewReader(msg.Body, params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		data, _ := io.ReadAll(part)
+		fmt.Printf("part %q: %d bytes\n",
+			part.Header.Get("Content-Type"), len(data))
+	}
+}
+```
+
+[Ejercicio: Analizar correo](../../exercises/part2/25-email-parse/main.go)
+
+`mail.ReadMessage` separa los headers del cuerpo y nada más — `msg.Body` son solo los bytes crudos después de la línea en blanco, marcadores boundary incluidos si el mensaje original era multipart. No tiene ni idea de si ese cuerpo está estructurado, codificado en base64 o es texto plano; `mime.ParseMediaType` y `mime/multipart` son el paso aparte que realmente recorre esa estructura, y decodificar el `Content-Transfer-Encoding` propio de cada parte (base64, quoted-printable) es otro paso más, normalmente con `encoding/base64` o `mime/quotedprintable`.
+
+<Warning title="net/mail nunca decodifica MIME por ti">Tratar `msg.Body` como el cuerpo final y legible del mensaje es un primer error común: para cualquier mensaje `multipart/*`, ese cuerpo crudo todavía contiene los headers de cada parte y las líneas boundary que las separan, completamente sin decodificar. Comprueba siempre `Content-Type` primero y deriva a `mime/multipart` cuando diga `multipart/*`, exactamente como hace el ejemplo de arriba, en lugar de asumir que `msg.Body` por sí solo cuenta alguna vez toda la historia.</Warning>
+
+---
+
+## Recibir correo: por qué no hay net/imap
+
+La biblioteca estándar de Go te da exactamente una capacidad de correo sin dependencias externas: enviar un mensaje. Leer de verdad el contenido de un buzón por IMAP o POP3 necesita un cliente con estado y de larga vida — selección de buzón, UIDs de mensajes, búsqueda y (para que algo responda) una forma de enterarte en el instante en que llega correo nuevo — lo bastante complejo como para que los autores de la biblioteca estándar evidentemente juzgaran que no pertenecía junto a la superficie comparativamente pequeña de `net/smtp`.
+
+En la práctica, casi todos los programas Go que leen un buzón recurren a una biblioteca de terceros:
+
+- **`github.com/emersion/go-imap`** — el cliente IMAP para Go más completo y activamente mantenido, que cubre selección de buzón, búsqueda, descarga de mensajes y el comando `IDLE` que se describe abajo.
+- **`github.com/knadh/go-pop3`** — un cliente POP3 pequeño y enfocado, útil para el cada vez más raro servicio de correo que todavía solo habla POP3.
+
+La forma de trabajar con cualquiera de los dos es la misma sin importar cuál elijas: abrir una conexión TLS al servidor de correo, autenticarte, seleccionar un buzón (solo IMAP — POP3 no tiene concepto de carpetas), y luego buscar o listar mensajes y descargar los que quieras por su ID.
+
+<DeepDive title="IDLE: cómo un cliente de correo se entera del correo nuevo al instante">Sin él, comprobar si hay correo nuevo significa hacer sondeo — reconectarse y relanzar una búsqueda con un temporizador, desperdiciando round trips y perdiendo todo lo que llegue entre sondeos. El comando `IDLE` de IMAP (RFC 2177) permite a un cliente mantener una conexión abierta y recibir una notificación no solicitada en el momento en que llega correo nuevo al buzón seleccionado — lo más cerca que está el correo de un long-poll o un push estilo WebSocket, construido sobre una extensión de protocolo de 1997, décadas antes de que cualquiera de los dos se volviera un patrón web común.</DeepDive>
+
+---
+
+## Seguridad: STARTTLS, SPF, DKIM y DMARC
+
+La tabla de tipos de registro del capítulo de DNS mencionaba que los registros TXT se usan para la "política de correo SPF/DKIM" sin explicar qué hace realmente esa política. Aquí está el resto de la historia:
+
+- **SPF (Sender Policy Framework):** un registro TXT de DNS que lista qué servidores de correo tienen permitido enviar correo diciendo venir de un dominio. Un servidor receptor comprueba la dirección IP del servidor que se conecta contra esa lista.
+- **DKIM (DomainKeys Identified Mail):** el servidor que envía firma criptográficamente cada mensaje saliente con una clave privada; la clave pública correspondiente necesaria para verificar esa firma se publica como — de nuevo — un registro TXT de DNS. Una firma válida demuestra que el mensaje no se alteró en tránsito y que realmente pasó por un servidor en el que confía el dueño del dominio.
+- **DMARC:** se apoya en ambos, publicado como otro registro TXT más, y le dice a un servidor receptor qué hacer cuando las comprobaciones SPF o DKIM fallan para correo que dice ser de este dominio — ponerlo en cuarentena, rechazarlo directamente o simplemente reportar el fallo al dueño del dominio.
+
+Los tres existen porque el diseño original de SMTP acepta alegremente un header `From` que dice ser cualquiera — el protocolo en sí no tiene concepto de probar quién está enviando realmente.
+
+<Warning title="El arranque en texto plano de STARTTLS es un punto débil real e históricamente explotado">Como una conexión STARTTLS empieza en texto plano y solo se actualiza a TLS a mitad de la conversación, un atacante de red situado en el camino puede intentar interferir con esa actualización — por ejemplo inyectando o eliminando la respuesta que anuncia soporte de STARTTLS — para engañar a un cliente desprevenido y hacerle caer en enviar credenciales o correo en claro. Investigadores de seguridad han demostrado exactamente esta clase de debilidad de inyección de comandos contra software de correo real en el pasado. Los clientes modernos tratan una respuesta STARTTLS ausente o malformada como un fallo duro en lugar de una degradación silenciosa, pero es un buen recordatorio de que "cifrado, con el tiempo" es una garantía estrictamente más débil que "cifrado desde el primer byte" — que es exactamente por lo que los puertos con TLS implícito (465, 993, 995) siguen existiendo junto a sus equivalentes STARTTLS.</Warning>
+
+<Axiom>Cada capa de seguridad de correo añadida desde 1982 existe para responder una pregunta que SMTP nunca se planteó: ¿eres de verdad quien dices ser?</Axiom>
+
+---
+
+## Pruébalo tú mismo: un notificador de correo con reintentos
+
+Amplía el emisor de `net/smtp` de este capítulo hasta algo más cercano a un uso en producción:
+
+1. Envuelve la llamada a `smtp.SendMail` en un bucle de reintentos con
+   backoff exponencial — el mismo patrón que usa el ejercicio del
+   resolver DNS con fallback y el cliente TCP de transferencia de
+   archivos con reintentos de capítulos anteriores de este libro. Que
+   un servidor de correo rechace una conexión bajo una carga
+   momentánea es lo bastante común como para que un solo intento
+   fallido no deba ser el final de la historia.
+2. Cuando se agoten todos los reintentos, escribe el mensaje fallido
+   en disco en lugar de perderlo en silencio — una versión mínima de
+   la misma idea de "dead letter" que las colas de mensajes usan para
+   entregas que nunca tienen éxito.
+3. Comprueba específicamente el error de "unencrypted connection" de
+   `smtp.PlainAuth`, y falla rápido sin reintentar cuando lo veas —
+   reintentar una conexión que se niega a autenticarse por razones de
+   seguridad solo desperdicia tiempo persiguiendo un fallo que nunca
+   se resolverá solo.
+
+---
+
+## Preguntas frecuentes
+
+**¿Puedo usar la biblioteca estándar de Go para leer mi bandeja de entrada igual que `net/smtp` me deja enviar correo?**
+No — la biblioteca estándar cubre el envío (`net/smtp`) y el análisis de un mensaje que ya tienes (`net/mail`), pero nada para conectarte de verdad a un buzón por IMAP o POP3. Esa carencia es deliberada y no un descuido; recurre a un cliente de terceros mantenido como `github.com/emersion/go-imap` para todo lo que necesite descargar o buscar contenido real de un buzón.
+
+**¿Por qué el header `From` de un mensaje no siempre coincide con quien lo envió realmente?**
+Porque el sobre de SMTP (la dirección `MAIL FROM` que `smtp.SendMail` usa para enrutar el mensaje) y el header `From` dentro del cuerpo del mensaje son dos cosas completamente separadas, y nada impide que no coincidan. Ese hueco entre "quién lo envió de verdad" y "quién dice el mensaje que lo envió" es precisamente el problema que SPF, DKIM y DMARC existen para cerrar, comprobando la identidad del servidor emisor y una firma criptográfica contra registros DNS que publicó el dueño real del dominio.
+
+**¿Es STARTTLS en el puerto 587 realmente tan seguro como el TLS implícito del puerto 465?**
+Con un cliente y un servidor totalmente actualizados, efectivamente sí — pero STARTTLS conlleva un paso extra que el TLS implícito no tiene: la conexión existe brevemente en texto plano antes de actualizarse, que es exactamente el momento en el que históricamente ha intentado interferir un atacante de red. El TLS implícito esquiva toda esa clase de problema al estar cifrado desde el primer byte, y por eso sigue ofreciéndose como alternativa en lugar de haberse retirado del todo en favor de STARTTLS.
+
+**¿Por qué mi adjunto codificado en base64 se ve bien en algunos clientes de correo pero roto en otros?**
+Muy probablemente porque los datos codificados no están cortados a 76 caracteres por línea como realmente exige la RFC 2045 — muchos clientes modernos toleran una sola línea sin cortes, como hace el ejemplo de este capítulo por simplicidad, pero un cliente más estricto o uno antiguo puede que no. Cortar las líneas con `base64.NewEncoder` y un writer que las divida (o una biblioteca de correo completa) produce una salida conforme en todas partes, no solo en el cliente con el que casualmente probaste.
+
+**¿Necesito una biblioteca de correo completa solo para construir un mensaje multipart con un adjunto?**
+No necesariamente — `mime/multipart` de la biblioteca estándar, combinado con `net/textproto.MIMEHeader` para los headers de cada parte, basta para construir a mano un mensaje `multipart/mixed` correcto, exactamente como se muestra en este capítulo. Una biblioteca de terceros se gana su lugar cuando necesitas cosas que la biblioteca estándar no ofrece de serie, como el corte de líneas base64 conforme a la RFC 2045 o helpers de más alto nivel para cuerpos HTML con imágenes inline.
+
+---
+
+## Puntos clave
+
+- SMTP envía, POP3 descarga y borra, IMAP sincroniza — la biblioteca estándar de Go solo incluye cliente para el primero de los tres.
+- Cada correo son headers, una línea en blanco y un cuerpo; `Content-Type: multipart/*` anida varios subcuerpos detrás de una cadena boundary, que es lo que hace posibles los adjuntos.
+- `net/smtp.SendMail` negocia STARTTLS automáticamente cuando el servidor lo ofrece, y `smtp.PlainAuth` se niega a autenticarse sobre una conexión que no cree cifrada.
+- Construye mensajes MIME con `mime/multipart` y `net/textproto.MIMEHeader`; parsea a la inversa con `net/mail` para los headers y `mime`/`mime/multipart` para el cuerpo — `net/mail` por sí solo nunca decodifica estructura multipart.
+- Leer un buzón real necesita un cliente IMAP o POP3 de terceros (`emersion/go-imap`, `knadh/go-pop3`); el comando `IDLE` de IMAP es lo que permite a un cliente enterarse del correo nuevo al instante en lugar de hacer sondeo.
+- SPF, DKIM y DMARC — todos publicados como registros TXT de DNS — existen para responder la única pregunta que SMTP nunca hace: ¿este remitente es quien dice ser?

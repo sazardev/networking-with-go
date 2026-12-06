@@ -1,0 +1,174 @@
+---
+id: "[5.4.0]"
+title: "Escaneo y enumeración de red con Go"
+---
+
+# Escaneo y enumeración de red con Go
+
+> "Antes de que un inspector de viviendas dé el visto bueno a una casa, revisa cada puerta, cada ventana y cada toma de corriente. El escaneo de red es esa inspección, ejecutada contra una máquina en lugar de un edificio."
+
+---
+
+## Qué significan realmente el escaneo y la enumeración
+
+El **escaneo** responde a la pregunta "¿qué es alcanzable?" — qué hosts están vivos, qué puertos están abiertos en ellos. La **enumeración** va un nivel más profundo: "¿qué se está ejecutando realmente ahí?" — capturando banners de servicio, versiones de protocolo y otros detalles que convierten un simple número de puerto en algo que puedes evaluar frente a debilidades conocidas (Capítulo 5.6).
+
+Ambos son la primera fase de casi cualquier encargo de seguridad, ofensivo o defensivo. Los atacantes escanean para encontrar una vía de entrada. Los defensores escanean sus propias redes por la misma razón: para encontrar la vía de entrada antes de que lo haga un atacante, y para notar cuando algo está escuchando que no debería.
+
+<Warning title="Solo escanea lo que estés autorizado a escanear">Escanear los puertos de una red que no te pertenece o para la que no tienes permiso explícito de prueba puede violar las leyes de delitos informáticos incluso si nunca explotas nada de lo que encuentres — el acto de sondear puede ser en sí mismo el delito en algunas jurisdicciones. Ejecuta todo lo de este capítulo contra `localhost`, una VM que controles o un entorno de laboratorio creado para este propósito.</Warning>
+
+---
+
+## Cómo funciona un escaneo TCP connect
+
+La técnica de escaneo más simple y portátil es el **escaneo TCP connect**: intentar un handshake completo de tres vías contra un puerto. Si se completa, el puerto está abierto; si la conexión se rechaza activamente, el puerto está cerrado; si no vuelve nada en absoluto, lo más probable es que un firewall lo esté filtrando.
+
+La biblioteca estándar de Go lo hace muy sencillo con `net.DialTimeout`, ya que no requiere sockets en bruto ni privilegios elevados como sí lo haría un escaneo SYN más sigiloso (que envía un SYN e inspecciona la respuesta sin completar el handshake).
+
+---
+
+## Implementación en Go: un escáner de puertos concurrente
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sort"
+	"sync"
+	"time"
+)
+
+// scanPort attempts a TCP connect to host:port and reports whether it's open.
+func scanPort(
+	ctx context.Context, host string, port int, timeout time.Duration,
+) bool {
+	d := net.Dialer{Timeout: timeout}
+	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	conn, err := d.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return false // closed, filtered, or unreachable
+	}
+	conn.Close()
+	return true
+}
+
+// scanRange scans ports [start, end] on host with a bounded pool of workers,
+// so we don't open thousands of goroutines/sockets at once.
+func scanRange(host string, start, end, workers int, timeout time.Duration) []int {
+	ports := make(chan int, workers)
+	results := make(chan int)
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for port := range ports {
+				if scanPort(ctx, host, port, timeout) {
+					results <- port
+				}
+			}
+		}()
+	}
+
+	go func() {
+		for p := start; p <= end; p++ {
+			ports <- p
+		}
+		close(ports)
+		wg.Wait()
+		close(results)
+	}()
+
+	var open []int
+	for p := range results {
+		open = append(open, p)
+	}
+	sort.Ints(open)
+	return open
+}
+
+func main() {
+	host := "127.0.0.1" // only scan hosts you own or are authorized to test
+	open := scanRange(host, 1, 1024, 200, 500*time.Millisecond)
+	fmt.Printf("Open ports on %s: %v\n", host, open)
+}
+```
+
+Algunos puntos de diseño que vale la pena destacar:
+
+- **Concurrencia acotada:** el pool de workers (`workers` goroutines) evita que el escáner abra miles de conexiones simultáneas, lo que parecería — y funcionalmente sería — un intento de denegación de servicio contra el objetivo.
+- **Timeouts por todas partes:** `DialContext` con un timeout corto evita que un único puerto que no responde detenga todo el escaneo.
+- **Escaneo connect, no escaneo SYN:** este enfoque solo necesita sockets estándar sin privilegios, y por eso es la versión que vale la pena enseñar en Go portátil — un escáner SYN en bruto necesita `net.ListenIP`/sockets en bruto, root o `CAP_NET_RAW`, y un manejo específico por plataforma que queda fuera de lo que ofrece directamente la biblioteca estándar.
+
+---
+
+## Enumeración: convertir "abierto" en "qué"
+
+Saber que el puerto 22 está abierto te dice que SSH está *probablemente* ahí. La enumeración lo confirma y extrae detalles leyendo lo que sea que el servicio diga primero — su **banner**:
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"time"
+)
+
+// grabBanner connects to an open port and reads the first line the
+// service sends, which is often enough to identify it (e.g. SSH
+// servers announce "SSH-2.0-..." immediately on connect).
+func grabBanner(host string, port int, timeout time.Duration) (string, error) {
+	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	conn, err := net.DialTimeout("tcp", address, timeout)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+
+	conn.SetReadDeadline(time.Now().Add(timeout))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	return line, nil
+}
+```
+
+No todos los servicios se anuncian al conectarse — los servidores HTTP esperan primero una petición — así que un paso de enumeración minucioso envía una sonda mínima apropiada al protocolo (un `HEAD /` de HTTP, por ejemplo) y lee los headers de respuesta en lugar de suponer que un banner aparecerá solo.
+
+La enumeración de DNS es otra técnica habitual: usar `net.LookupHost`, `net.LookupMX` o `net.LookupTXT` de la biblioteca estándar para mapear la infraestructura asociada a un dominio — útil durante el reconocimiento en una prueba de penetración autorizada (Capítulo 5.8).
+
+---
+
+## De resultados en bruto a hallazgos
+
+Un escaneo produce una lista de puertos abiertos y banners. Por sí solo, eso son solo datos. El Capítulo 5.6 cubre cómo convertir "puerto 21 abierto, ejecutando vsftpd 2.3.4" en un hallazgo evaluado de verdad — comprobando esa versión contra debilidades conocidas y decidiendo si importa en contexto. El escaneo te dice qué hay; la evaluación te dice si es un problema.
+
+<DeepDive title="¿Por qué no usar simplemente nmap?">`nmap` es el escáner estándar de la industria y deberías usarlo sin duda en encargos reales — tiene escaneo SYN, fingerprinting de sistema operativo y una enorme biblioteca de scripts que tomaría años reimplementar. Construir un escáner en Go aquí no va de competir con él; va de entender exactamente qué hace un escáner por debajo, para que cuando leas la salida de `nmap` — o escribas código Go que necesite sondear sus propias dependencias al arrancar — sepas con precisión qué está pasando en el cable.</DeepDive>
+
+---
+
+## Preguntas frecuentes
+
+**Mi escáner de este capítulo no puede hacer un escaneo SYN como nmap — ¿mi código está roto?**
+No, es lo esperado y es a propósito. Un escaneo TCP connect completa el handshake entero usando sockets normales sin privilegios, mientras que un escaneo SYN se detiene deliberadamente a mitad de camino y necesita sockets en bruto más root o `CAP_NET_RAW` — capacidades que la biblioteca estándar no expone de forma portátil. El escaneo connect es algo más ruidoso y lento, pero es la versión que corre donde corra Go, que es exactamente por lo que es la que vale la pena aprender primero.
+
+**¿Por qué el escáner de ejemplo usa un pool de workers en lugar de simplemente lanzar una goroutine por puerto?**
+Porque miles de intentos de conexión simultáneos contra un solo host no solo parecen un intento de denegación de servicio — funcionalmente, lo son. Acotar la concurrencia con un número fijo de workers evita que incluso un escaneo completo de 1-65535 desborde el objetivo o la tabla de sockets de tu propia máquina, lo cual importa tanto si escaneas una VM de laboratorio como si algún día escaneas un sistema bajo un encargo firmado.
+
+**¿Es realmente ilegal escanear una red que no me pertenece, incluso si nunca exploto lo que encuentro?**
+En muchas jurisdicciones, sí — la advertencia al inicio de este capítulo no es fórmula vacía. Sondear puertos sin autorización puede ser en sí mismo el delito bajo las leyes de delitos informáticos, independientemente de lo que hagas (o no hagas) con los resultados. Mantén cada escaneo apuntando a `localhost`, una VM que controles o un entorno para el que tengas permiso escrito de prueba.
+
+**Mi captura de banner contra un servidor HTTP simplemente se cuelga o no devuelve nada — ¿qué pasa?**
+Es normal, no es un bug: a diferencia de SSH, que se anuncia en el momento en que se abre una conexión, los servidores HTTP se quedan callados esperando que el cliente hable primero. La solución es enviar tú mismo una petición mínima — un `HEAD /` de HTTP basta — y luego leer los headers de respuesta, en lugar de suponer que un banner llegará sin más.
+
+**¿Cómo se relaciona el escaneo de hoy con el paso de "evaluación" que cubre el Capítulo 5.6?**
+El escaneo y la enumeración responden "qué es alcanzable y qué se ejecuta ahí", lo que produce datos en bruto como "puerto 21 abierto, ejecutando vsftpd 2.3.4" — pero esos datos no son un hallazgo por sí solos. El Capítulo 5.6 retoma exactamente donde se detiene este capítulo, mostrando cómo comprobar esa versión contra debilidades conocidas y decidir si es realmente un problema sobre el que actuar.

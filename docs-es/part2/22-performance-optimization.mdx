@@ -1,0 +1,244 @@
+---
+id: "[3.22.0]"
+title: "Optimización del rendimiento: conceptos e implementación en Go"
+---
+
+# Optimización del rendimiento: conceptos e implementación en Go
+
+> "Poner a punto un auto de carreras antes de haber medido sus tiempos por vuelta es adivinar con pasos extra. El trabajo de rendimiento en un servicio de red sigue la misma regla: primero perfila, encuentra el cuello de botella real y luego cambia una cosa a la vez; de lo contrario, te arriesgas a hacer el código más complicado sin hacerlo más rápido."
+
+---
+
+## Dónde pierden tiempo de verdad las aplicaciones de red
+
+Todo servidor construido en este libro hace alguna combinación de cuatro cosas, y el cuello de botella es casi siempre una de ellas:
+
+- **Espera de I/O:** Tiempo bloqueado en la red o el disco, sin hacer trabajo útil de CPU.
+- **Asignación de memoria y presión del GC:** Toda asignación tarde o temprano la limpia el recolector de basura; un hot path que asigna constantemente hace que el GC trabaje más, robándole tiempo de CPU a tu lógica real.
+- **Sobrecarga de conexiones:** Levantar y desmontar conexiones una y otra vez (handshakes TCP, handshakes TLS) en lugar de reutilizarlas.
+- **Mal uso de goroutines:** O demasiado pocas goroutines serializando trabajo que podría correr en paralelo, o tantas que la planificación y el consumo de memoria empiezan a dominar.
+
+Las herramientas de `pprof` de la biblioteca estándar miden las cuatro sin adivinar.
+
+<Axiom>La optimización más rápida es la que no haces: cada línea de código "más rápido" que agregas también es una línea que puede estar mal. Mide primero y luego gánate la complejidad.</Axiom>
+
+---
+
+## Profiling con `net/http/pprof`
+
+Importar `net/http/pprof` por sus efectos secundarios conecta un conjunto de endpoints de profiling en cualquier servidor `net/http`:
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	_ "net/http/pprof"
+)
+
+func main() {
+	go func() {
+		log.Println(http.ListenAndServe("localhost:6060", nil))
+	}()
+
+	// ... the rest of your application's real server setup ...
+	select {}
+}
+```
+
+**Pruébalo tú mismo:** conecta `net/http/pprof` a uno de tus propios servidores TCP o HTTP de capítulos anteriores, genera algo de carga artificial contra él y captura tanto un perfil de CPU como uno de heap para ver qué funciones aparecen de verdad. Todavía no hay un archivo de ejercicio incluido para este capítulo: el fragmento de arriba es todo lo que necesitas para empezar.
+
+Con eso corriendo, `go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30` captura un perfil de CPU de 30 segundos, y `go tool pprof http://localhost:6060/debug/pprof/heap` captura una instantánea de memoria; ambos abren un explorador interactivo que muestra exactamente qué funciones están consumiendo CPU o asignando memoria.
+
+### Más allá de CPU y heap
+
+`net/http/pprof` conecta varios perfiles más allá de los dos más usados:
+
+- **`/debug/pprof/goroutine`** — el stack de cada goroutine, útil para detectar fugas tanto como para rendimiento.
+- **`/debug/pprof/block`** — tiempo bloqueado en channels y mutexes. Deshabilitado por defecto; se habilita con `runtime.SetBlockProfileRate(1)`.
+- **`/debug/pprof/mutex`** — qué mutexes tienen más contención. Se habilita con `runtime.SetMutexProfileFraction(1)`.
+- **`/debug/pprof/trace`** — un trace de ejecución de grano fino, visible con `go tool trace`.
+
+<DeepDive title="Leer un perfil como flame graph">`go tool pprof -http=:8081 <profile-file>` abre una interfaz en el navegador, incluida una vista de flame graph: cada barra horizontal es una función, con su ancho proporcional al tiempo o la memoria que se le atribuye, apiladas por cadena de llamadas. Las barras anchas cerca de la cima suelen ser el punto de partida más valioso; las pilas de llamadas estrechas y profundas rara vez mueven la aguja aunque las aceleres.</DeepDive>
+
+<Warning title="No expongas pprof públicamente">Los endpoints `/debug/pprof/` revelan detalles internos (stacks de goroutines, disposición de la memoria) y se pueden usar para disparar profiling costoso bajo demanda. Escúchalos en un listener que solo atienda localhost, como arriba, o ponlos detrás de autenticación: nunca los dejes accesibles desde la internet pública.</Warning>
+
+<Warning title="Perfilar un servidor inactivo no te dice nada">Un perfil de CPU capturado mientras el servidor no tiene tráfico real muestra sobre todo tiempo esperando, no computando. Genera carga representativa primero (un cliente de benchmark, o `hey`/`vegeta` golpeando el servidor) y captura el perfil *durante* esa carga, o el tiempo de capturarlo se pierde.</Warning>
+
+---
+
+## Benchmarking con `testing.B`
+
+Antes de optimizar cualquier cosa, consigue un número repetible. El paquete `testing` de Go (ya usado para pruebas de corrección en el capítulo anterior) también ejecuta benchmarks:
+
+```go
+func BenchmarkParseHeader(b *testing.B) {
+	data := []byte{0, 0, 0, 0, 0, 0, 0, 10}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		parseHeader(data)
+	}
+}
+```
+
+Ejecútalo con `go test -bench=. -benchmem`, que reporta iteraciones por segundo junto con las asignaciones por operación; el flag `-benchmem` es lo que saca a la luz la historia de la presión del GC, no solo la velocidad bruta.
+
+<Warning title="No dejes que el costo de preparación contamine la medición">`b.ResetTimer()` existe porque cualquier cosa anterior a él (armar fixtures de prueba, abrir un archivo, generar datos de ejemplo) de otro modo se contaría en el tiempo reportado por el benchmark. Cualquier preparación de una sola vez que no sea parte de lo que de verdad estás midiendo va antes de `ResetTimer`; lo que está dentro del bucle es justo lo que intentas medir, y nada más.</Warning>
+
+### Benchmarking de código concurrente
+
+Un benchmark de una sola goroutine como `BenchmarkParseHeader` no te dice cómo se comporta una función bajo la misma carga concurrente a la que un servidor real la somete; la contención de locks y los efectos de caché solo aparecen cuando varias goroutines la llaman a la vez. `b.RunParallel` ejecuta el cuerpo del benchmark en `GOMAXPROCS` goroutines automáticamente:
+
+```go
+func BenchmarkParseHeaderParallel(b *testing.B) {
+	data := []byte{0, 0, 0, 0, 0, 0, 0, 10}
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			parseHeader(data)
+		}
+	})
+}
+```
+
+Cada goroutine itera sobre `pb.Next()` hasta agotar el presupuesto total de iteraciones del benchmark, y `-benchmem` sigue reportando las asignaciones igual; este es el equivalente en benchmark del patrón worker pool que aparece más adelante en el capítulo, y es la herramienta correcta siempre que la función bajo prueba se vaya a llamar concurrentemente en producción.
+
+---
+
+## Reducir asignaciones con `sync.Pool`
+
+Un servidor que asigna un buffer nuevo por cada petición o por cada conexión genera basura constante que el recolector tiene que limpiar. `sync.Pool` te permite reutilizar buffers en lugar de descartarlos:
+
+```go
+var bufferPool = sync.Pool{
+	New: func() any {
+		return make([]byte, 4096)
+	},
+}
+
+func handleConn(conn net.Conn) {
+	defer conn.Close()
+
+	buf := bufferPool.Get().([]byte)
+	defer bufferPool.Put(buf)
+
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		process(buf[:n])
+	}
+}
+```
+
+Cada llamada a `Get` devuelve un buffer ya usado o uno recién asignado si el pool está vacío; `Put` lo devuelve para reutilizarlo en lugar de dejar que se convierta en basura. Esto reduce directamente el conteo de asignaciones que reportaría la salida de `-benchmem` de un benchmark.
+
+<DeepDive title="sync.Pool no es un caché">Los objetos de un `sync.Pool` los puede descartar el recolector de basura en cualquier momento, incluso entre dos llamadas de la misma petición: existe puramente para reducir el vaivén de asignaciones bajo carga, no para conservar datos que necesitas después. Nunca asumas que un objeto del pool seguirá ahí.</DeepDive>
+
+<Warning title="Resetea los objetos del pool antes de devolverlos">El buffer `[]byte` de arriba es seguro de reutilizar porque todo lector trata `buf[:n]` como la única región válida. Eso no es cierto para todos los tipos: un `*bytes.Buffer` del pool o un struct con campos slice/map puede filtrar los datos del llamador *anterior* al siguiente si lo devuelves con `Put` sin limpiarlo. Resetea el estado explícitamente primero: ```go func handleRequest(payload *bytes.Buffer) { defer func() { payload.Reset() // clear before returning to the pool bufferObjPool.Put(payload) }() // ... use payload ... } ``` Saltarse `Reset` aquí no solo arriesga rendimiento: arriesga que una petición lea en silencio datos dejados por una petición anterior completamente ajena, lo cual es un bug de corrección, no solo una ineficiencia.</Warning>
+
+---
+
+## Reutilizar conexiones
+
+Cada handshake TCP o TLS cuesta round trips antes de que se mueva un solo byte de datos de aplicación. El `http.Client` del capítulo de HTTP ya hace esto por ti por defecto: su `http.Transport` subyacente mantiene las conexiones idle abiertas y las reutiliza para peticiones posteriores al mismo host. Ajustar ese pool importa bajo carga:
+
+```go
+client := &http.Client{
+	Transport: &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+	},
+	Timeout: 10 * time.Second,
+}
+```
+
+Subir `MaxIdleConnsPerHost` por encima de su default conservador importa específicamente cuando tu cliente hace muchas peticiones concurrentes al *mismo* backend, ya que el default limita cuántas conexiones idle se mantienen listas por host antes de que haya que marcar conexiones nuevas desde cero.
+
+<Warning title="Un response body sin cerrar arruina la reutilización de conexiones">`http.Transport` solo puede devolver una conexión a su pool de idle cuando el body de la respuesta anterior se ha leído y cerrado por completo. El código que revisa `resp.StatusCode` y retorna sin llamar a `resp.Body.Close()` filtra la conexión: `Transport` tiene que marcar una completamente nueva para la siguiente petición, borrando en silencio el beneficio del pooling mostrado arriba. El patrón seguro es siempre: ```go resp, err := client.Do(req) if err != nil { return err } defer resp.Body.Close() _, _ = io.Copy(io.Discard, resp.Body) // ensure the body is drained ``` Drenar importa incluso cuando no te interesa el contenido: un body grande leído a medias fuerza más a menudo a `Transport` a descartar la conexión en vez de reutilizarla, mientras que un body pequeño y completamente drenado vuelve al pool sin problema.</Warning>
+
+<DeepDive title="Por qué la reutilización de conexiones importa a nivel del sistema operativo">Una conexión TCP cerrada deja su puerto local (efímero) en estado `TIME_WAIT` durante un par de minutos, para que el sistema operativo tenga la certeza de que ningún paquete retrasado de la conexión vieja llegue a lo que reutilice ese puerto después. Un cliente que abre y cierra miles de conexiones de vida corta por segundo puede agotar su pool de puertos efímeros, o rehacer handshakes TCP y TLS que no necesitaba. Reutilizar conexiones (exactamente lo que hace el pool de idle de `http.Transport`) esquiva ambos costos.</DeepDive>
+
+<DeepDive title="HTTP/3 esquiva el costo del handshake de otra manera">Todo lo anterior optimiza la *reutilización* de una conexión TCP/TLS existente, pero el transporte QUIC de HTTP/3 (presentado en el capítulo TCP vs UDP) ataca el mismo costo desde otro ángulo: un cliente que vuelve puede retomar una sesión QUIC previa con **0-RTT**, enviando su primera petición en el mismísimo paquete que reconecta, sin un round trip de handshake aparte. Las conexiones QUIC además sobreviven a un cambio de red: un teléfono que pasa de Wi-Fi a datos móviles mantiene la misma conexión viva en lugar de forzar un handshake TCP nuevo, algo que por más ajuste de `http.Transport` que hagas no puedes lograr para una conexión HTTPS normal. La biblioteca estándar de Go todavía no habla QUIC, así que hoy este beneficio solo lo obtienes con un módulo de terceros como `quic-go`, no es una mejora gratis para el código `net/http` existente.</DeepDive>
+
+---
+
+## I/O con buffer
+
+Llamar `Read`/`Write` repetidamente con cantidades mínimas de datos significa una llamada al sistema por llamada, y las llamadas al sistema no son gratis. `bufio.Reader`/`bufio.Writer` (que envuelven cualquier `io.Reader`/`io.Writer`, incluido un `net.Conn`) agrupan lecturas y escrituras pequeñas en menos llamadas al sistema, más grandes:
+
+```go
+reader := bufio.NewReader(conn)
+writer := bufio.NewWriter(conn)
+defer writer.Flush() // buffered writes must be flushed explicitly
+
+line, err := reader.ReadString('\n')
+```
+
+`io.Copy`, usado a lo largo del capítulo de transferencia de archivos, ya hace su propio buffering interno por chunks; el envoltorio manual de arriba importa sobre todo en protocolos orientados a líneas o de mensajes pequeños, donde tú mismo emites muchas lecturas pequeñas.
+
+<Warning title="Olvidar el flush pierde datos, no solo rendimiento">Nada de lo escrito en un `bufio.Writer` llega a la conexión hasta que se llena el buffer interno o se llama a `Flush` explícitamente. Un handler que escribe una respuesta y retorna sin llamar a `writer.Flush()` puede dejar datos en memoria que nunca llegan al cliente, sobre todo si la conexión se cierra justo después. Haz siempre `defer writer.Flush()` justo después de crear el writer, como arriba, para que se ejecute incluso en un retorno temprano.</Warning>
+
+Ajustar el tamaño del buffer para que coincida con tu protocolo también importa: el tamaño por defecto de `bufio.NewReader`/`NewWriter` es de 4096 bytes, pero `bufio.NewReaderSize`/`NewWriterSize` te permiten elegir un tamaño que encaje con tu mensaje típico; demasiado pequeño y vuelves a las syscalls frecuentes, demasiado grande y cada conexión desperdicia memoria en un buffer que rara vez llena.
+
+---
+
+## Goroutines y `GOMAXPROCS`
+
+La sección Deep Dive del capítulo de concurrencia explicó el planificador M:N de Go: las goroutines se multiplexan sobre un número pequeño de hilos del sistema operativo, controlado por `GOMAXPROCS` (que por defecto es el número de núcleos de CPU). Para la mayoría de servidores de red, el default es correcto y no deberías tocarlo: el planificador ya estaciona las goroutines bloqueadas en I/O y ejecuta otras en su lugar. El error de rendimiento más común es lanzar una goroutine sin límite por cada unidad de trabajo, lo que puede agotar la memoria en un pico de tráfico. Un **worker pool** (un número fijo de goroutines tomando trabajo de un channel compartido) acota la concurrencia explícitamente:
+
+```go
+func worker(jobs <-chan Job, results chan<- Result) {
+	for job := range jobs {
+		results <- process(job)
+	}
+}
+
+func main() {
+	jobs := make(chan Job, 100)
+	results := make(chan Result, 100)
+
+	for i := 0; i < 10; i++ { // fixed pool of 10 workers
+		go worker(jobs, results)
+	}
+	// ... feed jobs, collect results ...
+}
+```
+
+<DeepDive title="GOMAXPROCS dentro de un contenedor">`GOMAXPROCS` toma por defecto el número de CPUs que el runtime detecta en el host, lo que históricamente significaba *todas*, incluso dentro de un contenedor cuyo cgroup lo limita a una fracción de núcleo. Un proceso que cree tener 32 CPUs sobre las cuales planificar, pero que en realidad está limitado a 2, pasa más tiempo en planificación y coordinación del GC del que el contenedor siquiera tiene permitido usar. La mitigación habitual es `go.uber.org/automaxprocs`, importado por su efecto secundario de leer la cuota real de CPU del contenedor y llamar a `runtime.GOMAXPROCS` en consecuencia al arrancar.</DeepDive>
+
+### Pruébalo tú mismo
+
+Haz benchmark del worker pool de arriba de dos maneras con `b.RunParallel`: una a través del pool acotado de 10 workers, y otra lanzando un `go process(job)` sin límite por cada job. Compara la salida de `-benchmem` y el perfil de goroutines a medida que los jobs concurrentes crecen a los miles: el problema de la versión sin límite se manifiesta como sobrecarga del planificador y de memoria mucho antes de manifestarse como un crash, y por eso es fácil de pasar por alto hasta que un pico de tráfico real lo encuentra.
+
+---
+
+## Preguntas frecuentes
+
+**Hice un cambio que debería ser más rápido, pero no perfilé primero. ¿Es un problema?**
+Normalmente sí, incluso cuando el cambio parece obviamente correcto. La premisa de todo este capítulo es que la intuición sobre dónde se va el tiempo en un servicio de red es poco fiable: la espera de I/O, la presión del GC, la sobrecarga de conexiones y el mal uso de goroutines se disfrazan unos de otros desde fuera. Un cambio hecho sin un perfil que lo justifique puede agregar complejidad por un cuello de botella que nunca fue el real, que es exactamente la trampa contra la que advierte la cita inicial.
+
+**¿Por qué `sync.Pool` a veces parece no ayudar en absoluto, o incluso volverse más lento?**
+Porque el recolector de basura puede descartar los objetos que están en un `sync.Pool` en cualquier momento, incluso entre dos llamadas a `Get` de la misma petición: está hecho puramente para reducir el vaivén de asignaciones bajo carga, no para garantizar reutilización. Con tráfico ligero o a ráfagas, el pool puede terminar asignando casi tan seguido como si no existiera; su beneficio aparece específicamente bajo carga sostenida con un recambio estable de buffers, y por eso `-benchmem` antes y después es la única forma fiable de saber si de verdad se está pagando solo.
+
+**Mi benchmark muestra una mejora enorme, pero producción no se volvió más rápida. ¿Por qué?**
+Un benchmark de una sola goroutine como `BenchmarkParseHeader` no captura la contención de locks ni los efectos de caché que solo aparecen cuando muchas goroutines llaman a la función a la vez, que es exactamente lo que hace un servidor real. Usa `b.RunParallel` para hacer benchmark bajo el mismo tipo de presión concurrente que tu tráfico de producción crea de verdad, en lugar de confiar en un número de un solo hilo para predecir el comportamiento con múltiples goroutines.
+
+**¿Debería simplemente subir `GOMAXPROCS` si mi servidor se siente lento?**
+Rara vez: para la mayoría de servidores de red el default (ajustado a los núcleos de CPU detectados) ya es correcto, porque el planificador estaciona las goroutines bloqueadas en I/O y ejecuta otras en su lugar sin ayuda tuya. El error real más común es lanzar una goroutine sin límite por cada unidad de trabajo, cosa que un worker pool arregla directamente. El único caso que vale la pena revisar dos veces es dentro de un contenedor, donde `GOMAXPROCS` puede tomar por defecto el total de CPUs del host aunque un cgroup te limite a una fracción: para eso existe `automaxprocs`.
+
+**¿Importa la reutilización de conexiones para un cliente que solo hace una petición de vez en cuando?**
+No mucho: el beneficio del pool de idle de `http.Transport` se acumula específicamente cuando un cliente hace muchas peticiones al *mismo* backend, porque evita repetir handshakes TCP y TLS y evita agotar los puertos efímeros. Un cliente que lanza una petición poco frecuente paga el costo del handshake una vez de todos modos, así que subir `MaxIdleConnsPerHost` solo rinde cuando de verdad emites peticiones concurrentes o frecuentes a un mismo host.
+
+## Puntos clave
+
+- Perfila antes de optimizar: `net/http/pprof` y `go tool pprof` localizan el cuello de botella real en lugar de uno adivinado.
+- Los benchmarks de `testing.B` con `-benchmem` convierten "¿esto es más rápido?" en un número medido y repetible.
+- `sync.Pool` reduce la presión del GC reutilizando buffers de vida corta, pero nunca lo trates como un caché.
+- Reutiliza conexiones (ajustando `http.Transport`) y agrupa operaciones de I/O pequeñas (`bufio`) para recortar la sobrecarga de handshakes y syscalls.
+- Acota el crecimiento de goroutines con un worker pool en lugar de lanzar una goroutine por unidad de trabajo sin límite.
+- Cierra (y drena) siempre `resp.Body`, o `http.Transport` no podrá reutilizar la conexión: borrarías en silencio el beneficio del pooling de conexiones.
+- Resetea los objetos del pool antes de `Put`; una optimización con `sync.Pool` que filtra los datos de un llamador a la petición de otro es un bug de corrección, no solo una lentitud.
+- Perfila bajo carga representativa, no con un servidor inactivo, y considera `automaxprocs` si el servicio corre dentro de un contenedor.

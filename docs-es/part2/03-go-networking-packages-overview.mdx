@@ -1,0 +1,340 @@
+---
+id: "[3.3.0]"
+title: "Panorama de los paquetes de redes de Go"
+---
+
+# Panorama de los paquetes de redes de Go
+
+> "Los paquetes de redes de Go son como una caja de ladrillos LEGO de alta tecnología: únelos y puedes construir desde una simple app de chat hasta un servidor web a escala global."
+
+---
+
+## Lo que te da la biblioteca estándar de Go
+
+La biblioteca estándar de Go es inusualmente completa para un lenguaje de este tamaño: TCP, UDP, HTTP, DNS y TLS vienen listos para usar, sin necesidad de ningún paquete de terceros para empezar.
+
+- **Comparado con la mayoría de los lenguajes:** donde hacer redes significa elegir un framework o una librería de peticiones antes de escribir tu primera línea, los paquetes `net` y `net/http` de Go ya son de nivel producción.
+- **En la práctica:** varios proyectos de infraestructura grandes (Docker y Kubernetes entre ellos) están escritos en Go en parte por esta razón; su código de redes se apoya directamente en la biblioteca estándar en lugar de en un stack de terceros.
+
+<Axiom>Go incluye un stack de redes de nivel producción en su biblioteca estándar, así que "descargar un framework" es la excepción, no el punto de partida.</Axiom>
+
+<DeepDive title="Por qué el código de redes de Go se ve tan simple">La mayoría de las primitivas de redes de Go giran en torno a **llamadas de E/S bloqueantes** que corren dentro de goroutines baratas, no callbacks ni un bucle de eventos. Cuando llamas a `conn.Read()` o `http.Get()`, la goroutine que llama se bloquea, pero el planificador del runtime de Go la aparca y mantiene el hilo del SO subyacente libre para ejecutar otras goroutines. Por eso un servidor TCP en Go puede manejar decenas de miles de conexiones simultáneas con un estilo de "una goroutine por conexión" que sería demasiado caro como un hilo del SO por conexión en C o Java. Obtienes la legibilidad del código síncrono con el rendimiento de un bucle de eventos asíncrono.</DeepDive>
+
+---
+
+## Paquetes de redes fundamentales en Go
+
+### 1. `net`
+La base de todo lo relacionado con redes en Go. Sockets, TCP, UDP, IP y más.
+
+```go
+import "net"
+```
+
+- **Ejemplo:** Crear un servidor o cliente TCP, resolver DNS, trabajar con direcciones IP.
+- [Ejercicio: Servidor TCP](../../exercises/part2/03-tcp-server/main.go)
+
+El paquete `net` es deliberadamente de bajo nivel: expone `Dial`, `Listen`,
+y `Conn` casi uno a uno con las llamadas socket de BSD subyacentes, solo
+que con el manejo de errores y la recolección de basura de Go en lugar del
+manejo manual de descriptores de archivo. Cada paquete de nivel superior de este capítulo
+— `net/http`, `net/smtp`, `net/rpc` — se construye **sobre** `net`, no
+en lugar de él. Por eso aprender `net` primero rinde frutos: una vez que
+entiendes `net.Conn`, ya entiendes lo que hacen por debajo un `http.Client` o un
+`smtp.Client`.
+
+<Warning title="net.Dial no tiene timeout por defecto">`net.Dial("tcp", addr)` se bloquea para siempre si el host remoto existe pero nunca responde (un firewall que descarta paquetes en silencio, por ejemplo). Prefiere `net.DialTimeout` para todo lo que vea el usuario, o construye un `net.Dialer{Timeout: ...}` y llama a su método `DialContext` para que la llamada también respete el deadline de un `context.Context`.</Warning>
+
+---
+
+### 2. `net/http`
+El paquete de referencia para construir servidores y clientes web. APIs REST, sitios estáticos y más.
+
+```go
+import "net/http"
+```
+
+- **Ejemplo:** Servir páginas web, construir APIs RESTful, hacer peticiones HTTP.
+- [Ejercicio: Servidor HTTP](../../exercises/part2/03-http-server/main.go)
+
+`net/http` te da un cliente y un servidor HTTP/1.1 y HTTP/2 listos para
+producción en un puñado de llamadas a funciones, pero esa comodidad esconde
+maquinaria real por debajo: `http.ListenAndServe` levanta un `net.Listener`
+internamente (así que sigue siendo `net`, envuelto), y `http.Client` reutiliza un
+pool de conexiones (un `Transport`) para que las peticiones repetidas al mismo host
+no paguen el costo del handshake TCP y TLS cada vez.
+
+<Warning title="Cierra siempre el cuerpo de la respuesta">Cada `*http.Response` devuelta por una llamada exitosa de `http.Client` lleva un `io.ReadCloser` abierto en `resp.Body`. Olvidar `defer resp.Body.Close()` significa que la conexión TCP subyacente nunca podrá volver al pool de conexiones del cliente, y un programa de larga duración irá filtrando sockets poco a poco hasta alcanzar el límite de descriptores de archivo del SO.</Warning>
+
+<DeepDive title="Por qué http.Client reutiliza conexiones">Abrir una conexión TCP implica un handshake completo de tres vías, y una conexión HTTPS añade un handshake TLS encima: ambos son caros comparados con solo enviar una petición. `http.Transport` mantiene las conexiones inactivas abiertas en un pool indexado por host, así que la siguiente petición al mismo host puede saltarse todo e ir directo al envío de bytes. Por eso reutilizar un único `http.Client` (en lugar de construir uno nuevo por petición) es uno de los consejos de rendimiento más comunes en el código HTTP de Go.</DeepDive>
+
+---
+
+### 3. `net/url`
+Analiza y construye URLs sin implementar a mano las reglas de escape.
+
+```go
+import "net/url"
+```
+
+- **Ejemplo:** Analizar parámetros de consulta, construir URLs para llamadas a APIs.
+- [Ejercicio: Análisis de URLs](../../exercises/part2/03-url-parsing/main.go)
+
+`net/url` existe porque las URLs tienen reglas sorprendentemente estrictas sobre qué
+caracteres necesitan codificación por ciento, y acertar con las cadenas de consulta
+a mano es fácil de equivocar en el momento en que un valor contiene un `&`, un espacio o un `#`.
+
+<Warning title="No construyas URLs con fmt.Sprintf">Concatenar parámetros de consulta con `fmt.Sprintf("%s?q=%s", base, input)` se rompe en silencio en el momento en que `input` contiene un carácter como `&`, `=` o `%`. Construye una `url.URL` (o parte de `url.Parse`), asigna los valores a través de su `Query()`/`url.Values` y llama a `.String()`: el paquete se encarga del escape por ti.</Warning>
+
+---
+
+### 4. `net/smtp`, `net/mail`
+Envía y recibe correos electrónicos de forma programática.
+
+```go
+import "net/smtp"
+import "net/mail"
+```
+
+- **Ejemplo:** Enviar correos automatizados, leer headers de correo.
+- [Ejercicio: Enviar correo](../../exercises/part2/03-send-email/main.go)
+
+`net/smtp` habla SMTP en crudo: abre una conexión y ejecuta la
+secuencia `EHLO`/`AUTH`/`MAIL FROM`/`RCPT TO`/`DATA`, exponiendo un `Client`
+que controla cada paso. `net/mail` solo **analiza** los headers RFC 5322
+y las listas de direcciones de un mensaje que ya tienes: los dos paquetes resuelven
+mitades distintas de "trabajar con correo" y se usan juntos con frecuencia.
+
+<Warning title="net/smtp es intencionalmente minimalista">`net/smtp` no tiene lógica de reintento ni pool de conexiones incorporados, y su helper `PlainAuth` asume que la conexión ya está cifrada (normalmente vía `STARTTLS`). Para algo más que un simple correo de notificación, la mayoría de los programas en Go recurren a una librería cliente de correo de terceros mantenida en lugar de manejar `net/smtp` directamente contra un proveedor del mundo real.</Warning>
+
+---
+
+### 5. `net/rpc`
+Llamadas a procedimientos remotos: un programa Go invoca métodos exportados de otro, a través de la red, con el socket y la codificación ya resueltos.
+
+```go
+import "net/rpc"
+```
+
+- **Ejemplo:** Construir sistemas distribuidos, microservicios.
+- [Ejercicio: Ejemplo de RPC](../../exercises/part2/03-rpc-example/main.go)
+
+`net/rpc` permite que un programa Go llame a métodos exportados de otro programa Go
+como si fueran llamadas a funciones locales, ocultando el socket, el framing
+de las peticiones y la codificación detrás de un único `Client.Call`.
+
+<Warning title="net/rpc usa por defecto una codificación solo para Go">Por defecto `net/rpc` codifica las peticiones y respuestas con `encoding/gob`, un formato que solo los programas Go pueden leer. Si un cliente que no es Go necesita hablar con tu servicio RPC, cambia al códec `net/rpc/jsonrpc` o recurre a gRPC (`grpc/grpc-go`), que habla Protocol Buffers sobre HTTP/2 y tiene soporte de primera clase en muchos lenguajes.</Warning>
+
+---
+
+### 6. `crypto/tls`
+Asegura tus conexiones con TLS/SSL, porque la privacidad importa.
+
+```go
+import "crypto/tls"
+```
+
+- **Ejemplo:** Servidores HTTPS, conexiones TCP cifradas.
+- [Ejercicio: Servidor TLS](../../exercises/part2/03-tls-server/main.go)
+
+`crypto/tls` envuelve un `net.Conn` existente y superpone el handshake TLS,
+la verificación de certificados y el cifrado simétrico, por lo que
+a menudo lo verás usado como `tls.Client(conn, config)` o
+`tls.Listen("tcp", addr, config)`: TLS es una capa sobre TCP, no un
+reemplazo.
+
+<DeepDive title="Qué pasa realmente durante un handshake TLS">Cuando `tls.Dial` conecta, el cliente y el servidor intercambian un `ClientHello` y un `ServerHello` para acordar una versión de TLS y un conjunto de cifrados, el servidor presenta su cadena de certificados, el cliente la verifica contra las CAs raíz de confianza y ambos lados derivan una clave simétrica compartida mediante un intercambio de claves (habitualmente ECDHE), de modo que ninguna clave privada cruza nunca la red. Solo tras completarse este handshake fluyen los datos de la aplicación: por eso la primera petición sobre una conexión HTTPS nueva siempre es más lenta que las siguientes.</DeepDive>
+
+<Warning title="Nunca publiques InsecureSkipVerify: true">Configurar `tls.Config{InsecureSkipVerify: true}` desactiva por completo la verificación de certificados, así que tu programa se conectará tan feliz a un atacante que esté haciendo un ataque de intermediario. A veces es útil para pruebas locales contra un certificado autofirmado, pero nunca debería llegar a una compilación de producción: añade mejor el certificado de prueba a un pool `RootCAs` personalizado.</Warning>
+
+---
+
+### 7. `bufio`
+Lectura y escritura con buffer, orientadas a líneas, sobre cualquier `io.Reader` o
+`io.Writer`, incluido un `net.Conn` en crudo.
+
+```go
+import "bufio"
+```
+
+- **Ejemplo:** Leer mensajes delimitados por saltos de línea de una conexión TCP
+  una línea a la vez en lugar de malabarear con slices de bytes en crudo.
+- [Ejercicio: Servidor TCP](../../exercises/part2/03-tcp-server/main.go)
+
+Una llamada directa a `net.Conn.Read` devuelve los bytes que hayan llegado en
+ese instante: puede ser medio mensaje o tres mensajes pegados.
+Envolver la conexión en un `bufio.Scanner` o un `bufio.Reader`
+te permite pedir "la siguiente línea" o "el siguiente mensaje delimitado" y dejar que
+Go se encargue del buffer y del reensamblado por ti.
+
+<Warning title="bufio.Scanner tiene un límite por defecto de 64KB por línea">`bufio.NewScanner(conn)` usa un buffer interno de tamaño fijo y devuelve un error `bufio.ErrTooLong` (y simplemente deja de escanear) si una sola línea supera unos 64KB. Si tu protocolo permite líneas más largas o mensajes sin límite, llama a `scanner.Buffer` con un tamaño máximo mayor, o cambia a `bufio.NewReader(conn).ReadString('\n')`, que hace crecer su buffer según sea necesario.</Warning>
+
+### 8. `encoding/json`
+Convierte structs de Go en bytes JSON en la red, y bytes JSON de vuelta en structs
+de Go: la columna vertebral de casi toda API REST escrita en Go.
+
+```go
+import "encoding/json"
+```
+
+- **Ejemplo:** Codificar la respuesta de un handler HTTP o decodificar el cuerpo JSON
+  de una petición directamente desde el `r.Body` de `net/http`.
+- [Ejercicio: Servidor HTTP](../../exercises/part2/03-http-server/main.go)
+
+`encoding/json` usa reflexión para recorrer los campos de un struct y sus
+etiquetas `json:"..."`, así que `net/http` y `encoding/json` casi siempre se
+usan juntos: `json.NewEncoder(w).Encode(v)` escribe directamente en un
+`http.ResponseWriter`, y `json.NewDecoder(r.Body).Decode(&v)` lee
+directamente de una petición entrante sin materializar jamás todo el
+cuerpo como un `[]byte` en memoria.
+
+<DeepDive title="Codificación/decodificación en streaming vs json.Marshal">`json.Marshal`/`json.Unmarshal` trabajan contra un `[]byte` en memoria, lo que es más simple para payloads pequeños. `json.NewEncoder(w)`/`json.NewDecoder(r)`, en cambio, escriben o leen de cualquier `io.Writer`/`io.Reader` como un stream, evitando mantener en memoria toda la petición o respuesta: una diferencia real cuando los payloads llegan a megabytes, o al codificar un stream largo de objetos JSON delimitados por saltos de línea uno a la vez.</DeepDive>
+
+---
+
+## Paquetes de redes de terceros populares
+
+- **gorilla/websocket:** Comunicación bidireccional en tiempo real para apps web.
+- **gin-gonic/gin:** Un framework web HTTP pensado para tener poca sobrecarga.
+- **go-redis/redis:** Un cliente para hablar con Redis.
+- **grpc/grpc-go:** El framework RPC de Google, pensado para servicios entre lenguajes.
+
+Casi todas las librerías de redes de terceros de esta lista son una capa fina
+sobre las mismas interfaces de la biblioteca estándar: `gin-gonic/gin` sigue corriendo sobre
+`net/http.Handler`, y `grpc-go` sigue abriendo sus conexiones
+mediante `net.Dial` por debajo. Aprender primero la biblioteca estándar hace que
+los frameworks de terceros se lean como "las mismas primitivas, con más azúcar",
+en lugar de un modelo mental completamente nuevo.
+
+<Axiom>En Go, los frameworks de redes de terceros rara vez reemplazan la biblioteca estándar: la envuelven.</Axiom>
+
+---
+
+## Ejemplo del mundo real: servidor HTTP simple
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+)
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintf(w, "Hello from Go HTTP server!")
+}
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	status := map[string]string{"status": "ok"}
+	json.NewEncoder(w).Encode(status)
+}
+
+func main() {
+	http.HandleFunc("/", handler)
+	http.HandleFunc("/health", healthHandler)
+	fmt.Println("Server running at http://localhost:8080/")
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+El `handler` original sigue sirviendo el saludo en texto plano en `/`. El
+nuevo `healthHandler` muestra cómo se combinan `net/http` y `encoding/json` en
+la práctica: fija el header `Content-Type` para que los clientes sepan que deben esperar
+JSON y luego transmite la respuesta directamente con `json.NewEncoder`
+en lugar de construir primero un `[]byte`.
+
+[Ejercicio: Servidor HTTP simple](../../exercises/part2/03-http-server/main.go)
+
+---
+
+## Pruébalo tú mismo: un servidor echo con buffer
+
+Combina `net` y `bufio` para construir un pequeño servidor TCP que lee una línea
+a la vez y la devuelve en mayúsculas. Este ejercicio es una buena forma de
+ver por qué `bufio` se apoya directamente sobre `net.Conn` en lugar de reemplazarlo.
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"strings"
+)
+
+func handleConn(conn net.Conn) {
+	defer conn.Close()
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		line := scanner.Text()
+		fmt.Fprintln(conn, strings.ToUpper(line))
+	}
+}
+
+func main() {
+	ln, err := net.Listen("tcp", ":9000")
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	defer ln.Close()
+	fmt.Println("Echo server listening on :9000")
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			fmt.Println("Accept error:", err)
+			continue
+		}
+		go handleConn(conn)
+	}
+}
+```
+
+**Pruébalo:**
+1. Ejecuta el servidor y luego conéctate con `nc localhost 9000` (o
+   `telnet localhost 9000`) desde otra terminal.
+2. Escribe una línea y pulsa enter: el servidor la devuelve en mayúsculas.
+3. Abre una segunda conexión al mismo tiempo y confirma que ambas se atienden
+   de forma independiente; ese es el modelo de "una goroutine por conexión" del
+   DeepDive de arriba, en acción.
+4. Modifica `handleConn` para que también imprima cada línea recibida en la stdout
+   del propio servidor, así puedes ver a varios clientes siendo atendidos
+   de forma concurrente desde un solo proceso.
+
+---
+
+## Resumen visual
+
+```
+[net] <--- [net/http] <--- [crypto/tls]
+   |           |              |
+ [TCP]      [Web]         [Security]
+   |           |              |
+[Your App] [API/Server] [HTTPS]
+   |
+ [bufio] --- line framing
+   |
+ [encoding/json] --- structured payloads
+```
+
+---
+
+## Preguntas frecuentes
+
+**¿Necesito aprender un framework como Gin antes de poder construir servidores reales en Go?**
+No: el punto de este capítulo es justo lo contrario. `net/http` ya te da un servidor y un cliente HTTP/1.1 y HTTP/2 listos para producción, y frameworks de terceros como `gin-gonic/gin` son capas finas sobre `http.Handler`, no reemplazos. Aprender primero `net`, `net/http` y compañía hace que los frameworks se lean como "las mismas primitivas con más azúcar" en lugar de un modelo mental totalmente nuevo.
+
+**¿Por qué un servidor Go maneja miles de conexiones con llamadas bloqueantes simples como `conn.Read()`, cuando otros lenguajes necesitan callbacks o un bucle de eventos para hacer lo mismo?**
+Porque el bloqueo solo lo es desde el punto de vista de la goroutine. Cuando una goroutine llama a `conn.Read()` o `http.Get()`, el planificador del runtime de Go aparca esa goroutine y libera el hilo del SO subyacente para ejecutar otras goroutines mientras tanto. Tú escribes código con aspecto síncrono simple mientras el runtime te da por debajo el rendimiento de un bucle de eventos asíncrono.
+
+**Mi programa que llama a net.Dial se queda colgado para siempre cuando el host remoto descarta paquetes en silencio: ¿por qué Dial no expira solo?**
+Porque `net.Dial` no tiene timeout por defecto; esperará todo lo que el SO le permita, lo que con un firewall descartando paquetes en silencio puede ser prácticamente para siempre. Usa `net.DialTimeout` en su lugar, o construye un `net.Dialer{Timeout: ...}` y llama a su método `DialContext` para que el intento de conexión también respete el deadline de un `context.Context`.
+
+**¿Por qué mi bufio.Scanner simplemente dejó de leer en medio de una línea larga en lugar de dar un error ruidoso?**
+Muy probablemente alcanzó el límite por defecto de 64KB por línea del scanner y devolvió `bufio.ErrTooLong`, deteniéndose en silencio en lugar de continuar. Si tu protocolo permite líneas más largas, llama a `scanner.Buffer` con un máximo mayor, o cambia a `bufio.NewReader(conn).ReadString('\n')`, que hace crecer su buffer según sea necesario en lugar de ponerle un tope.
+
+**¿Debo usar json.Marshal o json.NewEncoder al escribir una respuesta JSON desde un handler HTTP?**
+Para el pequeño ejemplo `healthHandler` de este capítulo apenas importa, pero `json.NewEncoder(w).Encode(v)` es el mejor hábito: hace streaming directamente al `http.ResponseWriter` sin construir nunca todo el payload como un `[]byte` en memoria primero. `json.Marshal` es más simple para payloads pequeños y puntuales, pero cuando las respuestas llegan a megabytes, hacer streaming con un encoder es la diferencia entre un uso de memoria estable y un pico de memoria por petición.

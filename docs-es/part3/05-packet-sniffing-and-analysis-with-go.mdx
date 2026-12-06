@@ -1,0 +1,150 @@
+---
+id: "[5.5.0]"
+title: "Captura y análisis de paquetes con Go"
+---
+
+# Captura y análisis de paquetes con Go
+
+> "Una intervención telefónica no cambia la llamada — solo escucha una copia de ella. La captura de paquetes es el equivalente en red: una copia silenciosa de cada trama que cruza una interfaz, para quien tenga permitido mirar."
+
+---
+
+## Qué captura realmente un sniffer
+
+Cada interfaz de red ve pasar mucho más tráfico que las tramas dirigidas a ella: normalmente la tarjeta de red descarta todo lo que no va a su propia dirección. El **modo promiscuo** desactiva ese filtrado y entrega cada trama del segmento al software que la haya pedido. Un **sniffer de paquetes** es ese software: captura tramas en bruto de la red y te deja inspeccionar sus headers y payloads, capa por capa.
+
+Esto es invaluable para trabajo legítimo: depurar por qué un handshake TCP nunca se completa, verificar que un servicio realmente usa TLS en lugar de caer a texto plano, o investigar tráfico inusual durante la respuesta a incidentes (capítulo 5.9). También es, como era de esperar, una herramienta que un atacante usa para cosechar credenciales del tráfico sin cifrar, lo cual es en sí mismo el argumento más fuerte a favor de cifrarlo todo (capítulo 5.11).
+
+<Warning title="Captura solo aquello para lo que estés autorizado">Capturar tráfico en un segmento de red captura los paquetes de todos en ese segmento, no solo los tuyos: en medios compartidos o en un hub, eso puede incluir datos de otras personas. Ejecuta captura de paquetes solo en redes e interfaces que sean tuyas o que estés explícitamente autorizado a monitorear, y ten en cuenta que en muchos lugares interceptar comunicaciones de las que no eres parte es un delito distinto del acceso no autorizado.</Warning>
+
+---
+
+## Por qué Go necesita ayuda de libpcap
+
+La biblioteca estándar de Go te da sockets, no captura de tramas en bruto: leer tramas de la capa de enlace y activar el modo promiscuo requiere soporte a nivel de sistema operativo que `net` no expone. La herramienta estándar para esto es **`gopacket`** (`github.com/google/gopacket`), un wrapper de Go ampliamente usado alrededor de `libpcap` (Linux/macOS) o `Npcap`/`WinPcap` (Windows). Necesita esa biblioteca nativa instalada, y capturar en una interfaz real requiere privilegios elevados (root, o `CAP_NET_RAW`/`CAP_NET_ADMIN` en Linux); capturar en una interfaz loopback para pruebas locales normalmente requiere menos. El capítulo 4.6 presentó `gopacket` y esta misma configuración de captura para inspección profunda de paquetes; este capítulo la reutiliza con un enfoque de análisis de seguridad.
+
+---
+
+## Implementación en Go: capturar y decodificar paquetes
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcap"
+)
+
+func main() {
+	const (
+		device      = "lo0" // your loopback/test interface
+		snapshotLen = 1600
+		promiscuous = false
+		timeout     = pcap.BlockForever
+	)
+
+	handle, err := pcap.OpenLive(device, snapshotLen, promiscuous, timeout)
+	if err != nil {
+		log.Fatalf(
+			"open capture: %v (try running with elevated privileges)",
+			err,
+		)
+	}
+	defer handle.Close()
+
+	// Only look at TCP traffic to keep the example focused.
+	if err := handle.SetBPFFilter("tcp"); err != nil {
+		log.Fatalf("set filter: %v", err)
+	}
+
+	source := gopacket.NewPacketSource(handle, handle.LinkType())
+	for packet := range source.Packets() {
+		analyze(packet)
+	}
+}
+
+func analyze(packet gopacket.Packet) {
+	netLayer := packet.NetworkLayer()
+	tcpLayer := packet.Layer(layers.LayerTypeTCP)
+	if netLayer == nil || tcpLayer == nil {
+		return
+	}
+	tcp, _ := tcpLayer.(*layers.TCP)
+
+	flags := ""
+	if tcp.SYN {
+		flags += "SYN "
+	}
+	if tcp.ACK {
+		flags += "ACK "
+	}
+	if tcp.FIN {
+		flags += "FIN "
+	}
+	if tcp.RST {
+		flags += "RST "
+	}
+
+	fmt.Printf("[%s] %s -> %s  srcPort=%d dstPort=%d flags=%s\n",
+		time.Now().Format(time.RFC3339),
+		netLayer.NetworkFlow().Src(), netLayer.NetworkFlow().Dst(),
+		tcp.SrcPort, tcp.DstPort, flags)
+}
+```
+
+Algunas cosas que vale la pena entender de este código:
+
+- **`pcap.OpenLive`** abre el handle de captura en una interfaz con nombre, con una longitud de snapshot (cuántos bytes de cada paquete conservar), un flag de modo promiscuo y un timeout de lectura.
+- **`SetBPFFilter`** aplica una expresión de Berkeley Packet Filter — la misma sintaxis de filtros que usa `tcpdump` — para que solo recibas el tráfico que te interesa en lugar de decodificarlo todo.
+- **`gopacket.NewPacketSource`** convierte el handle en bruto en un channel de Go con valores `Packet` decodificados, usando `handle.LinkType()` para saber cómo interpretar la capa más externa (Ethernet, loopback, etc.).
+- **`packet.Layer(layers.LayerTypeTCP)`** extrae una capa de protocolo específica por tipo; `gopacket` decodifica cada capa de forma perezosa a medida que la pides, lo que mantiene razonablemente eficiente la captura de alto volumen.
+
+---
+
+## De paquetes a significado
+
+Un flujo en bruto de paquetes es ruidoso. Convertirlo en análisis normalmente significa hacer una pregunta concreta y filtrar hacia ella:
+
+- **¿Se está completando un handshake?** Observa SYN, SYN-ACK, ACK en secuencia entre dos hosts; un SYN sin respuesta sugiere un puerto filtrado o un patrón de SYN flood (capítulo 5.3).
+- **¿El tráfico está realmente cifrado?** Inspecciona el payload de una conexión que se supone que es HTTPS; una petición HTTP en texto plano donde se esperaba TLS es un hallazgo serio.
+- **¿Hay algo hablando que no debería?** IPs o puertos de destino inesperados en un segmento interno son un indicador clásico durante la respuesta a incidentes.
+
+Los filtros BPF (`"tcp port 443"`, `"host 10.0.0.5"`, `"tcp[tcpflags] & tcp-syn != 0"`) te permiten acotar la captura exactamente a la conversación que estudias en lugar de ahogarte en tráfico no relacionado: esencial una vez que apuntas a algo más ocupado que una VM de laboratorio.
+
+---
+
+## Leer en lugar de capturar en vivo
+
+`gopacket` también puede reproducir un archivo de captura guardado previamente, que es a menudo cómo se usa en la práctica la captura de paquetes: captura una vez con la autorización y las herramientas adecuadas, y luego analiza offline, repetidamente, sin necesidad de estar de nuevo en la red:
+
+```go
+handleFromFile, err := pcap.OpenOffline("capture.pcap")
+```
+
+Todo lo que viene después — el bucle de `gopacket.NewPacketSource`, la inspección de capas — funciona igual si el handle vino de una interfaz en vivo o de un archivo guardado, lo cual es una de las decisiones de diseño más cómodas de `gopacket`.
+
+<Axiom>El paquete nunca miente sobre lo que cruzó la red: solo sobre lo que el emisor quería que creyeras que llevaba dentro. La captura te muestra lo primero; el análisis es descubrir lo segundo.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**Mi llamada a `pcap.OpenLive` falla con un error de permisos, ¿está mal mi código?**
+Casi con seguridad que no: capturar en una interfaz de red real necesita privilegios elevados (root, o `CAP_NET_RAW`/`CAP_NET_ADMIN` en Linux), porque leer tramas en bruto de la red es justo el tipo de poder que el sistema operativo restringe tras comprobaciones de permisos. Capturar en una interfaz loopback como `lo0` para pruebas locales normalmente necesita menos, y por eso el ejemplo del capítulo apunta a loopback en lugar de a una NIC real.
+
+**Si capturo tráfico en mi Wi-Fi de casa, ¿solo veo los paquetes de mi propio portátil?**
+No necesariamente, y esa es justo la razón por la que existe la advertencia de autorización de arriba: en medios compartidos, el modo promiscuo te entrega cada trama que cruza el segmento, no solo las dirigidas a tu máquina. Precisamente por eso interceptar comunicaciones de las que no eres parte se considera un delito propio en muchos lugares, separado del acceso no autorizado a un sistema.
+
+**¿Por qué el ejemplo se molesta en usar un filtro BPF en lugar de simplemente leer cada paquete y comprobar tipos en Go?**
+Eficiencia y foco: `SetBPFFilter` descarta el tráfico que no interesa antes de que llegue siquiera a tu código Go, usando la misma sintaxis de filtros en la que se apoya `tcpdump`, así que una interfaz ocupada no ahoga tu función `analyze` en paquetes que ibas a ignorar de todos modos. Una vez que capturas en algo más ocupado que una VM de laboratorio tranquila, acotar con un filtro deja de ser un lujo y se convierte en la diferencia entre una captura útil y un torrente ilegible.
+
+**¿Es hacer trampa analizar un archivo `.pcap` guardado en vez de capturar tráfico en vivo?**
+Para nada: de hecho es el flujo de trabajo más común en el mundo real. `pcap.OpenOffline` alimenta exactamente el mismo bucle de `gopacket.NewPacketSource` que se usa para captura en vivo, lo que significa que la detección de SYN flood, las comprobaciones de cifrado y el análisis de destinos inesperados que describimos arriba funcionan igual sobre un archivo que capturaste antes tú (o un colega autorizado).
+
+**¿Cómo se conecta detectar aquí un SYN sin respuesta con el capítulo de DoS?**
+Directamente: un SYN solitario que nunca recibe un SYN-ACK es una de las firmas de un SYN flood, cubierto en el capítulo 5.3, donde un atacante agota la tabla de conexiones semiabiertas de un servidor al no completar nunca los handshakes. La captura de paquetes suele ser cómo notas ese patrón por primera vez en la práctica, convirtiendo una descripción abstracta de un ataque en algo que realmente puedes ver cruzar la red.

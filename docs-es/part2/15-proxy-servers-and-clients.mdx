@@ -1,0 +1,302 @@
+---
+id: "[3.15.0]"
+title: "Servidores y clientes proxy: conceptos e implementación en Go"
+---
+
+# Servidores y clientes proxy: conceptos e implementación en Go
+
+> «Un proxy es como la recepcionista de una oficina concurrida: los visitantes no caminan directamente hasta el escritorio de un empleado, sino que hablan con la recepcionista, que decide a quién dirigirlos, comprueba su credencial y, a veces, simplemente responde ella misma la pregunta con una nota sobre el escritorio. Ninguno de los dos lados necesita saber exactamente qué pasa en el otro.»
+
+---
+
+## ¿Qué es un proxy?
+
+Un proxy es un intermediario que se sitúa entre un cliente y un servidor, reenviando tráfico en nombre de alguien. Ya has construido las dos mitades que necesita (un cliente TCP y un servidor TCP) en capítulos anteriores. Un proxy no es más que un programa que es ambas cosas a la vez, conectadas entre sí.
+
+Aparecen constantemente dos formas:
+
+- **Proxy directo (forward proxy):** Se sitúa delante de los clientes y reenvía sus peticiones hacia destinos arbitrarios. Los proxies corporativos, los filtros de tráfico tipo VPN y los proxies anonimizadores son proxies directos: el cliente lo configura explícitamente como su puerta de enlace a internet.
+- **Proxy inverso (reverse proxy):** Se sitúa delante de los servidores, acepta peticiones entrantes y las reenvía a uno de varios servidores backend. Los balanceadores de carga, las pasarelas de API y los nodos de borde de CDN son proxies inversos: los clientes ni siquiera saben que el backend existe.
+
+La diferencia está en la identidad de quién oculta el proxy: un proxy directo oculta al cliente del destino; un proxy inverso oculta el backend al cliente.
+
+<Axiom>Un proxy no cambia lo que se dice: cambia quién puede oírlo, y desde dónde.</Axiom>
+
+---
+
+## Protocolos de proxy del mundo real
+
+No todos los proxies hablan el mismo idioma con sus clientes:
+
+- **Proxy HTTP:** El cliente envía peticiones HTTP normales, pero con la URL completa (`GET http://example.com/page HTTP/1.1`) en lugar de solo la ruta, y dirige su petición a la dirección del proxy. Solo funciona con HTTP sin cifrar; HTTPS necesita el método de túnel `CONNECT`, que se cubre más adelante en este capítulo.
+- **SOCKS5:** Un estándar de proxy de nivel más bajo y agnóstico de protocolo (RFC 1928). El cliente realiza un pequeño handshake binario (negocia un método de autenticación y luego envía una petición de conexión indicando el host y el puerto de destino), tras lo cual el proxy retransmite bytes en bruto, igual que nuestro proxy TCP de abajo. Como SOCKS5 no analiza HTTP en absoluto, funciona con tráfico de cualquier TCP (e incluso UDP, mediante `UDP ASSOCIATE`), y por eso es el protocolo que hay detrás de la mayoría de las configuraciones de cliente VPN y de Tor.
+- **Proxy transparente:** Intercepta el tráfico en la capa de red (mediante reglas de firewall o enrutamiento) sin que el cliente configure nada. El cliente no tiene ni idea de que hay un proxy de por medio.
+
+Este capítulo construye los dos más fáciles de implementar correctamente en Go (un proxy TCP a nivel de bytes, que es estructuralmente idéntico a un relé SOCKS5 una vez hecho el handshake, y un proxy inverso HTTP), además del túnel `CONNECT` que hace que un proxy HTTP sirva para HTTPS.
+
+---
+
+## Por qué existen los proxies
+
+- **Caché:** Almacena respuestas para que las peticiones repetidas no lleguen al servidor de origen.
+- **Filtrado y seguridad:** Bloquea peticiones maliciosas, aplica políticas de acceso y termina TLS en un solo lugar.
+- **Balanceo de carga:** Reparte las peticiones entre varias instancias de backend.
+- **Anonimato y privacidad:** Oculta la dirección real del cliente al destino.
+- **Traducción de protocolos:** Acepta un protocolo y habla otro con el backend (por ejemplo, termina HTTPS y reenvía HTTP sin cifrar hacia el interior).
+
+---
+
+## Un proxy TCP a nivel de bytes
+
+El proxy más simple posible no entiende HTTP, DNS ni ningún protocolo de aplicación: solo mueve bytes entre dos conexiones. Esto funciona con cualquier protocolo basado en TCP, porque un proxy a este nivel nunca tiene que analizar el payload.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os/signal"
+	"syscall"
+)
+
+func proxyConn(ctx context.Context, client net.Conn, upstreamAddr string) {
+	defer client.Close()
+
+	var dialer net.Dialer
+	upstream, err := dialer.DialContext(ctx, "tcp", upstreamAddr)
+	if err != nil {
+		fmt.Println("failed to reach upstream:", err)
+		return
+	}
+	defer upstream.Close()
+
+	// Copy in both directions concurrently. When either side closes,
+	// both io.Copy calls return and the connections are torn down.
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(upstream, client)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(client, upstream)
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(
+		context.Background(), syscall.SIGINT, syscall.SIGTERM,
+	)
+	defer stop()
+
+	ln, err := net.Listen("tcp", ":9200")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("TCP proxy listening on :9200, forwarding to :9000")
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				continue
+			}
+		}
+		go proxyConn(ctx, conn, "localhost:9000")
+	}
+}
+```
+
+[Ejercicio: Proxy TCP de bytes](../../exercises/part2/15-tcp-proxy/main.go)
+
+Fíjate cómo reutiliza el mismo patrón de cancelación con `context.Context` del capítulo dedicado a context: `signal.NotifyContext` ata el apagado del proxy a `SIGINT`/`SIGTERM`, y `DialContext` respeta esa misma cancelación al abrir nuevas conexiones al upstream.
+
+<DeepDive title="¿Por qué dos goroutines en lugar de una?">TCP es full-duplex: un cliente puede estar enviando mientras el servidor también envía. Una sola goroutine leyendo y escribiendo en un bucle solo puede mover datos en una dirección a la vez. Ejecutar un `io.Copy` por dirección hace que ambas direcciones fluyan de forma independiente, exactamente como lo hace una conversación de red real.</DeepDive>
+
+<DeepDive title="¿Por qué proxyConn solo espera una señal done?">`done` tiene buffer con capacidad 2, pero `proxyConn` lee de él solo una vez (`<-done`) en lugar de dos. Es intencional: en cuanto termina *cualquiera* de las dos direcciones —porque un lado cerró su conexión, envió EOF o dio un error—, ya no queda nada útil que el proxy pueda hacer, así que el `client.Close()` y el `upstream.Close()` diferidos se ejecutan de inmediato. Cerrar ambas conexiones desbloquea entonces el `io.Copy` que siguiera en marcha: su lectura (o escritura) devuelve un error, envía su propio valor a `done` y su goroutine termina limpiamente. El tamaño de buffer 2 importa aquí: sin él, ese segundo envío que nadie lee se quedaría bloqueado para siempre y filtraría la goroutine, ya que nada drenaría nunca un segundo valor de un channel sin buffer al que ya nadie escucha.</DeepDive>
+
+<Warning title="Sin deadlines, un par que se cuelga puede retener recursos para siempre">`proxyConn` nunca llama a `SetDeadline`, `SetReadDeadline` ni `SetWriteDeadline` en ninguna de las dos conexiones. Un cliente que abre una conexión y luego simplemente no envía ni lee nada —por accidente o como táctica de denegación de servicio— mantiene ambas llamadas a `io.Copy` bloqueadas indefinidamente, junto con las goroutines, los descriptores de archivo y cualquier slot de conexión al upstream que retengan. Un proxy de producción debería fijar un deadline de lectura (y a menudo uno global de inactividad) en ambos lados y reiniciarlo en cada lectura correcta, cerrando el par si alguna vez se supera.</Warning>
+
+Extender `proxyConn` con un timeout de inactividad es una adición pequeña y realista:
+
+```go
+func proxyConn(
+	ctx context.Context, client net.Conn, upstreamAddr string,
+) {
+	defer client.Close()
+
+	var dialer net.Dialer
+	upstream, err := dialer.DialContext(ctx, "tcp", upstreamAddr)
+	if err != nil {
+		fmt.Println("failed to reach upstream:", err)
+		return
+	}
+	defer upstream.Close()
+
+	const idleTimeout = 5 * time.Minute
+	client.SetDeadline(time.Now().Add(idleTimeout))
+	upstream.SetDeadline(time.Now().Add(idleTimeout))
+
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(upstream, client)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(client, upstream)
+		done <- struct{}{}
+	}()
+	<-done
+}
+```
+
+Esto fija un único deadline que cubre toda la sesión retransmitida en lugar de reiniciarlo en cada lectura; un proxy que necesite tolerar largos huecos de inactividad entre ráfagas de tráfico (en lugar de acotar la duración total de la sesión) reiniciaría en cambio el deadline dentro de un envoltorio personalizado de `io.Reader` cada vez que llegaran bytes de verdad.
+
+---
+
+## Proxy inverso HTTP con `net/http/httputil`
+
+Para tráfico HTTP en concreto, la biblioteca estándar ya trae un proxy inverso de nivel de producción: `httputil.ReverseProxy`. Se encarga por ti de reescribir los headers, hacer streaming de los cuerpos de petición y respuesta y reutilizar las conexiones.
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+)
+
+func main() {
+	backend, err := url.Parse("http://localhost:8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(backend)
+
+	// Wrap the proxy to add a custom header on every forwarded request,
+	// a common pattern for injecting tracing or identifying the proxy hop.
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-Forwarded-By", "go-reverse-proxy")
+		proxy.ServeHTTP(w, r)
+	}
+
+	log.Println("reverse proxy listening on :9300, forwarding to :8080")
+	log.Fatal(http.ListenAndServe(":9300", http.HandlerFunc(handler)))
+}
+```
+
+[Ejercicio: Proxy inverso HTTP](../../exercises/part2/15-http-reverse-proxy/main.go)
+
+`NewSingleHostReverseProxy` reescribe el esquema, el host y el prefijo de ruta de la petición para apuntarlos al backend, y luego hace streaming de la respuesta de vuelta al cliente original: el mismo modelo de petición/respuesta que viste en el capítulo de HTTP, solo que con un salto extra en medio.
+
+---
+
+## Un proxy directo mínimo (HTTP `CONNECT`)
+
+Un proxy directo para HTTP sin cifrar solo necesita leer el host de destino de la petición y reenviarla, de forma parecida al proxy inverso de arriba. Reenviar HTTPS es más delicado, porque el cliente quiere un túnel cifrado directo hasta el destino, no un proxy que pueda leer el tráfico. HTTP define el método `CONNECT` exactamente para esto: el cliente pide al proxy que abra un túnel TCP en bruto hacia `host:port` y, a partir de ahí, el proxy solo retransmite bytes cifrados sin descifrarlos nunca: el mismo patrón de mover bytes que el proxy TCP de arriba.
+
+```go
+func handleConnect(w http.ResponseWriter, r *http.Request) {
+	destConn, err := net.Dial("tcp", r.Host)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer destConn.Close()
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w,
+			"hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, bufrw, err := hijacker.Hijack()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer clientConn.Close()
+
+	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+
+	// bufrw may already hold bytes the http package buffered from the
+	// client while parsing headers, ahead of the CONNECT request itself.
+	// Drain that buffer to destConn before relaying raw bytes directly,
+	// or those leading bytes of the tunneled protocol get silently lost.
+	if n := bufrw.Reader.Buffered(); n > 0 {
+		buffered := make([]byte, n)
+		bufrw.Read(buffered)
+		destConn.Write(buffered)
+	}
+
+	go io.Copy(destConn, clientConn)
+	io.Copy(clientConn, destConn)
+}
+```
+
+`http.Hijacker` es la pieza clave aquí: permite que un handler se apodere de la conexión TCP en bruto que hay debajo de un `http.ResponseWriter`, saliéndose por completo del modelo de petición/respuesta para que el proxy pueda retransmitir bytes opacos durante el resto de la vida de la conexión.
+
+<Warning title="El handler original filtraba ambas conexiones">La primera versión de este handler de arriba nunca llamaba a `destConn.Close()` ni a `clientConn.Close()`: una vez secuestrada la conexión, `net/http` ya no gestiona su ciclo de vida por ti, así que si no la cierras tú, nadie lo hace. Cada petición tunelizada filtraría un socket al upstream y un socket de cliente hasta que el proceso se quedara sin descriptores de archivo. El hijacking te transfiere la propiedad completa, `defer` incluido.</Warning>
+
+<DeepDive title="¿Por qué bufrw y no directamente el net.Conn en bruto?">`hijacker.Hijack()` devuelve tres cosas: el `net.Conn` en bruto, un `*bufio.ReadWriter` que lo envuelve y un error. El servidor `net/http` ya había leído de la conexión usando un lector con buffer para analizar la línea de petición y los headers: si el segmento TCP del cliente contenía por casualidad unos pocos bytes más allá del final de esos headers (algo poco común en una petición `CONNECT` pelada, pero una posibilidad real con pipelining o con un cliente TLS agresivo), esos bytes están en ese buffer, ya no en el cable. Leer directamente del `net.Conn` en bruto después del hijacking pasaría por encima de ellos.</DeepDive>
+
+---
+
+## Headers hop-by-hop y timeouts
+
+Dos detalles importan en cualquier proxy real:
+
+- **Headers hop-by-hop** (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Proxy-Authenticate`) describen la conexión entre un par de extremos y deberían eliminarse antes de reenviar: pasarlos sin modificar puede confundir al siguiente salto.
+- **Los timeouts** evitan que un backend lento o colgado agote las conexiones del proxy. Usa `ResponseHeaderTimeout` de `http.Transport` y `DialContext` con un contexto acotado, o fija deadlines con `conn.SetDeadline` en los proxies TCP en bruto.
+
+<Warning title="Un proxy abierto es un riesgo">Un proxy directo que acepta conexiones de cualquiera y las reenvía a cualquier parte puede usarse para blanquear tráfico malicioso o escanear otras redes. Autentica siempre a los clientes y restringe los destinos en cualquier cosa que vaya más allá de una herramienta de desarrollo local.</Warning>
+
+<Axiom>Cada salto que añades a una petición es otro lugar donde la confianza tiene que restablecerse desde cero.</Axiom>
+
+---
+
+## Pruébalo tú: añadir autenticación al proxy
+
+Tanto el proxy TCP como el handler `CONNECT` de este capítulo aceptan cualquier conexión sin condiciones: bien para desarrollo local, inaceptable para cualquier cosa alcanzable desde fuera de una red de confianza. Amplía el handler `CONNECT` para exigir un secreto compartido:
+
+1. Exige que el cliente envíe un header `Proxy-Authorization: Basic <base64>` en la petición `CONNECT` inicial, el mismo formato de header que usa el `Authorization` normal de HTTP.
+2. En `handleConnect`, comprueba `r.Header.Get("Proxy-Authorization")` antes de marcar el destino. Si falta o no coincide con las credenciales esperadas, responde con `407 Proxy Authentication Required` y un header `Proxy-Authenticate: Basic realm="proxy"` en lugar de secuestrar la conexión.
+3. Añade una pequeña lista de hosts de destino permitidos (un `map[string]bool`) y rechaza las peticiones `CONNECT` para cualquier cosa que no esté en ella: solo con esto conviertes el proxy abierto de la advertencia de arriba en un proxy limitado a un conjunto conocido de destinos.
+
+Esto refleja cómo se autentican los proxies directos reales: las credenciales viajan en la única petición HTTP que establece el túnel, y cada byte posterior es opaco para el proxy, así que no hay manera (ni necesidad) de reautenticar a mitad del flujo.
+
+---
+
+## Preguntas frecuentes
+
+**¿Cuál es la diferencia real entre un proxy directo y un proxy inverso, si ambos solo retransmiten tráfico?**
+Todo se reduce a qué identidad se oculta. Un proxy directo se sitúa delante de los clientes y oculta al cliente de cualquier destino al que llegue: el cliente lo configura explícitamente como puerta de enlace. Un proxy inverso se sitúa delante de los servidores y oculta el backend al cliente, que a menudo no tiene ni idea de que ahí atrás existen varios servidores. El cableado de debajo (dos conexiones unidas) es el mismo en ambos casos; solo cambia la dirección de la confianza.
+
+**¿Por qué `proxyConn` usa dos goroutines y dos llamadas a `io.Copy` en lugar de un solo bucle?**
+Porque TCP es full-duplex: un cliente puede estar enviando bytes al servidor en el mismo instante en que el servidor envía bytes de vuelta. Una sola goroutine leyendo y escribiendo en un bucle solo puede empujar datos en una dirección a la vez, así que atascaría la dirección que no estuviera atendiendo en ese momento. Ejecutar un `io.Copy` por dirección permite que ambos flujos avancen de forma independiente, que es exactamente cómo se comporta la conversación de red subyacente.
+
+**Mi conexión de proxy nunca expira y se queda colgada para siempre si un lado se calla, ¿por qué?**
+Porque el ejemplo básico de `proxyConn` nunca llama a `SetDeadline` en ninguna de las dos conexiones, así que un par que abre una conexión y simplemente deja de enviar o leer, ya sea por accidente o como táctica de denegación de servicio, mantiene ambas llamadas a `io.Copy` bloqueadas indefinidamente junto con sus goroutines y descriptores de archivo. El arreglo del capítulo es fijar un deadline (un timeout de inactividad, por ejemplo) en ambas conexiones y o bien acotar toda la sesión, o bien reiniciar el deadline en cada lectura correcta si necesitas tolerar largos huecos de inactividad.
+
+**¿Por qué el handler `CONNECT` tiene que leer de `bufrw` antes de retransmitir bytes en bruto desde la conexión secuestrada?**
+Porque `net/http` ya había almacenado en buffer parte de lo que envió el cliente mientras analizaba los headers de la petición `CONNECT`, y ese buffer (no el socket en bruto) es donde están los bytes iniciales del protocolo tunelizado. Leer directamente del `net.Conn` secuestrado después de llamar a `hijacker.Hijack()` se saltaría todo lo que quedara en ese `bufio.ReadWriter`, perdiendo en silencio los primeros bytes de la sesión tunelizada: un bug sutil que este capítulo señala explícitamente como razón para drenar el buffer primero.
+
+**¿Tengo que cerrar yo mismo las conexiones después del hijacking, o `net/http` sigue encargándose de eso?**
+Debes cerrarlas tú mismo. En el momento en que un handler llama a `hijacker.Hijack()`, `net/http` deja de gestionar por completo el ciclo de vida de esa conexión: una versión anterior del ejemplo `handleConnect` de este capítulo nunca llamaba a `destConn.Close()` ni a `clientConn.Close()`, y cada petición tunelizada filtraba un socket al upstream y uno de cliente hasta que el proceso se quedaba sin descriptores de archivo. El hijacking te entrega la propiedad completa, `defer` incluido, exactamente la misma disciplina que este libro ha subrayado desde los capítulos de TCP.
+
+## Puntos clave
+
+- Los proxies directos representan a los clientes; los inversos, a los servidores. La misma mecánica, con la confianza en dirección opuesta.
+- A nivel TCP, un proxy no es más que dos llamadas a `io.Copy` conectadas espalda con espalda: la misma primitiva que usaste para transferir archivos.
+- `httputil.ReverseProxy` te da un proxy inverso HTTP correcto y consciente de los headers sin reimplementar la semántica de HTTP.
+- `http.Hijacker` y el método `CONNECT` permiten que un proxy tunelice tráfico cifrado (como HTTPS) sin descifrarlo nunca.

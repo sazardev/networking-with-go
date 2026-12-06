@@ -6,17 +6,18 @@ la fuente canónica; esta es una edición paralela, no un reemplazo.
 
 ## Estado
 
-Traducción por fases. Fase 2 (actual):
+Traducción **completa**: los 162 capítulos están en español y la edición web
+bilingüe vive en `/read/es/`, con selector EN/ES en el lector.
 
-- **Parte 1 completa (22 capítulos): Fundamentos de redes.**
-- `advanced/23-go-networking-in-2026.mdx` - Go para redes en 2026.
-- `back-matter/01-a-final-word.mdx` - Una última palabra.
-- Edición web bilingüe en `website/read/es/`, con selector EN/ES en el lector.
+- `make check-es` valida los 162 archivos sin errores.
+- Cada traducción conserva el `id` del capítulo original, sus bloques de código
+  intactos y su estructura de secciones.
+- `TRANSLATION-RULES.md` documenta las reglas que sigue cada traductor (humano
+  o agente).
 
-Faltan por traducir: Go desde cero, Redes en Go, la parte avanzada,
-ciberseguridad y las APIs de producción. Los capítulos pendientes se agregan en
-tandas, manteniendo la misma estructura de carpetas y los mismos IDs que la
-edición inglesa.
+Las correcciones y mejoras de la edición española se hacen en tandas,
+manteniendo la misma estructura de carpetas y los mismos IDs que la edición
+inglesa.
 
 ## Cómo se construye
 

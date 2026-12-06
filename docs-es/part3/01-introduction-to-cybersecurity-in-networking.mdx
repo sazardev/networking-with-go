@@ -1,0 +1,136 @@
+---
+id: "[5.1.0]"
+title: "Introducción a la ciberseguridad en redes"
+---
+
+# Introducción a la ciberseguridad en redes
+
+> "Un ingeniero de redes construye carreteras entre ciudades. Un ingeniero de seguridad pregunta: ¿quién tiene permiso para conducir por ellas, qué pasa si un camión choca en el túnel y qué hacemos si alguien falsifica una matrícula?"
+
+---
+
+## Bienvenido a la Parte 3
+
+En las Partes 1 y 2 aprendiste cómo las redes mueven bytes de un lado a otro: sockets, TCP y UDP, HTTP y los protocolos que hacen funcionar internet. La Parte 3 hace una pregunta distinta: **¿qué pasa cuando alguien no juega con las reglas?**
+
+Cada pieza de código de redes que has escrito hasta ahora (un servidor TCP, un cliente HTTP, un manejador de WebSocket) es también, desde el punto de vista de un atacante, un posible punto de entrada. Una llamada a `net.Listen` que acepta conexiones desde cualquier sitio es una puerta. Un endpoint JSON que confía en su entrada es una puerta sin cerradura. La ciberseguridad en redes es la disciplina de pensar en tu propio código como lo haría un intruso, y luego cerrar los huecos antes de que lo haga.
+
+Este capítulo marca el tono y el vocabulario de todo lo que sigue en la Parte 3: escaneo, sniffing, fundamentos de explotación, TLS, PKI, código seguro, confianza cero y más.
+
+---
+
+## Dos formas de mirar el mismo cable
+
+Cada conversación de red se puede leer desde dos perspectivas:
+
+- **La visión de quien construye:** "Necesito que esta API acepte peticiones, que este servicio responda rápido, que esta conexión siga abierta."
+- **La visión del atacante:** "¿Qué pasa si envío basura en lugar de lo que se espera? ¿Y si abro diez mil conexiones a la vez? ¿Y si me hago pasar por otro?"
+
+El trabajo de seguridad consiste en sostener las dos visiones en la cabeza al mismo tiempo. Sigues siendo el ingeniero que entrega código que funciona; solo que además eres la persona que intenta romperlo primero, a propósito y de forma controlada, antes de que alguien menos amigable lo haga de forma descontrolada.
+
+<Axiom>La seguridad no es una funcionalidad que agregas al final. Es una pregunta que haces en cada paso: ¿qué pasa si esta entrada, esta conexión o esta suposición resulta ser hostil?</Axiom>
+
+---
+
+## Confidencialidad, integridad y disponibilidad: aplicadas al cable
+
+El capítulo 1.10 presentó la tríada CIA como modelo general de seguridad. Aplicada específicamente a las redes, se ve así:
+
+- **Confidencialidad:** ¿Puede alguien en el camino entre dos hosts leer datos que no debería? Por eso ciframos el tráfico con TLS (capítulo 5.11) en lugar de enviar credenciales en texto plano.
+- **Integridad:** ¿Puede alguien alterar los datos en tránsito sin que ninguna de las dos partes lo note? Las sumas de comprobación, los códigos de autenticación de mensajes y la integridad de los registros de TLS existen para responder "no".
+- **Disponibilidad:** ¿Puede alguien dejar el servicio inservible inundándolo, agotando sus recursos o cortando su conectividad? Ese es el dominio de las defensas contra denegación de servicio (capítulo 5.3).
+
+Casi todas las técnicas de esta parte del libro se remontan a proteger una o más de estas tres propiedades sobre la red.
+
+---
+
+## La mentalidad: asume el compromiso, verifica todo
+
+El diseño moderno de seguridad de redes se apoya en unos cuantos principios recurrentes que volverán a aparecer a lo largo de la Parte 3:
+
+- **Defensa en profundidad:** ningún control es perfecto, así que superpón varios (firewall, TLS, autenticación, monitorización) para que un solo fallo no signifique un compromiso total.
+- **Mínimo privilegio:** un servicio solo debería poder alcanzar (y ser alcanzado por) exactamente lo que necesita, nada más.
+- **Asume el compromiso:** diseña como si un atacante ya estuviera en algún punto de tu red y pregúntate qué limita el daño que puede hacer desde ahí. Esta idea reaparece por completo en el capítulo 5.14 (confianza cero).
+- **Falla cerrado:** cuando algo va mal (un certificado no valida, una comprobación de permisos da error), el valor por defecto seguro es denegar, no permitir.
+
+Ninguno de estos principios requiere herramientas exóticas. Son hábitos de diseño, y el manejo explícito de errores y el tipado fuerte de Go hacen que sea más fácil aplicarlos que en lenguajes que te dejan ignorar en silencio una comprobación fallida.
+
+---
+
+## Un pequeño modelo de «activos» en Go
+
+Las conversaciones de seguridad se vuelven abstractas rápido, así que ayuda anclarlas en algo concreto. Aquí tienes un programa mínimo en Go que modela un puñado de activos expuestos a la red y la propiedad de seguridad que cada uno protege principalmente: el tipo de inventario que un defensor mantiene en la cabeza (y, a escala, en un sistema real de gestión de activos):
+
+```go
+package main
+
+import "fmt"
+
+// Asset represents something reachable over the network that
+// a defender is responsible for protecting.
+type Asset struct {
+	Name    string
+	Address string
+	Exposed bool // reachable from outside the local network?
+	// primary security property at risk: "confidentiality",
+	// "integrity", or "availability"
+	Property string
+}
+
+func main() {
+	assets := []Asset{
+		{"internal-db", "10.0.4.12:5432", false, "confidentiality"},
+		{"public-api", "203.0.113.10:443", true, "integrity"},
+		{"dns-resolver", "203.0.113.53:53", true, "availability"},
+	}
+
+	for _, a := range assets {
+		risk := "low"
+		if a.Exposed {
+			risk = "elevated"
+		}
+		format := "%-14s %-20s exposed=%-5v risk=%-13s posture=%s\n"
+		fmt.Printf(format, a.Name, a.Address, a.Exposed, a.Property, risk)
+	}
+}
+```
+
+Es deliberadamente simple (un inventario real tiraría de tu infraestructura en lugar de un slice escrito a mano), pero la forma del pensamiento es exactamente la base sobre la que construye el capítulo 5.2 (modelado de amenazas): saber qué tienes, saber qué está expuesto, saber qué propiedad importa más para cada cosa.
+
+---
+
+## Qué significa «hacking» en este libro
+
+<Warning title="Alcance y autorización">Todas las técnicas de escaneo, sniffing y explotación de la Parte 3 se presentan para usarse en entornos que te pertenecen o que estás explícitamente autorizado a probar: tu propio laboratorio, una máquina virtual, un entorno CTF (Capture the Flag) o un objetivo cubierto por un acuerdo firmado de pruebas de penetración. Ejecutar estas técnicas contra sistemas que no son tuyos o para los que no tienes permiso es ilegal en la mayoría de las jurisdicciones y poco ético en cualquiera. El capítulo 5.10 cubre los límites legales en detalle; léelo antes de apuntar cualquier herramienta de este libro a una red que no sea tuya.</Warning>
+
+«Hacking» aquí significa el sentido técnico clásico: entender un sistema lo bastante a fondo como para encontrar dónde se rompen sus suposiciones. Esa habilidad es justo la que necesitan los defensores, y por eso las pruebas de penetración, el red teaming y la investigación de vulnerabilidades son profesiones legítimas y bien pagadas, construidas por completo sobre versiones autorizadas de las mismas técnicas que usan los atacantes.
+
+---
+
+## Preguntas frecuentes
+
+**¿Necesito ser ya un «hacker» para sacar algo de la Parte 3?**
+Para nada: este capítulo existe precisamente porque la mayoría de los lectores llegan como constructores, no como rompedores. Cada técnica de aquí en adelante se enseña como un cerrajero enseña a forzar cerraduras: entender el mecanismo lo bastante a fondo como para saber exactamente dónde falla, y luego usar ese conocimiento para construir cerraduras más fuertes. Si sabes escribir un servidor TCP, ya tienes la base que necesita esta parte.
+
+**¿Es legal que pruebe las técnicas de escaneo y sniffing que vienen más adelante en la Parte 3?**
+Solo contra sistemas que te pertenecen o que estás explícitamente autorizado a probar: tus propias máquinas de laboratorio, una máquina virtual, un entorno CTF o un objetivo cubierto por un acuerdo firmado de pruebas de penetración. Ejecutar los mismos comandos contra la red de otra persona sin permiso cruza la línea de "aprender seguridad" a "cometer un delito", sea cual sea la intención. El capítulo 5.10 recorre los límites legales con todo detalle antes de que toques cualquier objetivo real.
+
+**¿Por qué este capítulo dedica tanto tiempo a CIA (confidencialidad, integridad, disponibilidad) en lugar de ir directo a las herramientas?**
+Porque las herramientas cambian cada año y las propiedades que protegen no. Si interiorizas que todo ataque es, en última instancia, una agresión a la confidencialidad, la integridad o la disponibilidad, podrás razonar sobre técnicas de ataque completamente nuevas que nunca has visto, en lugar de solo reconocer las que memorizaste. Es la diferencia entre saberse una lista de verificación y entender por qué existe.
+
+**¿Cómo encaja «asumir el compromiso» con intentar mantener a los atacantes fuera desde el principio?**
+Los dos no están en tensión: son capas. Sigues cerrando la puerta de entrada (firewalls, TLS, autenticación), pero también diseñas como si alguien pudiera estar ya dentro, para que un solo fallo no se convierta en un compromiso total. Es la idea de defensa en profundidad en la práctica, y por eso el capítulo 5.14 la retoma como filosofía arquitectónica completa (confianza cero) en lugar de un único control.
+
+---
+
+## Lo que viene en la Parte 3
+
+El resto de esta parte se construye por capas:
+
+- **Fundamentos** (5.2–5.3): cómo modelar amenazas y superficies de ataque, y las categorías de ataque habituales contra las que te defenderás.
+- **Herramientas prácticas** (5.4–5.7): construir escáneres, sniffers y pequeñas herramientas de seguridad en Go.
+- **Proceso** (5.8–5.10): cómo funcionan en la práctica las pruebas de penetración, la respuesta a incidentes y los límites éticos y legales.
+- **Criptografía y confianza** (5.11–5.12): TLS y la PKI que lo hace confiable.
+- **Diseño seguro** (5.13–5.15): escribir código Go más seguro y estructurar redes en torno a la confianza cero y la segmentación.
+
+Al final, podrás mirar un fragmento de código de redes (tuyo o de otra persona) y hacer las preguntas correctas antes de que se publique.

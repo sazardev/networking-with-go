@@ -1,0 +1,157 @@
+---
+id: "[4.4.0]"
+title: "SDN (Software Defined Networking) y OpenFlow con Go"
+---
+
+# SDN (Software Defined Networking) y OpenFlow con Go
+
+> "Una ciudad donde cada semáforo decide por su cuenta, sin coordinación, cuándo ponerse en verde es una ciudad con un montón de atascos evitables. Una ciudad con un centro de control que vigila cada intersección y ajusta todos los semáforos a la vez puede despejar un tráfico que ningún semáforo aislado podría razonar por sí solo. Las redes tradicionales son la primera ciudad: cada switch y router toma sus propias decisiones de reenvío con información local. Software Defined Networking es la segunda: un controlador central ve el panorama completo y les dice a los switches qué hacer."
+
+Cada dispositivo contra el que has programado hasta ahora en este libro -- un listener TCP, un servidor HTTP -- ha sido un endpoint. SDN plantea una pregunta distinta: ¿y si los switches y routers *intermedios* también fueran programables? El hardware de red tradicional junta dos trabajos en una sola caja: el **plano de datos** (reenviar paquetes, salto a salto, tan rápido como permita el silicio) y el **plano de control** (decidir *cómo* reenviar: tablas de rutas, spanning tree, ACLs). La idea central de SDN es separarlos: mantener switches tontos y rápidos para el plano de datos, y mover toda la toma de decisiones a software que corre en servidores de propósito general, hablando con los switches mediante un protocolo bien definido.
+
+## OpenFlow: el protocolo que hizo esto concreto
+
+OpenFlow, el protocolo que popularizó SDN, define exactamente ese channel de control. Un switch OpenFlow mantiene una o más **tablas de flujos**: listas ordenadas de reglas de coincidencia-acción. Una regla coincide con campos del header del paquete (puerto de entrada, tipo Ethernet, direcciones IP, puertos TCP, etiquetas VLAN) y especifica una acción (reenviar por un puerto, descartar, modificar un header, enviar al controlador). Cuando llega un paquete que no coincide con ninguna regla existente, el switch puede encapsularlo y reenviarlo al controlador, que decide qué hacer y puede instalar una nueva regla de flujo para que los paquetes futuros de ese tipo se manejen localmente, sin otro viaje de ida y vuelta.
+
+La conversación entre controlador y switch sigue una secuencia definida: ambos lados intercambian mensajes `OFPT_HELLO` para acordar una versión del protocolo, el controlador envía un `Features Request` y recibe de vuelta las capacidades y la lista de puertos del switch, y a partir de ahí el controlador empuja mensajes `Flow-Mod` para instalar, modificar o eliminar entradas de flujo.
+
+<DeepDive title="Dónde está parado realmente el ecosistema de Go aquí">Sé consciente de una brecha real: a diferencia de gRPC o MQTT, no hay una librería de Go madura y ampliamente adoptada que hable el protocolo OpenFlow en crudo como lo hacen `ryu` (Python) u ONOS/OpenDaylight (Java). Los controladores SDN de producción que existen por el mundo abrumadoramente no están escritos en Go. Lo que Go *sí* hace genuinamente bien, y lo que construye el ejemplo de abajo, es la infraestructura alrededor: una API REST northbound para operadores y un channel southbound ligero hacia elementos programables -- la misma forma arquitectónica que un controlador real, sin pretender ser una implementación de OpenFlow byte a byte.</DeepDive>
+
+## Implementación en Go: un esqueleto mínimo de controlador
+
+En vez de fabricar un codificador binario de OpenFlow (equivocarse sutilmente en el formato binario sería peor que no mostrarlo), este ejemplo construye la parte de un controlador SDN que es a la vez realista y segura de hacer bien en Go: una API HTTP northbound que los operadores o sistemas de nivel superior llaman para expresar *intención* ("enruta este tráfico por aquí"), respaldada por una tabla de flujos en memoria, más un listener TCP southbound donde los agentes de los switches se conectan y reciben actualizaciones de flujos como mensajes JSON simples. Esto refleja el diseño real de ONOS/OpenDaylight -- REST al norte, un protocolo de switch al sur -- usando un formato de mensaje southbound deliberadamente simplificado en lugar del framing binario de OpenFlow.
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net"
+	"net/http"
+	"sync"
+)
+
+// FlowRule is our simplified match-action rule, analogous in spirit
+// to an OpenFlow flow entry, but encoded as plain JSON instead of
+// OpenFlow's binary wire format.
+type FlowRule struct {
+	SwitchID string `json:"switch_id"`
+	MatchSrc string `json:"match_src"`
+	MatchDst string `json:"match_dst"`
+	Action   string `json:"action"` // "forward:<port>" or "drop"
+}
+
+type Controller struct {
+	mu       sync.Mutex
+	flows    []FlowRule
+	switches map[string]net.Conn
+}
+
+func NewController() *Controller {
+	return &Controller{switches: make(map[string]net.Conn)}
+}
+
+// handleInstallFlow is the northbound REST endpoint: an operator or
+// orchestration system posts intent here.
+func (c *Controller) handleInstallFlow(w http.ResponseWriter, r *http.Request) {
+	var rule FlowRule
+	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	c.mu.Lock()
+	c.flows = append(c.flows, rule)
+	conn, connected := c.switches[rule.SwitchID]
+	c.mu.Unlock()
+
+	if !connected {
+		http.Error(w, "switch not connected", http.StatusNotFound)
+		return
+	}
+
+	if err := json.NewEncoder(conn).Encode(rule); err != nil {
+		http.Error(w, "failed to push rule: "+err.Error(),
+			http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// serveSouthbound accepts switch-agent connections and registers them
+// by the ID they announce, so the controller can push flow updates.
+func (c *Controller) serveSouthbound(addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	log.Println("southbound channel listening on", addr)
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go c.registerSwitch(conn)
+	}
+}
+
+func (c *Controller) registerSwitch(conn net.Conn) {
+	var hello struct {
+		SwitchID string `json:"switch_id"`
+	}
+	if err := json.NewDecoder(conn).Decode(&hello); err != nil {
+		conn.Close()
+		return
+	}
+	c.mu.Lock()
+	c.switches[hello.SwitchID] = conn
+	c.mu.Unlock()
+	log.Println("switch registered:", hello.SwitchID)
+}
+
+func main() {
+	controller := NewController()
+	go controller.serveSouthbound(":6653") // 6653 is OpenFlow's assigned port
+
+	http.HandleFunc("/flows", controller.handleInstallFlow)
+	log.Println("northbound REST API listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+Un agente del lado del switch se conectaría a `:6653`, enviaría su `switch_id` como un hello JSON y luego se quedaría leyendo un stream de objetos JSON `FlowRule`, traduciendo cada uno a lo que soporte su mecanismo de reenvío real (un programa eBPF, reglas de `iptables` o un switch OpenFlow real detrás de una capa de traducción). El controlador nunca necesita saber ese detalle: solo trabaja con intención.
+
+<Warning title="Este es un modelo didáctico, no un reemplazo directo de OpenFlow">Si tus switches objetivo hablan OpenFlow de verdad (Open vSwitch, la mayoría del hardware con capacidad SDN), no escribas el protocolo binario a mano en producción. O bien manejas Open vSwitch a través de su protocolo de gestión OVSDB (JSON-RPC sobre TCP, que es sencillo de hablar desde Go con `encoding/json` y `net.Dial`) o usas un controlador existente (ONOS, OpenDaylight, Ryu) y haces que tu servicio en Go hable con *su* API REST en lugar de con los switches directamente.</Warning>
+
+## Por qué este modelo sigue importando
+
+Incluso donde Go no está manejando tramas OpenFlow en crudo, el patrón SDN -- centralizar decisiones, mantener el plano de datos tonto y rápido, exponer una API programable a la lógica de control -- aparece por todas partes en la infraestructura moderna: los plugins de red de Kubernetes, los service meshes y las redes virtuales de los proveedores cloud son todos, en la práctica, redes definidas por software con un controlador tomando decisiones globales y agentes ligeros aplicándolas localmente. Entender aquí la división controlador/agente rinde frutos directamente en los capítulos de Zero Trust y NFV que siguen.
+
+## Preguntas frecuentes
+
+**¿El controlador `FlowRule` basado en JSON de este capítulo habla realmente OpenFlow?**
+No, y las cajas DeepDive y Warning lo dicen directamente: es un modelo didáctico que imita la forma de OpenFlow (una API northbound, un channel southbound, reglas de coincidencia-acción) sin pretender ser una implementación byte a byte del protocolo binario. Si tus switches reales hablan OpenFlow, manéjalos a través del protocolo de gestión OVSDB de Open vSwitch o de un controlador existente como ONOS u OpenDaylight en lugar de escribir a mano la codificación de tramas.
+
+**¿Por qué este capítulo no muestra simplemente un codificador OpenFlow real en Go?**
+Porque equivocarse sutilmente en un protocolo binario como OpenFlow es peor que no mostrarlo en absoluto: una tabla de flujos con campos de coincidencia silenciosamente malformados puede enrutar mal el tráfico de producción de formas difíciles de depurar. Además, Go carece genuinamente de una librería madura y ampliamente adoptada para el formato binario de OpenFlow, a diferencia de gRPC o MQTT, donde ya existen clientes sólidos en Go, así que este capítulo construye deliberadamente la infraestructura alrededor: la API REST northbound y el channel de registro southbound que un controlador real necesita.
+
+**¿Cuál es realmente la diferencia entre el plano de control y el plano de datos aquí?**
+El plano de datos es la parte que reenvía paquetes, salto a salto, tan rápido como lo permite el hardware: en el ejemplo de este capítulo, ese papel lo cumple lo que corra el agente del lado del switch, ya sea un programa eBPF, reglas de `iptables` o un switch OpenFlow real. El plano de control es la capa que decide, que SDN saca de cada switch individual y mete en el struct `Controller` central: decide qué debe contener la tabla de flujos, y los switches simplemente ejecutan esas decisiones.
+
+**¿Por qué el listener southbound del ejemplo usa el puerto 6653?**
+Es el puerto asignado por IANA a OpenFlow, y el comentario del código en `controller.serveSouthbound(":6653")` lo señala justo por eso: usar el puerto real asignado mantiene la forma del ejemplo consistente con despliegues OpenFlow genuinos aunque el payload que viaja por él sea JSON simplificado en lugar del framing binario de OpenFlow.
+
+**¿Cómo se conecta este patrón SDN con el capítulo de NFV que viene justo después?**
+La división controlador/agente que se muestra aquí -- centralizar decisiones, mantener la ruta de reenvío tonta y rápida, exponer una API programable a la lógica de control -- es la misma idea arquitectónica que aparece en los plugins de red de Kubernetes, los service meshes y las redes virtuales cloud. Como señala la sección final de este capítulo, entender esa división rinde frutos directamente en cuanto NFV plantea una pregunta relacionada: ¿qué pasa cuando las funciones de red mismas, no solo las decisiones de reenvío, se convierten en software?
+
+<Axiom>Separa la decisión de la entrega, y cualquiera de las dos puede mejorar sin romper la otra.</Axiom>
+
+## Puntos clave
+
+- SDN separa el plano de control (decidir cómo reenviar) del plano de datos (reenviar paquetes), centralizando las decisiones en un controlador que habla con switches tontos y rápidos.
+- OpenFlow es el protocolo que popularizó esta separación: tablas de flujos de coincidencia-acción instaladas y actualizadas por un controlador sobre un channel de control bien definido.
+- Go carece de una librería madura para el framing binario de OpenFlow, pero es un ajuste natural para la infraestructura alrededor: una API REST northbound y un channel de agente southbound.
+- Un controlador didáctico basado en JSON como el de este capítulo no es un reemplazo directo de OpenFlow; los switches OpenFlow reales necesitan OVSDB o un controlador existente como ONOS u OpenDaylight.
+- La misma división controlador/agente aparece en los plugins de red de Kubernetes, los service meshes y las redes virtuales cloud.

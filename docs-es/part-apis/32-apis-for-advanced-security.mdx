@@ -1,0 +1,203 @@
+---
+id: "[6.32.0]"
+title: "APIs para seguridad avanzada"
+---
+
+# APIs para seguridad avanzada
+
+La seguridad básica de API (hashear contraseñas, comprobar un bearer token) te alcanza para el primer año de un proyecto. Este capítulo cubre lo que aparece cuando una API tiene detrás una madurez operativa real: rotar claves de firma sin romper los tokens ya emitidos, TLS mutuo para la confianza entre servicios, firma de peticiones con HMAC para clientes máquina, y tratar los secretos como algo que se gestiona, no solo como algo que se configura.
+
+## Rotación de claves de firma JWT
+
+Un JWT firmado con una sola clave permanente tiene un modo de fallo silencioso: en el momento en que esa clave necesita cambiar (una filtración sospechada, una política de rotación programada), todos los tokens en circulación dejan de ser válidos a la vez, a menos que planifiques la rotación desde el principio. La solución es un **key ID** (`kid`) incrustado en el header del token, que apunta a qué clave lo firmó, de modo que varias claves pueden ser válidas a la vez durante una ventana de rotación:
+
+```go
+package main
+
+import (
+	"crypto/rsa"
+	"fmt"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+var signingKeys = map[string]*rsa.PrivateKey{
+	"2026-07": currentKey,
+	"2026-04": previousKey, // still valid for tokens issued before rotation
+}
+
+func issueToken(userID, activeKeyID string) (string, error) {
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"sub": userID,
+		"exp": time.Now().Add(15 * time.Minute).Unix(),
+	})
+	token.Header["kid"] = activeKeyID
+	return token.SignedString(signingKeys[activeKeyID])
+}
+
+func verifyToken(tokenString string) (*jwt.Token, error) {
+	return jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
+		kid, ok := t.Header["kid"].(string)
+		if !ok {
+			return nil, fmt.Errorf("missing kid")
+		}
+		key, ok := signingKeys[kid]
+		if !ok {
+			return nil, fmt.Errorf("unknown key: %s", kid)
+		}
+		return &key.PublicKey, nil
+	})
+}
+```
+
+Mantener la clave anterior disponible permite que los tokens emitidos justo antes de una rotación sigan verificándose hasta que expiren de forma natural, mientras todos los tokens nuevos usan la clave nueva: retiras la clave vieja del todo solo cuando tienes la certeza de que nada válido sigue haciendo referencia a ella. En sistemas con consumidores externos, este mismo conjunto de claves públicas es lo que expondrías en un endpoint `/.well-known/jwks.json`, en el formato JSON Web Key Set, para que otros servicios puedan verificar tus tokens sin que tú tengas que distribuir claves fuera de banda.
+
+<Warning title="Rotar una clave HMAC simétrica es mucho más difícil de hacer sin romper nada que una asimétrica">Con RSA o ECDSA puedes publicar claves públicas nuevas libremente, ya que no necesitan mantenerse en secreto. Con un secreto HMAC compartido, cada parte que verifica tokens necesita que se le distribuya el nuevo secreto antes de que la rotación se complete, y no hay forma de publicarlo de manera segura para verificación de terceros: este es uno de los argumentos prácticos más fuertes para preferir la firma asimétrica (`RS256`/`ES256`) frente a `HS256` para tokens que se verifican fuera de tu propio servicio.</Warning>
+
+## TLS mutuo entre servicios
+
+El TLS ordinario demuestra la identidad del servidor al cliente. El TLS mutuo (mTLS) añade lo contrario: el servidor también verifica un certificado presentado por el cliente, que es la forma estándar en que los servicios internos se autentican entre sí sin ir pasándose bearer tokens. El capítulo 3.19 cubre el handshake TLS básico y la verificación de certificados sobre la que se construye esto; el capítulo 4.9 aplica el mismo mecanismo a la autenticación servicio a servicio de confianza cero. El `crypto/tls` de Go lo soporta de forma nativa en ambos extremos:
+
+```go
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"os"
+)
+
+func newMTLSServer(certFile, keyFile, clientCAFile string) *http.Server {
+	clientCAPool := x509.NewCertPool()
+	caCert, _ := os.ReadFile(clientCAFile)
+	clientCAPool.AppendCertsFromPEM(caCert)
+
+	tlsConfig := &tls.Config{
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clientCAPool,
+	}
+
+	server := &http.Server{
+		Addr:      ":8443",
+		Handler:   setupRouter(),
+		TLSConfig: tlsConfig,
+	}
+	return server // caller runs server.ListenAndServeTLS(certFile, keyFile)
+}
+```
+
+`tls.RequireAndVerifyClientCert` rechaza cualquier conexión en la que el cliente no presente un certificado firmado por una CA que esté en `ClientCAs`: el propio handshake TLS falla antes de que tu código de handler llegue a ejecutarse, lo que es una garantía bastante más fuerte que comprobar un header a posteriori. Extraer la identidad verificada del cliente dentro de un handler es igual de directo:
+
+```go
+func handler(w http.ResponseWriter, r *http.Request) {
+	if len(r.TLS.PeerCertificates) == 0 {
+		http.Error(w, "no client certificate", http.StatusUnauthorized)
+		return
+	}
+	clientCN := r.TLS.PeerCertificates[0].Subject.CommonName
+	// clientCN now identifies which service is calling,
+	// cryptographically verified
+}
+```
+
+## Firma de peticiones con HMAC para clientes máquina
+
+Para clientes de API que son otros servicios o integraciones de terceros en lugar de usuarios finales, la firma de peticiones con HMAC (la misma primitiva del capítulo de webhooks, aplicada a llamadas salientes a la API en vez de a eventos entrantes) evita repartir bearer tokens de larga vida que pueden filtrarse en los logs:
+
+```go
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+func signRequest(req *http.Request, secret, body []byte) {
+	timestamp := fmt.Sprintf("%d", time.Now().Unix())
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(timestamp))
+	mac.Write(body)
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	req.Header.Set("X-Timestamp", timestamp)
+	req.Header.Set("X-Signature", signature)
+}
+```
+
+Incluir el timestamp en el payload firmado permite que el receptor rechace peticiones fuera de una ventana corta aceptable (digamos, cinco minutos), lo que cierra la puerta a ataques de replay en los que una petición capturada se reenvía tal cual más tarde: una firma HMAC desnuda sobre el cuerpo solo no protege contra eso.
+
+## Gestión de secretos
+
+Nada de lo anterior importa si las claves privadas y los secretos HMAC viven en un archivo `.env` subido al control de versiones. Los sistemas en producción obtienen los secretos al arrancar desde un almacén dedicado (HashiCorp Vault, AWS Secrets Manager o el equivalente de un proveedor cloud) en lugar de leerlos de variables de entorno establecidas por un script de despliegue:
+
+```go
+import (
+	"context"
+	"crypto/rsa"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func loadSigningKey(
+	ctx context.Context, client *secretsmanager.Client, secretID string,
+) (*rsa.PrivateKey, error) {
+	out, err := client.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
+		SecretId: aws.String(secretID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return jwt.ParseRSAPrivateKeyFromPEM([]byte(*out.SecretString))
+}
+```
+
+<DeepDive title="Las variables de entorno son un transporte, no una bóveda">Las variables de entorno son una forma razonable de *entregar* un secreto a un proceso en ejecución, pero no sustituyen a un sistema que controle quién puede leer el secreto, lo rote y registre los accesos a él. Un gestor de secretos te da las tres cosas; un archivo `.env` normalmente no te da ninguna, y es demasiado fácil que acabe en una imagen de contenedor, en una línea de log o en la captura de pantalla de un ticket de soporte.</DeepDive>
+
+## Revocación: el problema que las claves de firma por sí solas no resuelven
+
+Rotar una clave de firma impide que se forjen tokens nuevos con una clave comprometida, pero no hace nada con los tokens ya emitidos y que siguen dentro de su ventana de expiración: si te roban un token, la rotación de claves por sí sola no lo invalidará antes de que expire de forma natural. Para accesos que necesitan poder revocarse de inmediato (un usuario reporta una sesión robada, se da de baja a un empleado), mantén expiraciones cortas en el propio token y mantén una lista de denegación que se consulte en la verificación para el caso raro de que un token concreto necesite morir antes de que expire por sí solo:
+
+```go
+import (
+	"context"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func isRevoked(ctx context.Context, rdb *redis.Client, tokenID string) bool {
+	exists, _ := rdb.Exists(ctx, "revoked:"+tokenID).Result()
+	return exists > 0
+}
+
+func revokeToken(
+	ctx context.Context, rdb *redis.Client, tokenID string, ttl time.Duration,
+) error {
+	return rdb.Set(ctx, "revoked:"+tokenID, "1", ttl).Err()
+}
+```
+
+Ajustar el TTL de la entrada de la lista de denegación a la vida restante del token mantiene pequeña la lista: no hay razón para recordar un token revocado más allá del punto en que habría expirado de todos modos.
+
+<Axiom>La seguridad avanzada de API rara vez va de un algoritmo más ingenioso: va de hacer imposibles de saltar las partes aburridas (la rotación, la expiración, la revocación y dónde vive realmente el secreto).</Axiom>
+
+## Preguntas frecuentes
+
+**¿Por qué incrustar un `kid` en el header del JWT en lugar de simplemente rotar la clave de firma sin más?**
+Porque un cambio brusco invalida todos los tokens en circulación en el instante en que rotas, que es justo el modo de fallo silencioso con el que abre el capítulo. Mantener `"2026-07"` y `"2026-04"` válidos en el map `signingKeys` permite que los tokens emitidos justo antes de la rotación sigan verificándose hasta que expiren de forma natural, así que retiras la clave vieja solo cuando nada válido sigue haciendo referencia a ella: la rotación se convierte en una ventana, no en una ruptura instantánea.
+
+**Si tanto HMAC (`HS256`) como RSA (`RS256`) firman tokens, ¿por qué el capítulo empuja hacia RSA para todo lo que se verifica fuera de tu propio servicio?**
+Por cómo se comportan la rotación y la distribución, no por la fuerza criptográfica: una clave pública se puede publicar libremente para que otros verifiquen con ella, pero un secreto HMAC compartido tiene que llegar a cada parte verificadora antes de que la rotación se complete, y no hay ninguna forma segura de publicarlo a terceros. Esa asimetría es la razón por la que se recomiendan `RS256`/`ES256` para tokens que cualquiera fuera de tu propio servicio necesita comprobar.
+
+**¿El mTLS sustituye la necesidad de bearer tokens o API keys entre servicios?**
+Para la autenticación entre servicios, sí: ese es el objetivo de `tls.RequireAndVerifyClientCert`; el propio handshake TLS falla antes de que tu código de handler llegue a ejecutarse si el cliente no presenta un certificado firmado por una CA de confianza, lo que es una garantía más fuerte que comprobar un header a posteriori. Sigues leyendo `r.TLS.PeerCertificates[0].Subject.CommonName` para saber qué servicio te llamó, pero no hay un token aparte que emitir, guardar o filtrar en los logs.
+
+**¿Por qué `signRequest` incluye un timestamp en el payload HMAC en lugar de firmar solo el cuerpo?**
+Porque una firma sobre el cuerpo solo no impide que alguien capture una petición firmada válida y la reenvíe tal cual más tarde: un ataque de replay. Incluir el timestamp permite al receptor rechazar cualquier cosa fuera de una ventana corta aceptable, digamos cinco minutos, lo que cierra exactamente ese hueco sin cambiar lo que se está firmando en realidad.
+
+**Si ya he rotado mi clave de firma, ¿por qué necesito también una lista de denegación para la revocación?**
+Porque la rotación y la revocación resuelven problemas distintos: rotar impide que se forjen tokens nuevos con una clave comprometida, pero no hace nada con un token que ya se emitió y sigue dentro de su ventana de expiración. Para los casos que necesitan morir de inmediato, como un empleado dado de baja o una sesión reportada como robada, `isRevoked` consultado contra una lista de denegación es lo que invalida en realidad un token concreto antes de que expire por sí solo.

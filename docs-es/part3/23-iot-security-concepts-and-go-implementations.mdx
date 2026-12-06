@@ -1,0 +1,164 @@
+---
+id: "[5.23.0]"
+title: "Seguridad IoT: conceptos e implementaciones en Go"
+---
+
+# Seguridad IoT: conceptos e implementaciones en Go
+
+> Dale a un becario acceso total al edificio y ninguna supervisión, y lo llamarías un fallo de gestión. Sin embargo, así es exactamente como operan la mayoría de los dispositivos IoT: acceso a la red, credenciales por defecto que nadie rota, firmware que casi nunca se parchea y nadie revisando lo que hacen realmente todo el día. Becarios sin supervisión con acceso de root: ese es el modelo de amenaza de IoT en una frase.
+
+---
+
+## Por qué los dispositivos IoT son diferentes
+
+La seguridad de endpoints tradicional asume un dispositivo con suficiente capacidad de cómputo para ejecutar un agente, recibir parches periódicos y soportar autenticación moderna. La mayoría de los dispositivos IoT violan todas y cada una de esas suposiciones: CPU y memoria limitadas que no pueden ejecutar una pila de seguridad completa, firmware que puede no actualizarse nunca después de salir de fábrica, credenciales por defecto o hardcodeadas que los fabricantes esperan (incorrectamente) que los usuarios cambien, y vidas útiles medidas en años o décadas dentro de redes que evolucionan mucho más rápido que el firmware del dispositivo.
+
+La escala agrava el riesgo: un único portátil comprometido es un incidente, pero la misma vulnerabilidad de credenciales por defecto distribuida en millones de dispositivos idénticos es una botnet esperando a ocurrir: un patrón que el capítulo de casos de estudio, más adelante en esta parte, examina a través de un incidente real concreto y ampliamente documentado.
+
+---
+
+## Protocolos ligeros
+
+Los dispositivos con recursos limitados prefieren protocolos diseñados para ancho de banda bajo, bajo consumo y conectividad intermitente en lugar de las suposiciones incrustadas en HTTP:
+
+- **MQTT** (Message Queuing Telemetry Transport) usa un modelo ligero de publicación/suscripción sobre TCP: los dispositivos publican lecturas en un tema y los suscriptores interesados (un panel, una regla de automatización, otro dispositivo) las reciben a través de un broker central sin necesidad de una conexión directa entre publicador y suscriptor.
+- **CoAP** (Constrained Application Protocol) imita la semántica de petición/respuesta de HTTP (GET, PUT, POST), pero funciona sobre UDP con una sobrecarga de mensajes mucho menor, adecuado para dispositivos demasiado limitados como para justificar una pila TCP/TLS completa.
+
+Ambos protocolos soportan extensiones de seguridad (MQTT sobre TLS, CoAP con DTLS), pero muchos despliegues reales las omiten por razones de coste o consumo, que es precisamente la brecha que explotan los atacantes: el tráfico MQTT sin cifrar en el segmento de red equivocado filtra cada lectura y cada comando de los dispositivos a cualquiera que escuche.
+
+---
+
+## Asegurar despliegues IoT
+
+- **Identidad única por dispositivo**, idealmente mediante un certificado por dispositivo en lugar de una contraseña compartida, para que comprometer un dispositivo no entregue credenciales válidas para todos los dispositivos del mismo modelo.
+- **Segmentación de red**: los dispositivos IoT pertenecen a su propia VLAN o subred con reglas de cortafuegos estrictamente acotadas, sin compartir nunca un dominio de broadcast con servidores que guardan datos sensibles: el mismo principio cubierto para las redes inalámbricas de invitados en el capítulo anterior, aplicado aquí por la misma razón.
+- **Deshabilita los servicios que no uses**: muchos dispositivos vienen con Telnet, UPnP o interfaces de depuración habilitados por defecto que la funcionalidad real del producto nunca necesita.
+- **Capacidad de actualización de firmware**: un dispositivo sin mecanismo de actualización seguro es un dispositivo que con el tiempo ejecutará para siempre código con vulnerabilidades conocidas, porque nada en los fallos del hardware IoT es tan común como "el fabricante dejó de soportar el modelo" mientras el dispositivo sigue en la red de todos modos.
+- **Salida de red con mínimo privilegio**: un termostato inteligente no tiene ninguna razón legítima para hacer conexiones salientes a hosts arbitrarios de internet; una lista de permitidos con exactamente los endpoints en la nube del fabricante, aplicada en el cortafuegos, limita incluso lo que un dispositivo comprometido puede intentar.
+
+---
+
+## Implementación en Go: autenticación mutua de dispositivos con TLS
+
+La identidad de dispositivo basada en certificados es una de las mejoras individuales más efectivas disponibles para un despliegue IoT: reemplaza una contraseña compartida, adivinable y rara vez rotada por una credencial por dispositivo que puede revocarse individualmente. Un servicio mínimo de heartbeat demuestra el patrón: el servidor exige y verifica un certificado de cliente antes de aceptar cualquier dato del dispositivo.
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"log/slog"
+	"net"
+	"os"
+)
+
+// Heartbeat is the structured payload a device sends on each check-in.
+type Heartbeat struct {
+	DeviceID string  `json:"device_id"`
+	BatteryV float64 `json:"battery_voltage"`
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	caCert, err := os.ReadFile("ca.pem")
+	if err != nil {
+		logger.Error("failed to read CA certificate", "error", err)
+		os.Exit(1)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caCert)
+
+	serverCert, err := tls.LoadX509KeyPair("server.pem", "server-key.pem")
+	if err != nil {
+		logger.Error("failed to load server certificate", "error", err)
+		os.Exit(1)
+	}
+
+	config := &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientCAs:    caPool,
+		// Require every device to present a certificate signed by our CA -
+		// no certificate, no connection, regardless of any password.
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	ln, err := tls.Listen("tcp", ":8443", config)
+	if err != nil {
+		logger.Error("listen failed", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("device heartbeat service listening", "addr", ln.Addr().String())
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go handleDevice(conn, logger)
+	}
+}
+
+func handleDevice(conn net.Conn, logger *slog.Logger) {
+	defer conn.Close()
+
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return
+	}
+	if err := tlsConn.Handshake(); err != nil {
+		logger.Warn("handshake failed, rejecting device", "error", err)
+		return
+	}
+
+	// The device's identity comes from its certificate, not a password
+	// it typed in - this is what makes per-device revocation possible.
+	certs := tlsConn.ConnectionState().PeerCertificates
+	deviceCN := "unknown"
+	if len(certs) > 0 {
+		deviceCN = certs[0].Subject.CommonName
+	}
+
+	var hb Heartbeat
+	if err := json.NewDecoder(tlsConn).Decode(&hb); err != nil {
+		logger.Warn("malformed heartbeat",
+			"device_cert_cn", deviceCN, "error", err)
+		return
+	}
+
+	logger.Info("heartbeat received",
+		"device_cert_cn", deviceCN,
+		"device_id", hb.DeviceID,
+		"battery_voltage", hb.BatteryV)
+}
+```
+
+El servidor rechaza por completo el handshake TLS para cualquier cliente que no pueda presentar un certificado firmado por la CA de confianza: la conexión nunca llega siquiera al código de nivel de aplicación. Revocar un único dispositivo comprometido se convierte en añadir su certificado a una lista de revocación o simplemente no renovarlo, sin tocar las credenciales de ningún otro dispositivo de la flota.
+
+---
+
+## Preguntas frecuentes
+
+**Si un dispositivo está demasiado limitado para ejecutar una pila TCP/TLS completa, ¿cómo puede hacer TLS mutuo como en el ejemplo del heartbeat?**
+Aquí hay un espectro real: los sensores genuinamente limitados suelen apoyarse en CoAP con DTLS, que está diseñado exactamente para ese presupuesto de recursos, mientras que los dispositivos con suficiente capacidad de cómputo para ejecutar una pequeña pila TLS (lo que describe mucho más hardware "IoT" de lo que sugiere el estereotipo, incluidos la mayoría de los hubs de domótica y gateways industriales) pueden hacer perfectamente TLS mutuo basado en certificados como muestra el ejemplo. La elección correcta de protocolo depende de las limitaciones del dispositivo concreto, no de una regla general para "IoT" como categoría.
+
+**Nuestros dispositivos se conectan hoy por MQTT sin TLS: ¿es eso automáticamente un problema crítico?**
+Depende en gran medida del segmento de red en el que estén esos dispositivos. El MQTT sin cifrar en una VLAN IoT bien segmentada y con un cortafuegos estricto, a la que ninguna parte no confiable pueda llegar, es un riesgo menor que el mismo tráfico sin cifrar en una red plana donde cualquiera en el Wi-Fi de invitados pueda espiarlo, aunque habilitar TLS sigue siendo la opción por defecto más segura siempre que el dispositivo y el broker puedan soportarlo, ya que la segmentación también puede fallar o estar mal configurada.
+
+**¿Por qué el ejemplo usa `tls.RequireAndVerifyClientCert` en lugar de simplemente comprobar un ID de dispositivo enviado en el payload JSON?**
+Porque un valor dentro del payload son solo datos que el cliente afirma sobre sí mismo, y un atacante que pueda alcanzar el puerto puede enviar cualquier ID de dispositivo que quiera. Exigir un certificado firmado por tu propia CA traslada la comprobación de identidad al propio handshake TLS, antes de que se ejecute cualquier código de aplicación, así que un dispositivo sin un certificado válido ni siquiera llega lo bastante lejos como para enviar un ID de dispositivo falso.
+
+**¿Qué pasa con un dispositivo si el fabricante deja de soportarlo pero sigue funcionando bien?**
+Se convierte exactamente en el riesgo que describe este capítulo: un dispositivo que con el tiempo ejecutará para siempre firmware con vulnerabilidades conocidas, ya que no queda ningún mecanismo de actualización para cerrar las nuevas vulnerabilidades a medida que se descubran. Las mitigaciones prácticas en ese punto pasan de "parchearlo" a la contención: segmentación de red más estricta, listas de permitidos de salida más estrictas y tratar el dispositivo como permanentemente no confiable en la red aunque siga haciendo su trabajo.
+
+---
+
+## Resumen
+
+- Los dispositivos IoT violan habitualmente las suposiciones en las que se basa la seguridad de endpoints tradicional: cómputo limitado, parcheo poco frecuente y larga vida útil.
+- MQTT y CoAP sacrifican algunos valores por defecto de seguridad a cambio de la baja sobrecarga que necesitan los dispositivos limitados; habilitar sus variantes TLS/DTLS es una mejora significativa que a menudo se omite.
+- La segmentación, la salida con mínimo privilegio y deshabilitar los servicios no utilizados reducen el radio de impacto incluso cuando el propio dispositivo no puede endurecerse mucho más.
+- La autenticación mutua TLS por dispositivo, implementable directamente con la biblioteca estándar de Go, reemplaza las contraseñas compartidas por una identidad revocable individualmente.

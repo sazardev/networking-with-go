@@ -1,0 +1,285 @@
+---
+id: "[6.39.0]"
+title: "Arquitectura limpia para APIs en Go"
+---
+
+# Arquitectura limpia para APIs en Go
+
+Cada capítulo hasta ahora ha construido una porción de una API: enrutamiento, autenticación, limitación de tasa, observabilidad. Este capítulo y los tres que lo siguen dan un paso atrás y hacen una pregunta distinta: una vez que tienes todas esas porciones, ¿cómo las organizas para que el código siga siendo comprensible en el año dos, y no solo en la primera semana? La respuesta que cubre este capítulo es la Clean Architecture de Robert C. Martin, adaptada al Go idiomático en lugar del mundo Java/C# para el que se describió originalmente.
+
+Para que los siguientes cuatro capítulos tengan una base concreta, todos construyen el mismo ejemplo: una pequeña API de gestión de pedidos. Un cliente hace un pedido de uno o más productos; un pedido pasa por un ciclo de vida de estados — `pending`, `paid`, `shipped`, `cancelled` — y ese ciclo tiene reglas reales que vale la pena proteger en el código: no puedes enviar un pedido que no ha sido pagado, y cancelar un pedido enviado requiere un reembolso, no un cambio silencioso de estado. Al final del capítulo 6.42, este ejemplo es un servicio completo y en funcionamiento.
+
+---
+
+## Los círculos concéntricos, sin la ceremonia
+
+La Clean Architecture imagina un sistema como anillos. En el centro están las **entidades** — los objetos de negocio centrales y las reglas que seguirían teniendo sentido si borraras la base de datos, el framework web y el proveedor de nube. El siguiente anillo hacia fuera son los **casos de uso** — la orquestación específica de la aplicación sobre esas entidades («hacer un pedido», «enviar un pedido»). Fuera de eso están los **adaptadores de interfaz** — código que traduce entre los casos de uso y el mundo exterior (handlers HTTP, repositorios de base de datos). El anillo más externo son los **frameworks y drivers** — `net/http`, `pgx`, Docker, el SDK específico de la nube.
+
+La regla que hace que todo esto valga la pena dibujarlo no son los nombres de los anillos: es la dirección de las flechas: **las dependencias apuntan hacia dentro, nunca hacia fuera**. El código del anillo de entidades nunca debe importar un driver de base de datos ni un enrutador HTTP. El código del anillo de casos de uso puede depender de las entidades, pero no de una base de datos concreta ni de un framework web. Los adaptadores dependen de los casos de uso y las entidades, nunca al revés.
+
+El texto original de Martin se apoya en clases abstractas e inversión de dependencias mediante interfaces en lenguajes con sistemas de tipos más pesados. Go no necesita nada de esa maquinaria. Go ya tiene exactamente la herramienta que este patrón requiere: **interfaces satisfechas implícitamente**. Un paquete no declara «implemento esta interfaz»: simplemente tiene los métodos correctos, y eso basta. Esto hace que la regla de dependencias hacia dentro sea casi gratis de seguir, porque los anillos internos pueden definir una interfaz, y un paquete del anillo externo puede satisfacerla sin importar nunca el paquete del anillo interno para lograrlo.
+
+<Axiom>En Go, la Clean Architecture no es un framework que instalas: es una disciplina sobre qué paquete puede importar a cuál, impuesta solo por la revisión de código y por la negativa del compilador a dejarte importar paquetes `internal/` desde fuera de su árbol.</Axiom>
+
+---
+
+## Un diseño de paquetes realista
+
+Para el ejemplo de gestión de pedidos, el diseño se ve así:
+
+```
+ordermgmt/
+  internal/
+    domain/            # entities: Order, Money, domain errors
+    usecase/            # use cases: PlaceOrder, ShipOrder, ...
+    adapter/
+      http/             # interface adapter: HTTP handlers
+      postgres/         # interface adapter: Postgres repository
+  cmd/
+    api/
+      main.go           # frameworks/drivers: wiring, config, startup
+```
+
+`domain` es el anillo de entidades. `usecase` es el anillo de casos de uso. Todo lo que está bajo `adapter/` es el anillo de adaptadores de interfaz. `main.go` es el anillo de frameworks y drivers: el único lugar al que se le permite conocer a todos los demás paquetes a la vez, porque conectarlos entre sí es todo su trabajo.
+
+### La entidad de dominio
+
+```go
+// internal/domain/order.go
+package domain
+
+import "errors"
+
+type OrderStatus string
+
+const (
+	StatusPending   OrderStatus = "pending"
+	StatusPaid      OrderStatus = "paid"
+	StatusShipped   OrderStatus = "shipped"
+	StatusCancelled OrderStatus = "cancelled"
+)
+
+var (
+	ErrOrderNotPaid          = errors.New("order: not in paid status")
+	ErrOrderAlreadyCancelled = errors.New("order: already cancelled")
+)
+
+type Order struct {
+	ID         string
+	CustomerID string
+	Status     OrderStatus
+}
+
+func NewOrder(id, customerID string) *Order {
+	return &Order{ID: id, CustomerID: customerID, Status: StatusPending}
+}
+
+func (o *Order) MarkPaid() {
+	o.Status = StatusPaid
+}
+
+func (o *Order) Ship() error {
+	if o.Status != StatusPaid {
+		return ErrOrderNotPaid
+	}
+	o.Status = StatusShipped
+	return nil
+}
+```
+
+Esta es intencionalmente la versión más simple posible: el capítulo 6.41 reconstruye este mismo tipo como un agregado DDD adecuado con campos no exportados, líneas de pedido y eventos de dominio. Por ahora el punto es más estrecho: fíjate que este archivo no importa nada más que `errors`. Ni `database/sql`, ni `net/http`, ni `pgx`. El método `Ship` codifica una regla de negocio real (`ErrOrderNotPaid`) directamente en la entidad, donde un llamador que se olvida de comprobarla no puede saltársela.
+
+### El caso de uso
+
+```go
+// internal/usecase/ship_order.go
+package usecase
+
+import (
+	"context"
+
+	"ordermgmt/internal/domain"
+)
+
+type OrderRepository interface {
+	FindByID(ctx context.Context, id string) (*domain.Order, error)
+	Save(ctx context.Context, o *domain.Order) error
+}
+
+type ShipOrder struct {
+	Orders OrderRepository
+}
+
+func NewShipOrder(repo OrderRepository) *ShipOrder {
+	return &ShipOrder{Orders: repo}
+}
+
+func (uc *ShipOrder) Execute(ctx context.Context, orderID string) error {
+	order, err := uc.Orders.FindByID(ctx, orderID)
+	if err != nil {
+		return err
+	}
+	if err := order.Ship(); err != nil {
+		return err
+	}
+	return uc.Orders.Save(ctx, order)
+}
+```
+
+Este es el archivo más importante de todo el ejemplo, y vale la pena leerlo dos veces. `usecase` importa `domain`: eso es una dependencia que apunta hacia dentro, permitida. Define `OrderRepository` como una interfaz que **él** necesita, no una implementada en ningún lugar cercano todavía. No tiene idea de si los pedidos acaban en Postgres, MongoDB o un simple map. Eso es problema del adaptador, no del caso de uso.
+
+<Warning title="Define las interfaces de repositorio donde se consumen, no donde se implementan">El error de Clean Architecture más común en los códigos Go es poner `OrderRepository` dentro de `internal/adapter/postgres`, junto a la struct que lo implementa, porque eso se siente como «donde pertenece». Haz lo contrario: define la interfaz en el paquete que *la llama* — aquí, `usecase` — y deja que el paquete de Postgres la satisfaga implícitamente sin necesidad de importar `usecase`. Esta única decisión de ubicación es lo que hace que la flecha de dependencia apunte hacia dentro. Si la interfaz viviera en `adapter/postgres`, entonces `usecase` tendría que importar `adapter/postgres` para referenciar el tipo de interfaz, y la flecha apuntaría hacia fuera: exactamente al revés de lo que exige la Clean Architecture. Go no necesita `import` para verificar el tipo de una implementación, así que nada te impone esta disciplina; tienes que elegirla.</Warning>
+
+### El adaptador
+
+```go
+// internal/adapter/postgres/order_repository.go
+package postgres
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"ordermgmt/internal/domain"
+)
+
+type OrderRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewOrderRepository(pool *pgxpool.Pool) *OrderRepository {
+	return &OrderRepository{pool: pool}
+}
+
+func (r *OrderRepository) FindByID(
+	ctx context.Context, id string,
+) (*domain.Order, error) {
+	var o domain.Order
+	row := r.pool.QueryRow(ctx,
+		`SELECT id, customer_id, status FROM orders WHERE id = $1`, id)
+	if err := row.Scan(&o.ID, &o.CustomerID, &o.Status); err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+func (r *OrderRepository) Save(ctx context.Context, o *domain.Order) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE orders SET status = $2 WHERE id = $1`, o.ID, o.Status)
+	return err
+}
+```
+
+Esta struct nunca importa `usecase`. No lo necesita: el tipado estructural de Go significa que, mientras su conjunto de métodos coincida con `usecase.OrderRepository`, satisface esa interfaz en el momento en que algo intenta usarlo como tal. El capítulo 6.36 cubre los detalles de `pgx` (pooling, patrones de consulta, transacciones) en profundidad; aquí el punto es solo la forma: un adaptador que habla SQL por un lado y tipos de dominio por el otro, sin que el dominio deje escapar nunca un `sql.Row` hacia fuera.
+
+### Conectándolo todo
+
+```go
+// cmd/api/main.go
+package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"ordermgmt/internal/adapter/postgres"
+	"ordermgmt/internal/usecase"
+)
+
+func main() {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, "postgres://localhost/ordermgmt")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+
+	repo := postgres.NewOrderRepository(pool)
+	shipOrder := usecase.NewShipOrder(repo)
+
+	_ = shipOrder // wired into an HTTP handler starting next chapter, 6.40
+}
+```
+
+Sin framework de inyección de dependencias, sin contenedor basado en reflexión, sin anotaciones. Solo funciones constructoras que reciben valores concretos y se asignan a campos con tipo de interfaz. Esto es la inyección de dependencias idiomática de Go en su totalidad.
+
+---
+
+## Mantener los tipos de dominio fuera de la red
+
+Hay otro límite fácil de pasar por alto: el JSON que tu adaptador HTTP devuelve no debería ser la entidad de dominio tal cual, serializada como está. Es tentador pegar etiquetas de struct `json:"..."` directamente en `domain.Order` y pasarlo a `json.NewEncoder`, pero eso convierte silenciosamente el formato de red en una preocupación del anillo externo que llega hasta el anillo de entidades: un campo JSON renombrado, o un cliente que necesita un campo calculado que el dominio no tiene razón para llevar, ahora obliga a cambiar la entidad misma.
+
+```go
+// internal/adapter/http/dto.go
+package http
+
+import "ordermgmt/internal/domain"
+
+type OrderResponse struct {
+	ID         string `json:"id"`
+	CustomerID string `json:"customer_id"`
+	Status     string `json:"status"`
+}
+
+func ToOrderResponse(o *domain.Order) OrderResponse {
+	return OrderResponse{
+		ID:         o.ID,
+		CustomerID: o.CustomerID,
+		Status:     string(o.Status),
+	}
+}
+```
+
+`OrderResponse` vive en el paquete adaptador, junto al handler que lo usa, y `ToOrderResponse` es el único lugar que sabe cómo un `Order` de dominio se mapea a la forma que un cliente espera hoy. Si la versión de API de mañana necesita un campo calculado extra, o una clave renombrada, ese cambio ocurre aquí: `domain.Order` y todos los casos de uso construidos alrededor se quedan intactos.
+
+<DeepDive title="¿No es una función de mapeo solo código repetitivo?">Para un puñado de campos, sí, `ToOrderResponse` parece que solo copia datos de un lado a otro sin razón, hasta el día en que la API necesita exponer un campo que el dominio no tiene (una nota interna, digamos) u ocultar un campo que el dominio sí tiene (una puntuación de riesgo interna). En ese momento la función de mapeo es el único lugar donde vive esa decisión, en lugar de una etiqueta `json:"-"` dispersa por un tipo del que también dependen un caso de uso y un repositorio por razones no relacionadas. Pagar un coste pequeño y constante por adelantado evita uno mucho mayor después.</DeepDive>
+
+---
+
+## Comparando arquitecturas
+
+La Clean Architecture es una respuesta a «cómo organizo un servicio», no la única. Vale la pena ser honesto sobre lo que cuesta en relación con enfoques más simples, ya que el siguiente capítulo introduce una variante más.
+
+| Aspecto | En capas tradicional (tipo MVC) | Clean Architecture | Hexagonal (cap. 6.40) |
+|---|---|---|---|
+| Límite principal | Capas Controlador / Servicio / BD | Anillos concéntricos, regla de dependencias | Núcleo vs. puertos/adaptadores |
+| Qué se protege | Nada estructuralmente — las capas a menudo se llaman arriba y abajo libremente | Dominio y casos de uso, frente a los frameworks | Núcleo de la aplicación, frente a cualquier E/S |
+| Facilidad de pruebas | A menudo necesita una capa de BD real o simulada | Intercambia la implementación de la interfaz de repositorio | Intercambia adaptadores conducidos por fakes |
+| Coste de incorporación | Bajo — familiar para la mayoría de desarrolladores de inmediato | Medio — los límites de paquetes necesitan explicación | Medio — el vocabulario necesita explicación |
+| Mejor encaje | Servicios CRUD pequeños, prototipos | Servicios con lógica de negocio real y en evolución | Servicios con muchos puntos de integración |
+
+Los diseños tradicionales en capas (un paquete `handlers` que llama a un paquete `services` que llama a un paquete `models`) no están mal para un servicio CRUD pequeño: simplemente están optimizados para empezar rápido, no para proteger las reglas de negocio a medida que el código crece. La Clean Architecture y la Arquitectura Hexagonal intercambian un poco de estructura por adelantado por esa protección; se diferencian más en vocabulario y énfasis que en sustancia, como explica el siguiente capítulo.
+
+<DeepDive title="¿Por qué molestarse con esto para una API pequeña?">Si la regla de estados de pedido de arriba viviera solo dentro de un handler HTTP, cada nuevo endpoint que toque el estado de un pedido tendría que acordarse de volver a comprobarla, y tarde o temprano uno no lo haría. Empujar la regla de `Ship()` hacia `domain.Order` significa que cada ruta de llamada — HTTP, un futuro endpoint gRPC, un job en segundo plano — pasa por el mismo método y obtiene la misma garantía. La arquitectura no va del diagrama; va de tener exactamente un lugar donde puede vivir una regla.</DeepDive>
+
+---
+
+## Preguntas frecuentes
+
+**Si Go no tiene la palabra clave `abstract class`, ¿cómo es esto realmente «Clean Architecture» y no solo una convención de nombres de carpetas?**
+Los nombres de las carpetas son andamiaje, no la sustancia: la sustancia es la regla de dependencias misma, y Go impone gratis la mitad interesante. Como las interfaces se satisfacen implícitamente, `domain` y `usecase` nunca necesitan importar un tipo concreto de base de datos solo para describir qué necesitan de ella; el compilador solo ve importaciones hacia dentro, y una hacia fuera simplemente no compilaría sin añadir una importación que no tiene razón de existir. Lo que Go no impone es *dónde* se declara una interfaz, que es exactamente la disciplina de la que trata la advertencia sobre `OrderRepository` de arriba.
+
+**¿Por qué `ShipOrder.Execute` devuelve el error de dominio directamente desde `order.Ship()` en lugar de envolverlo en algo específico de HTTP?**
+Porque la capa de casos de uso no tiene por qué saber que HTTP existe. `ErrOrderNotPaid` es un concepto de dominio: el adaptador en `internal/adapter/http` es el único lugar responsable de decidir que este error se convierte en un 409 y no en un 500, y puede hacerlo con una simple comprobación `errors.Is`. Si el caso de uso tradujera el error de antemano a un código de estado, ese conocimiento se filtraría hacia dentro, y un futuro adaptador gRPC para el mismo caso de uso heredaría un concepto HTTP que no le sirve de nada.
+
+**¿Qué se rompe realmente si me salto `ToOrderResponse` y solo añado etiquetas `json` a `domain.Order`?**
+Nada se rompe el primer día: eso es lo que lo hace tentador. El coste aparece la primera vez que el formato de red y el modelo de dominio necesitan divergir: un cliente quiere un campo calculado `total_paid` que el dominio no tiene razón para almacenar, o una revisión de seguridad dice que la puntuación de riesgo interna no debe serializarse nunca. Sin una función de mapeo, esa presión cae directamente sobre `domain.Order`, y el tipo del que depende cada caso de uso ahora tiene que pensar también en versionado de API.
+
+**El `Order` de este capítulo solo tiene un ID, un ID de cliente y un estado, ¿es demasiado simplificado para ser útil?**
+Deliberadamente. El punto aquí es la forma de los límites, no un agregado listo para producción, y el capítulo 6.41 retoma este tipo exacto y lo reconstruye con campos no exportados, líneas de pedido y eventos de dominio cuando el DDD entra en escena. Aprender la regla de dependencias es más fácil sin tener que seguir a la vez un modelo de objetos rico.
+
+**¿Cómo se relaciona esto con la Arquitectura Hexagonal del siguiente capítulo? ¿Tengo que elegir una?**
+Realmente no, y la tabla comparativa de arriba intenta hacerlo visible: ambas ponen el mismo muro alrededor de tu lógica de negocio, solo lo dibujan con vocabulario distinto: anillos frente a un núcleo con puertos y adaptadores. El capítulo 6.40 se sentirá muy familiar una vez que la regla de dependencias de este capítulo haya calado, porque «los adaptadores dependen del núcleo, nunca al revés» es la misma idea con otro nombre.
+
+---
+
+## Ideas clave
+
+- La regla central de la Clean Architecture es una dirección de dependencias, no un nombre de carpeta concreto: el código de dominio y de casos de uso nunca debe importar frameworks, drivers ni bases de datos concretas.
+- La satisfacción implícita de interfaces de Go lo hace casi gratis: los anillos internos declaran interfaces, los externos las implementan sin importar nunca de vuelta el paquete interno.
+- La forma más común de romper la regla en Go es poner una interfaz de repositorio en el paquete adaptador en lugar del paquete de casos de uso que la llama: define siempre las interfaces donde se consumen.
+- Las funciones constructoras que reciben dependencias con tipo de interfaz son toda la inyección de dependencias que Go idiomático necesita; no hace falta contenedor ni framework.
+- Esto es un punto en un espectro, no un mandato universal: un servicio CRUD pequeño puede no necesitarlo, pero un servicio con reglas de negocio reales que vale la pena proteger (como el ciclo de vida de pedidos de aquí) se beneficia rápidamente.

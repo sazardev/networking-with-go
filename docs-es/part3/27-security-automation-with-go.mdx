@@ -1,0 +1,159 @@
+---
+id: "[5.27.0]"
+title: "Automatización de seguridad con Go"
+---
+
+# Automatización de seguridad con Go
+
+> Un solo analista puede revisar con cuidado una alerta a la vez, para siempre, o un script puede vigilar todas las alertas de forma continua e interrumpir a una persona solo cuando algo realmente necesita a una persona. La automatización de seguridad no se trata de reemplazar el criterio: se trata de asegurarse de que el criterio que sí aplican las personas recaiga sobre la pequeña fracción de eventos que de verdad lo merece.
+
+---
+
+## Por qué automatizar las tareas de seguridad
+
+A los equipos de seguridad los supera casi universalmente el volumen de cosas que vale la pena revisar: vencimientos de certificados en toda una flota de servicios, desviaciones de configuración respecto a una línea base de seguridad, hosts recién descubiertos en una red, triaje de alertas sobre la salida de un SIEM y pasos repetitivos de respuesta a incidentes que siguen el mismo patrón cada vez. La automatización no necesita ser sofisticada para aportar valor: un script que se ejecuta cada hora y nunca olvida revisar algo suele ser más confiable que una persona haciendo la misma revisión a mano una vez a la semana, si acaso.
+
+Go es especialmente adecuado para este tipo de herramientas: un único binario estático sin dependencias de runtime que instalar en los sistemas destino, concurrencia genuinamente sencilla para revisar muchos hosts o servicios en paralelo, y una biblioteca estándar que ya cubre la mayor parte de lo que necesita la automatización de seguridad (`net`, `crypto/tls`, `net/http`, `encoding/json` y `log/slog`) sin recurrir a una sola dependencia externa.
+
+---
+
+## Categorías de la automatización de seguridad
+
+- **Verificación continua de configuración**: comprobar que las reglas de firewall, las configuraciones TLS o las políticas IAM siguen coincidiendo con una línea base aprobada, y alertar ante desviaciones.
+- **Escaneo e inventario programados**: enumerar periódicamente hosts, puertos abiertos y servicios en ejecución para detectar sistemas no autorizados u olvidados: el tipo de tarea que se cubre en el capítulo de escaneo de red de esta misma parte, ejecutada según un calendario en lugar de a mano.
+- **Enriquecimiento y triaje de alertas**: adjuntar automáticamente contexto (datos WHOIS, consultas de inteligencia de amenazas, propiedad de los activos) a una alerta SIEM en bruto antes de que llegue a un analista humano, de modo que los primeros treinta segundos de investigación ya estén hechos.
+- **Playbooks de respuesta automatizada**: para escenarios bien comprendidos y de bajo riesgo (un pico de inicios de sesión fallidos, una IP conocida como maliciosa que aparece en los logs), ejecutar automáticamente una acción de contención segura y reversible (bloquear una IP en el firewall, deshabilitar una cuenta pendiente de revisión) en lugar de esperar a que una persona ejecute esos mismos pasos a mano.
+
+<Warning title="Automatiza la contención con cuidado">Las acciones de respuesta automatizadas deben ser reversibles, quedar registradas y limitarse a escenarios con un riesgo de falsos positivos muy bajo. Una automatización que pueda bloquear la cuenta de un usuario legítimo o la IP de un cliente legítimo basándose en una regla de detección ruidosa puede convertir un incidente de seguridad menor en una caída autoinfligida: la misma preocupación por los falsos positivos que se planteó para los despliegues de IPS en línea antes en esta parte se aplica con aún más fuerza una vez que una persona queda completamente fuera del circuito.</Warning>
+
+---
+
+## Implementación en Go: monitoreo automatizado del vencimiento de certificados
+
+Los certificados TLS vencidos son una causa persistente y totalmente prevenible de caídas y, a veces, una brecha de seguridad real cuando un certificado vencido se «arregla» desactivando la verificación en lugar de renovarlo como es debido. Un pequeño programa concurrente en Go puede revisar la salud de los certificados de toda una flota de hosts según un calendario y marcar cualquier cosa que se acerque al vencimiento, mucho antes de que se convierta en un incidente.
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"time"
+)
+
+// CertReport captures the result of checking one host's TLS certificate.
+type CertReport struct {
+	Host     string    `json:"host"`
+	NotAfter time.Time `json:"not_after,omitzero"`
+	DaysLeft int       `json:"days_left"`
+	Issuer   string    `json:"issuer,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
+func checkHost(ctx context.Context, host string) CertReport {
+	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}}
+
+	conn, err := dialer.DialContext(ctx, "tcp", host+":443")
+	if err != nil {
+		return CertReport{Host: host, Error: err.Error()}
+	}
+	defer conn.Close()
+
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return CertReport{Host: host, Error: "not a TLS connection"}
+	}
+
+	certs := tlsConn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return CertReport{Host: host, Error: "no certificate presented"}
+	}
+
+	leaf := certs[0]
+	return CertReport{
+		Host:     host,
+		NotAfter: leaf.NotAfter,
+		DaysLeft: int(time.Until(leaf.NotAfter).Hours() / 24),
+		Issuer:   leaf.Issuer.CommonName,
+	}
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	hosts := []string{"example.com", "golang.org", "github.com"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	results := make([]CertReport, len(hosts))
+	var wg sync.WaitGroup
+	for i, h := range hosts {
+		wg.Add(1)
+		go func(i int, h string) {
+			defer wg.Done()
+			results[i] = checkHost(ctx, h)
+		}(i, h)
+	}
+	wg.Wait()
+
+	const warnThresholdDays = 30
+	for _, r := range results {
+		switch {
+		case r.Error != "":
+			logger.Warn("certificate check failed",
+				"host", r.Host, "error", r.Error)
+		case r.DaysLeft < warnThresholdDays:
+			logger.Warn("certificate expiring soon",
+				"host", r.Host, "days_left", r.DaysLeft)
+		default:
+			logger.Info("certificate healthy",
+				"host", r.Host, "days_left", r.DaysLeft)
+		}
+	}
+
+	report, _ := json.MarshalIndent(results, "", "  ")
+	fmt.Println(string(report))
+}
+```
+
+El patrón de aquí se generaliza mucho más allá de los certificados: `tls.Dialer.DialContext` respeta el deadline del contexto compartido, así que un host inalcanzable no puede atascar toda la ejecución; `sync.WaitGroup` reparte las comprobaciones de forma concurrente entre todos los hosts, y `log/slog` emite eventos estructurados que un SIEM (de antes en esta parte) puede ingerir directamente sin necesidad de parsear texto libre. Cambia la función de comprobación por un escaneo de puertos, una inspección de headers o una llamada a una API de configuración, y el mismo andamiaje de planificación concurrente sirve para casi cualquier comprobación de seguridad recurrente.
+
+---
+
+## Programación e integración
+
+Un binario autónomo como el anterior se vuelve realmente útil cuando se ejecuta según un calendario (una simple entrada de cron, un CronJob de Kubernetes o una función en la nube programada) y su salida alimenta algún lugar donde una persona realmente lo vaya a ver: un webhook de chat, un sistema de tickets o directamente la canalización del SIEM como nueva fuente de logs. El objetivo es siempre el mismo, independientemente del pegamento concreto: convertir una comprobación manual recurrente en un proceso de fondo que solo interrumpa a alguien cuando de verdad haya algo sobre lo que actuar.
+
+---
+
+## Preguntas frecuentes
+
+**¿No es arriesgado automatizar acciones de contención? ¿No debería haber siempre una persona en el circuito?**
+Para decisiones de alto riesgo o ambiguas, sí, pero el punto entero del enfoque de este capítulo es reservar la automatización para escenarios donde el riesgo de falsos positivos es genuinamente bajo y la acción es reversible. Bloquear automáticamente una IP conocida como maliciosa durante una hora es una apuesta muy distinta a borrar automáticamente una cuenta de forma permanente; la advertencia anterior del capítulo sobre delimitar la contención con cuidado existe precisamente porque es tentador automatizar con más agresividad de la que justifica la tasa real de falsos positivos.
+
+**Mi verificador concurrente de certificados se cuelga en lugar de terminar rápido cuando un host es inalcanzable. ¿Qué está mal?**
+Comprueba si el timeout por petición está realmente conectado a la llamada de marcado, tal como `checkHost` arriba pasa `ctx` a `dialer.DialContext`. Si una goroutine marca sin respetar el deadline del contexto compartido, un host inalcanzable puede bloquear su propia comprobación mucho más de lo previsto y, según cómo se recojan los resultados, eso puede atascar todo el lote en lugar de solo reportar un fallo y seguir adelante.
+
+**¿Necesito aprender un motor de flujos de trabajo o el lenguaje de scripting integrado de un SIEM antes de escribir herramientas como estas?**
+No hace falta para sacarles valor real. El ejemplo de este capítulo es un binario Go simple sin dependencias externas, y es a propósito: un binario estático en un calendario de cron o en un CronJob de Kubernetes ya cubre una buena parte de lo que necesita la automatización de seguridad. Recurrir a herramientas de orquestación más pesadas tiene sentido cuando ya tienes muchos playbooks interdependientes que coordinar, pero no es un requisito para empezar.
+
+**¿Es legítimo apuntar uno de estos escáneres automatizados a infraestructura de producción sin avisarle a nadie?**
+No: incluso cuando la infraestructura es de tu propio empleador, ejecutar escaneos o comprobaciones programados contra sistemas de producción debería pasar por las mismas expectativas de autorización y gestión de cambios que cualquier otra herramienta de seguridad en esta parte del libro. Un escaneo automatizado silencioso y sin aviso puede disparar justamente las canalizaciones de alertas y de respuesta a incidentes que se supone que apoya, y además puede parecer indistinguible de un ataque real para cualquiera que esté mirando los logs.
+
+**¿Cómo se conecta este capítulo con las ideas de triaje de alertas del material del SIEM visto antes en esta parte?**
+Directamente: la categoría de enriquecimiento de alertas que se describe aquí es esencialmente automatizar los primeros treinta segundos de lo que un analista de SIEM haría a mano: buscar datos WHOIS, consultar fuentes de inteligencia de amenazas y confirmar la propiedad de los activos antes de decidir si una alerta importa. Emitir los resultados como eventos estructurados de `log/slog`, como hace el ejemplo de certificados, significa que ese enriquecimiento puede volver directamente a la misma canalización del SIEM como una nueva fuente de logs preprocesada, en lugar de vivir en una herramienta aparte que nadie revisa.
+
+---
+
+## Resumen
+
+- El valor real de la automatización es el filtrado: las comprobaciones rutinarias se ejecutan de forma continua y silenciosa, liberando la atención del analista para los eventos que de verdad necesitan criterio.
+- La biblioteca estándar y el modelo de concurrencia de Go lo hacen muy adecuado para comprobaciones a escala de flota: `crypto/tls`, `net` y las goroutines cubren una buena parte de las necesidades comunes de automatización sin dependencias externas.
+- Las acciones de contención automatizadas deben ser reversibles y delimitarse de forma conservadora, ya que un falso positivo sin revisión humana puede por sí mismo causar una caída.
+- Un andamiaje de planificación concurrente (deadline de contexto más un wait group) se generaliza a casi cualquier comprobación de seguridad recurrente por host.

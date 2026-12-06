@@ -1,0 +1,124 @@
+---
+id: "[6.19.0]"
+title: "API Gateway y service mesh avanzados"
+---
+
+# API Gateway y service mesh avanzados
+
+Cuando una API deja de ser "un servidor respondiendo peticiones" y se convierte en una docena de servicios que se llaman entre sí, aparecen dos problemas nuevos. Primero, los clientes necesitan una puerta de entrada única y estable en lugar de tener que conocer cada servicio interno. Segundo, los servicios mismos necesitan reglas consistentes para reintentos, timeouts, cifrado y observabilidad sin que cada equipo las reinvente. El primer problema lo resuelve un **API gateway**. El segundo lo resuelve un **service mesh**. Vistos de lejos se parecen — ambos se sitúan "delante de" el tráfico y ambos hablan de enrutamiento, TLS y limitación de tasa — pero operan en capas distintas de tu arquitectura, y entender la diferencia te salvará de echar mano de la herramienta equivocada.
+
+## El gateway: una puerta, muchas habitaciones
+
+Un API gateway se sitúa en el borde de tu sistema, entre la internet pública y tus servicios internos. Toda petición externa entra por él. El trabajo del gateway es mirar la petición y decidir: qué servicio backend la atiende, si quien llama tiene un token válido, si este cliente superó su límite de tasa, y cómo debería verse la respuesta cuando vuelva.
+
+Gateways populares como Kong, Ambassador y Envoy (usado por separado) hacen más o menos lo mismo: emparejar las peticiones entrantes con rutas, aplicar una cadena de políticas (autenticación, limitación de tasa, transformación) y hacer proxy hacia un upstream. Puedes construir tú mismo una versión funcional de esto en Go sin más que el paquete `net/http/httputil` de la biblioteca estándar:
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+)
+
+func newProxy(target string) *httputil.ReverseProxy {
+	u, err := url.Parse(target)
+	if err != nil {
+		log.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	originalDirector := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		originalDirector(r)
+		r.Header.Set("X-Forwarded-Gateway", "go-gateway")
+	}
+	return proxy
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.Handle("/users/", newProxy("http://users-service:8081"))
+	mux.Handle("/orders/", newProxy("http://orders-service:8082"))
+
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+Este es un proxy inverso real y funcional: `httputil.ReverseProxy` reescribe el esquema y el host de la petición, la reenvía y devuelve la respuesta en streaming, incluidos cuerpos chunked y en streaming. Los gateways de producción añaden muchísimo más (descubrimiento dinámico de rutas, pipelines de plugins, soporte de gRPC), pero el mecanismo central es exactamente este.
+
+### Políticas transversales en el borde
+
+Como toda petición pasa por el gateway, es el lugar natural para aplicar políticas que de otro modo se duplicarían en cada servicio: autenticación, registro de peticiones y respuestas, y cortacircuitos. El capítulo 6.18 ya presentó `github.com/sony/gobreaker/v2` para proteger una sola llamada a una dependencia downstream; el gateway es simplemente el lugar natural para conectar uno por cada servicio backend, ya que toda petición a ese servicio se canaliza por este único punto de estrangulamiento:
+
+```go
+import "github.com/sony/gobreaker/v2"
+
+var ordersBreaker = gobreaker.NewCircuitBreaker[*http.Response](gobreaker.Settings{
+	Name:        "orders-service",
+	MaxRequests: 5,
+	Timeout:     10 * time.Second,
+})
+
+func callOrders(req *http.Request) (*http.Response, error) {
+	return ordersBreaker.Execute(func() (*http.Response, error) {
+		return http.DefaultClient.Do(req)
+	})
+}
+```
+
+Un cortacircuitos por backend, identificado por `Name`, significa que un `orders-service` en apuros dispara su propio cortacircuitos y falla rápido sin afectar las llamadas que el gateway hace proxy hacia `users-service` o cualquier otro backend: exactamente el aislamiento que quieres cuando solo una dependencia downstream está teniendo un mal día.
+
+## El mesh: cada servicio recibe un guardaespaldas
+
+Un service mesh resuelve un problema distinto: el tráfico *entre* tus servicios internos, no el tráfico del mundo exterior. En un mesh como Istio o Linkerd, cada instancia de servicio recibe un **proxy sidecar** (normalmente Envoy) inyectado a su lado. Tu servicio Go habla con `localhost`, el sidecar intercepta ese tráfico y el sidecar se encarga del TLS mutuo, los reintentos, el balanceo de carga y la telemetría, todo sin que tu código de aplicación se entere de nada.
+
+<DeepDive title="¿Por qué no poner simplemente esta lógica en el gateway?">Porque las políticas del gateway se aplican al tráfico norte-sur (cliente al sistema), mientras que un mesh se aplica al tráfico este-oeste (servicio a servicio), que nunca toca el gateway. Un servicio de pagos que llama internamente a un servicio de inventario nunca pasa por el gateway de borde: si quieres mTLS o política de reintentos en esa llamada, tiene que proporcionarla el mesh (o tu propio código).</DeepDive>
+
+El atractivo del modelo sidecar es que tu código Go se mantiene simple. No importas un SDK del mesh: haces una llamada HTTP o gRPC normal a la dirección de otro servicio, y el sidecar la intercepta de forma transparente en la capa de red (mediante reglas de iptables en el pod, en los meshes basados en Kubernetes). Es un compromiso arquitectónico deliberado: saca las preocupaciones de red transversales del código de aplicación y las lleva a la infraestructura, a cambio de un salto de red extra y complejidad operativa adicional (rotación de certificados, actualizaciones del sidecar, fallos del plano de control del mesh).
+
+### Cuando todavía no tienes un mesh
+
+No todos los equipos corren Istio o Linkerd: muchísimos servicios Go implementan un comportamiento tipo mesh directamente en un cliente HTTP compartido. Una versión ligera de "reintentos más timeouts" sin ninguna dependencia externa:
+
+```go
+func resilientGet(ctx context.Context, url string) (*http.Response, error) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		resp, err := client.Do(req)
+		if err == nil && resp.StatusCode < 500 {
+			return resp, nil
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+	}
+	return nil, lastErr
+}
+```
+
+Es un punto de partida razonable para un sistema pequeño. Cuando tienes docenas de servicios y varios equipos, el costo operativo de que cada equipo escriba (y olvide actualizar) esta misma lógica suele justificar pasarse a un mesh de verdad.
+
+## Elegir entre ambos
+
+<Axiom>Un gateway responde "quién entra y cómo tratamos el tráfico externo"; un mesh responde "cómo hablan entre sí nuestros propios servicios, de forma segura y confiable".</Axiom>
+
+La mayoría de los sistemas que operan a una escala significativa terminan con ambos: un gateway (o varios, uno por superficie de API) en el borde y un mesh que maneja el tráfico interno entre servicios. Como desarrollador Go, la conclusión práctica es que ninguno de los dos te exige incrustar un SDK de proveedor en tu lógica de negocio. Los gateways normalmente se configuran de forma declarativa (rutas, plugins) fuera de tu servicio; los meshes normalmente son transparentes en la capa de red. El trabajo de tu código Go es exponer una interfaz HTTP o gRPC limpia, respetar la cancelación de contexto y los deadlines que se propagan hacia abajo, y emitir las métricas y los headers de traza que permiten a la infraestructura circundante hacer bien su trabajo.
+
+<Warning title="No dupliques la política del mesh en el código de aplicación">Si tu equipo de plataforma ya aplica reintentos y mTLS mediante un mesh, no codifiques además un bucle de reintentos competidor con timeouts distintos en tu servicio: las dos políticas pueden interactuar mal (reintentos encima de reintentos) y convertir un parpadeo menor en una sobrecarga autoinfligida. Pregunta qué garantiza ya el mesh antes de añadir tu propia capa de resiliencia encima.</Warning>
+
+## Preguntas frecuentes
+
+**¿No es un service mesh simplemente un gateway que vive más adentro del sistema?**
+Es tentador pensar en ellos como la misma idea a distintas escalas, pero responden a preguntas distintas sobre la dirección del tráfico. Un gateway maneja el tráfico norte-sur, las peticiones que llegan desde fuera de tu sistema, mientras que un mesh maneja el tráfico este-oeste entre tus propios servicios, y una llamada de un servicio interno a otro nunca pasa por el gateway de borde.
+
+**¿Por qué usar `sony/gobreaker` en lugar de escribir mi propio bucle de reintentar y rendirse?**
+Un cortacircuitos hecho a mano es fácil de equivocar de forma sutil: olvidar el estado semiabierto de sondeo, o no resetear nunca tras la recuperación, de modo que se queda abierto para siempre. `gobreaker` ya implementa correctamente los estados cerrado, abierto y semiabierto, disparándose tras fallos consecutivos y sondeando con un número limitado de peticiones antes de reabrirse del todo, que es exactamente el comportamiento que protege a un servicio downstream en apuros sin dejarlo bloqueado permanentemente.
+
+**Mi sidecar del mesh reintenta las llamadas fallidas y mi servicio Go también reintenta la misma llamada: ¿es un problema?**
+Sí, y es una de las caídas autoinfligidas más comunes en un sistema con mesh. Si el sidecar reintenta tres veces y tu código de aplicación reintenta tres veces más encima, una sola llamada lenta a un downstream puede multiplicarse en nueve intentos, convirtiendo un parpadeo menor en un embotellamiento. Comprueba qué garantiza ya tu mesh antes de añadir una capa de resiliencia competidora en el código de aplicación.
+
+**¿Dónde debería vivir la autenticación: en el gateway o dentro de cada servicio?**
+El gateway es el lugar natural para comprobaciones de grano grueso como "¿tiene este cliente un token válido en absoluto?", ya que toda petición externa pasa por él. La autorización de grano más fino, como "¿puede este usuario concreto modificar este pedido concreto?", normalmente sigue perteneciendo al propio servicio, porque el gateway no conoce las reglas de negocio de tu dominio.

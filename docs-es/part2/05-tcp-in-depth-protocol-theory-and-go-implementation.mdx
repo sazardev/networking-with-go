@@ -1,0 +1,379 @@
+---
+id: "[3.5.0]"
+title: "TCP en profundidad: teoría del protocolo e implementación en Go"
+---
+
+# TCP en profundidad: teoría del protocolo e implementación en Go
+
+> "¡Imagina enviar una carta, pero quieres asegurarte de que llega, en orden y sin páginas perdidas. TCP es el servicio postal que garantiza entrega, orden y fiabilidad: ¡Go te da las herramientas para convertirte en un maestro cartero!"
+
+---
+
+## ¿Qué es TCP?
+
+**TCP (Transmission Control Protocol)** es la columna vertebral de la comunicación fiable en internet. Es como un mensajero educado y organizado: cada mensaje se entrega, en orden, y se comprueba en busca de errores. Si algo sale mal, TCP lo intenta de nuevo: ¡no se pierde correo!
+
+- **Orientado a conexión:** Como una llamada telefónica: ambos lados dicen "hola" antes de hablar.
+- **Fiable:** Cada paquete se confirma. Si se pierde, se reenvía.
+- **Ordenado:** Los datos llegan en el mismo orden en que se enviaron.
+- **Basado en flujo:** Los datos fluyen como un río, no en trozos de tamaño fijo.
+
+**Analogía:**
+- TCP es un servicio de correo certificado: recibes un recibo, seguimiento y confirmación de entrega.
+
+<Axiom>TCP garantiza orden y entrega sobre un flujo de bytes, nunca sobre los límites de mensaje.</Axiom>
+
+---
+
+## Cómo funciona TCP (teoría)
+
+1. **Handshake de tres vías:**
+   - SYN: "¿Podemos hablar?" (El cliente pide iniciar una conversación)
+   - SYN-ACK: "¡Sí, hablemos!" (El servidor acepta)
+   - ACK: "¡Genial, estoy listo!" (El cliente confirma)
+2. **Transferencia de datos:**
+   - Los datos se envían en segmentos. Cada uno se confirma (ACK).
+   - Los segmentos perdidos se reenvían automáticamente.
+3. **Cierre de la conexión:**
+   - Ambos lados se despiden (intercambio FIN/ACK) para cerrar la conexión limpiamente.
+
+**Diagrama:**
+
+```
+[Client] --SYN--> [Server]
+[Client] <--SYN-ACK-- [Server]
+[Client] --ACK--> [Server]
+(Data flows)
+[Client] --FIN--> [Server]
+[Client] <--ACK-- [Server]
+[Server] --FIN--> [Client]
+[Client] --ACK--> [Server]
+[Client enters TIME_WAIT]
+```
+
+<DeepDive title="Qué hace el kernel durante el handshake">`net.Dial("tcp", ...)` le pide al SO que cree un socket (`socket(2)`) y lo conecte (`connect(2)`); el kernel envía el SYN y bloquea tu goroutine hasta que el handshake se completa, todo en espacio del kernel, antes de que `Dial` retorne. `Accept` tampoco realiza el handshake: el kernel mantiene una cola SYN para conexiones a medio abrir y una cola de accept para conexiones que ya lo completaron, y `Accept` simplemente saca una de la cola de accept. Si la cola de accept se desborda, el kernel descarta el ACK final (o resetea la conexión, según `tcp_abort_on_overflow`); si la cola SYN se desborda, puede recurrir a syncookies. En cualquier caso, los clientes ven timeouts o resets bajo carga.</DeepDive>
+
+<Warning title="Dial puede bloquearse mucho más de lo que esperas">`net.Dial` no tiene timeout por defecto. Si el host remoto es inalcanzable de una forma que no produce un RST inmediato (un firewall que descarta los paquetes SYN en silencio), tu goroutine puede bloquearse durante el timeout de conexión por defecto del SO, a menudo más de un minuto. Usa `net.DialTimeout` o un `net.Dialer{}.DialContext` que acepte contexto para hosts que no controlas del todo.</Warning>
+
+### El header TCP
+
+Cada segmento TCP comienza con un header de 20 bytes, que crece hasta 60 bytes cuando hay opciones: puertos de origen y destino, un número de secuencia de 32 bits, un número de acuse de recibo de 32 bits, un campo de desplazamiento de datos, los flags de control (SYN, ACK, FIN, RST, PSH, URG), una ventana de recepción de 16 bits, un checksum y un puntero urgente. Las opciones llevan el MSS, el escalado de ventana, el acuse de recibo selectivo (SACK) y timestamps. Los números de secuencia cuentan bytes, no segmentos, y los acuses son acumulativos: un ACK puede cubrir varios segmentos a la vez, por eso un solo ACK no significa que haya llegado un solo paquete.
+
+### Control de flujo y control de congestión
+
+TCP no solo garantiza la entrega: también decide *a qué velocidad*
+enviar, mediante dos mecanismos independientes:
+
+- El **control de flujo** protege al receptor: cada ACK anuncia una
+  ventana de recepción, el número de bytes sin confirmar que el emisor
+  aún puede tener en vuelo. Una aplicación que lee despacio encoge la
+  ventana, y el emisor baja el ritmo.
+- El **control de congestión** protege a la red: el emisor empieza
+  con cautela (slow start), duplicando su ventana de congestión en cada
+  round trip hasta detectar pérdida, y luego crece de forma más conservadora.
+
+Go nunca expone estos controles directamente (viven en el stack TCP
+del kernel), pero explican comportamientos que sí verás: por qué un
+`Write` a una conexión sana puede bloquearse un momento, y por qué el
+rendimiento sube gradualmente en lugar de arrancar a toda velocidad.
+
+<DeepDive title="El algoritmo de Nagle y TCP_NODELAY">Por defecto, TCP agrupa las escrituras pequeñas en lugar de enviar un segmento diminuto por cada llamada a `Write`: es el algoritmo de Nagle, que reduce el overhead en conexiones con mucho tráfico. También añade latencia a mensajes pequeños y sensibles al tiempo (una actualización de un juego, una pulsación de tecla por SSH), ya que el stack espera más datos o un ACK pendiente antes de enviar. Go te permite desactivarlo por conexión: haz type-assert de `net.Conn` a `*net.TCPConn` y llama a `SetNoDelay(true)`. Desactívalo para mensajes pequeños, frecuentes y sensibles a la latencia; déjalo activado para transferencias masivas.</DeepDive>
+
+### El cierre de conexión en detalle
+
+Un cierre TCP limpio es una negociación, no un único evento: cada lado
+envía un FIN cuando ya no tiene más datos que escribir, y el otro lado
+lo confirma con ACK, así que cualquiera de las dos mitades puede cerrar
+por su cuenta (un "half-close"). Cualquiera de los dos lados puede
+enviar en su lugar un RST (reset), que aborta la conexión de inmediato
+y descarta cualquier dato sin leer. Un par que envía solo un FIN ha
+cerrado a medias: aún puede leer, y escribirle es legal. Un RST es lo
+que recibes cuando el par ha cerrado del todo o ha abortado la conexión.
+
+<DeepDive title="TIME_WAIT y SO_REUSEADDR">Después de que el lado que inicia el cierre envía su ACK final, su socket permanece en `TIME_WAIT` durante típicamente el doble del máximo tiempo de vida de un segmento (a menudo unos 60 segundos), para que los paquetes duplicados retrasados de la conexión antigua se descarten en lugar de confundirse con una nueva que reutilice el mismo puerto. Por eso reiniciar rápido un servidor TCP en Go puede fallar con "address already in use". La solución a nivel de SO es `SO_REUSEADDR`; el paquete `net` de Go ya la configura por ti en sistemas tipo Unix en `net.Listen`, y por eso la mayoría de los servidores Go pueden reiniciarse en el mismo puerto casi de inmediato.</DeepDive>
+
+---
+
+## Go en acción: cliente TCP sencillo (paso a paso)
+
+Este ejemplo muestra cómo Go crea un cliente TCP, se conecta a un servidor,
+envía una petición HTTP y lee la respuesta.
+
+```go
+package main
+
+import (
+	"bufio" // Buffered reads for efficient streaming
+	"fmt"   // Print to the console
+	"io"    // io.EOF sentinel error
+	"net"   // Networking primitives
+	"os"    // Exit the program on error
+	"time"  // Deadlines
+)
+
+func main() {
+	// 1. net.Dial opens a TCP connection to example.com on port 80
+	conn, err := net.Dial("tcp", "example.com:80")
+	if err != nil {
+		fmt.Println("Error connecting:", err)
+		os.Exit(1)
+	}
+	defer conn.Close() // Always close, even on an early return
+
+	// 2. A deadline bounds both the write and the read below, so a
+	//    stalled or silent server can't hang this goroutine forever.
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// 3. Send a simple HTTP request
+	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.0\r\n\r\n"); err != nil {
+		fmt.Println("Error writing request:", err)
+		os.Exit(1)
+	}
+
+	// 4. TCP is a byte stream: a single Read is not guaranteed to
+	//    return the whole response, so we loop until EOF.
+	reader := bufio.NewReader(conn)
+	var response []byte
+	buf := make([]byte, 4096)
+	for {
+		n, err := reader.Read(buf)
+		response = append(response, buf[:n]...)
+		if err == io.EOF {
+			break // Server closed the connection: we have it all
+		}
+		if err != nil {
+			fmt.Println("Error reading response:", err)
+			os.Exit(1)
+		}
+	}
+	fmt.Println(string(response))
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `net.Dial`: abre el canal TCP y realiza el handshake.
+  - `SetDeadline`: limita en el tiempo todo el intercambio de escritura y lectura.
+  - `fmt.Fprintf`: envía datos al servidor.
+  - `bufio.NewReader` + bucle: acumula la respuesta completa, porque
+    las respuestas HTTP normalmente llegan repartidas en varios segmentos TCP.
+  - `conn.Close` (diferido): cierra la conexión limpiamente.
+
+[Ejercicio: cliente TCP sencillo](../../exercises/part2/05-tcp-client/main.go)
+
+<Warning title="Un Read no es toda la respuesta">Un `n, _ := conn.Read(buf)` de una sola vez seguido de imprimir `buf[:n]` funciona contra `example.com` sobre todo por suerte, ya que la respuesta cabe en un segmento. TCP no promete que un único `Read` devuelva un mensaje completo; solo promete que los bytes que recibes llegan en orden. Cualquier protocolo construido sobre TCP necesita su propio framing (un prefijo de longitud, un delimitador o un tamaño de registro fijo) más un bucle de lectura como el de arriba, para que el receptor sepa cuándo ha llegado un mensaje completo.</Warning>
+
+---
+
+## Go en acción: servidor TCP sencillo (explicado)
+
+Este servidor TCP escucha conexiones en el puerto 8080 y responde
+con un mensaje a cada cliente, cerrando limpiamente con Ctrl+C.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+)
+
+func main() {
+	// 1. net.Listen creates a TCP listener on port 8080
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	defer ln.Close()
+	fmt.Println("Server listening on :8080")
+
+	// 2. Cancel this context on Ctrl+C to shut down gracefully
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		fmt.Println("Shutting down, closing listener...")
+		ln.Close() // Unblocks Accept below with an error
+	}()
+
+	for {
+		// 3. Accept blocks until a new connection arrives
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return // We closed the listener on purpose
+			default:
+				fmt.Println("Error accepting connection:", err)
+				continue
+			}
+		}
+		// 4. Handle each connection in its own goroutine
+		go func(c net.Conn) {
+			defer c.Close() // Runs even if this goroutine panics
+			fmt.Fprintln(c, "Hello from the Go TCP server!")
+		}(conn)
+	}
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `net.Listen`: abre el puerto y se prepara para aceptar conexiones.
+  - `signal.NotifyContext`: convierte una señal del SO en un
+    contexto cancelable.
+  - `ln.Accept`: acepta una nueva conexión entrante a la vez.
+  - `go func`: atiende a cada cliente en paralelo (¡puedes tener
+    miles!).
+  - `fmt.Fprintln`: envía datos al cliente.
+  - `c.Close` (diferido): cierra la conexión.
+
+[Ejercicio: servidor TCP sencillo](../../exercises/part2/05-tcp-server/main.go)
+
+<DeepDive title="Una goroutine por conexión: por qué y dónde se rompe">Crear una goroutine por conexión es el patrón por defecto de los servidores TCP en Go porque las goroutines son baratas (unos pocos kilobytes de pila que crece bajo demanda), así que un proceso puede sostener cómodamente decenas de miles. Aun así, "barato" no es "gratis": un ataque de cliente lento (conexiones que se abren y luego envían un byte por minuto) retiene una goroutine, un buffer y un descriptor de archivo por conexión. Los servidores en producción suelen añadir un límite (un semáforo o un pool de workers que limite las conexiones en vuelo) más deadlines por conexión como los de arriba, para que unos pocos clientes lentos o maliciosos no agoten la memoria de todos los demás.</DeepDive>
+
+<Warning title="Un defer conn.Close() que falta es una fuga de descriptores de archivo">Cada conexión aceptada retiene un descriptor de archivo. Si un handler retorna antes de tiempo (por un error, un panic o una línea olvidada) sin cerrarla, ese descriptor sigue abierto hasta que el proceso termina. Bajo carga sostenida esto aparece como errores de `too many open files` que tumban todo el servidor. Empareja siempre la conexión con `defer c.Close()` justo después de que el accept (o dial) tenga éxito.</Warning>
+
+---
+
+## Ejemplo del mundo real: servidor echo (explicado)
+
+Un servidor echo devuelve exactamente lo que recibe. Es ideal para
+probar conexiones y entender cómo fluyen los datos.
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"time"
+)
+
+func main() {
+	ln, _ := net.Listen("tcp", ":9000")
+	fmt.Println("Echo server on :9000")
+	for {
+		conn, _ := ln.Accept()
+		go func(c net.Conn) {
+			defer c.Close()
+			buf := make([]byte, 1024)
+			for {
+				// Reset the deadline on every loop: an idle client
+				// gets disconnected after 30s of silence instead of
+				// holding the goroutine open forever.
+				c.SetReadDeadline(time.Now().Add(30 * time.Second))
+				c.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				n, err := c.Read(buf) // Read data from the client
+				if n > 0 {
+					// Write can be short: check its error, since
+					// net.Conn.Write returns n < len(p) only
+					// together with a non-nil error.
+					if _, werr := c.Write(buf[:n]); werr != nil {
+						fmt.Println("Write error:", werr)
+						return
+					}
+				}
+				if err != nil {
+					if !errors.Is(err, io.EOF) {
+						fmt.Println("Read error:", err)
+					}
+					// Client closed, or the deadline fired.
+					return
+				}
+			}
+		}(conn)
+	}
+}
+```
+
+- **¿Qué hace cada parte?**
+  - `c.Read`: lee datos del cliente en un buffer reutilizable.
+  - `c.Write`: devuelve los mismos bytes y se comprueba su error.
+  - `SetReadDeadline`: limita cuánto tiempo permanece abierta una conexión inactiva.
+  - `errors.Is(err, io.EOF)`: distingue un cierre normal de un
+    error de red real, en lugar de registrar cada desconexión como un fallo.
+  - El bucle permite varios mensajes por conexión.
+
+[Ejercicio: servidor echo TCP](../../exercises/part2/05-tcp-echo-server/main.go)
+
+<Warning title="El contrato de Read: revisa n antes que err">`io.Reader` puede devolver `n > 0` y un error no nulo (incluido `io.EOF`) en la misma llamada: `buf[:n]` sigue siendo válido y debe procesarse. El código que comprueba `err` primero y retorna ante cualquier error no nulo puede descartar en silencio el último trozo de un mensaje.</Warning>
+
+---
+
+## Qué hace Go por debajo
+
+- `net.Dial` y `net.Listen` hacen llamadas al sistema operativo para crear
+  sockets TCP (`socket`, `connect`, `bind`, `listen`, `accept`).
+- Go gestiona el handshake, la retransmisión y el cierre de conexiones
+  a través del stack TCP del kernel: nada de eso se reimplementa en
+  espacio de usuario.
+- Las goroutines te permiten atender miles de conexiones concurrentes con
+  muy poco código, respaldadas por el planificador de Go que las multiplexa
+  sobre un pequeño número de hilos del SO.
+- El paquete `net` es multiplataforma: el mismo código corre sin cambios
+  en Windows, Linux y macOS.
+
+<DeepDive title="Buffers del kernel y backpressure">Cada socket tiene un buffer de envío y otro de recepción dentro del kernel. `Write` solo bloquea tu goroutine cuando el buffer de envío está lleno. Eso puede ocurrir porque la ventana anunciada por el receptor es pequeña (no está leyendo lo bastante rápido) o porque la ventana de congestión limita cuántos datos sin confirmar aceptará la red. Es la backpressure incorporada de TCP: un lector lento frena naturalmente al escritor, sin que ninguno de los dos implemente control de flujo por su cuenta. También significa que `Write` retorne sin error solo prueba que el kernel aceptó los bytes en su propio buffer, no que el par los recibiera o procesara.</DeepDive>
+
+---
+
+## Resumen visual
+
+```
+[Client] <---TCP---> [Server]
+   |                   |
+[Send] <---ACK---> [Receive]
+   |                   |
+[Data] <---Order---> [Data]
+```
+
+---
+
+## Pruébalo tú: enmarca tu propio protocolo
+
+El servidor echo de arriba reenvía bytes en bruto, sin ningún concepto de
+"mensaje": es puramente un flujo. Extiéndelo a un protocolo
+basado en líneas:
+
+1. Sustituye el bucle `c.Read`/`c.Write` en bruto por un `bufio.Scanner`
+   que envuelva la conexión, usando `bufio.ScanLines` (la función
+   de división por defecto) para que cada llamada a `Scan()` devuelva exactamente una línea.
+2. Añade un `bufio.Writer` para la salida y responde con la línea recibida
+   en mayúsculas en lugar de devolverla tal cual: esto prueba que estás
+   parseando mensajes enmarcados, no solo rebotando bytes.
+3. Configura `scanner.Buffer` con un tamaño máximo de token mayor y prueba qué
+   pasa cuando un cliente envía una sola línea más larga que ese límite
+   (pista: `bufio.Scanner` devuelve `bufio.ErrTooLong`; decide cómo debe
+   reaccionar tu servidor en lugar de dejar que tumbe la goroutine).
+4. Conéctate con `nc localhost 9000`, escribe varias líneas y confirma
+   que el servidor trata cada una como una unidad independiente aunque TCP
+   las haya entregado como un flujo continuo de bytes.
+
+Este laboratorio es la prueba práctica del Warning sobre framing de arriba: TCP
+te da bytes, y tu protocolo tiene que aportar los límites.
+
+<Axiom>Un socket sin deadline es una goroutine que puede bloquearse para siempre.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**Si TCP garantiza entrega ordenada y fiable, ¿por qué mi única llamada a conn.Read solo devolvió parte de la respuesta que esperaba?**
+Porque TCP garantiza un flujo ordenado de bytes, nunca límites de mensaje. Una sola llamada a `Read` puede devolver lo que haya llegado en ese momento al buffer del kernel: parte de una respuesta, toda ella o más de un mensaje lógico pegado. Precisamente por eso el cliente TCP del capítulo itera sobre `Read` hasta `io.EOF` en lugar de fiarse de una sola llamada, y por eso cualquier protocolo real necesita su propio framing, como un prefijo de longitud o un delimitador.
+
+**¿Por qué a veces mi servidor no puede reiniciarse con "address already in use" justo después de pararlo?**
+Es `TIME_WAIT` haciendo su trabajo: después de que se cierre una conexión, el lado que inició el cierre permanece en ese estado durante aproximadamente el doble del máximo tiempo de vida de un segmento (a menudo unos 60 segundos) para que los paquetes duplicados sueltos de la conexión antigua no se confundan con una nueva en el mismo puerto. El `net.Listen` de Go ya configura `SO_REUSEADDR` por ti en sistemas tipo Unix, y por eso la mayoría de los servidores Go pueden reiniciarse en el mismo puerto casi de inmediato: si aún ves el error, es probable que otra cosa tenga el socket abierto.
+
+**¿Debería activar TCP_NODELAY en todas las conexiones para que mi servidor responda mejor?**
+No de forma universal: depende de lo que estés enviando. El algoritmo de Nagle agrupa escrituras pequeñas para reducir el overhead, lo cual va muy bien para transferencias masivas pero añade latencia a mensajes pequeños y sensibles al tiempo, como una pulsación de tecla o una actualización de un juego. Haz type-assert de `net.Conn` a `*net.TCPConn` y llama a `SetNoDelay(true)` para esos casos sensibles a la latencia, y deja el algoritmo de Nagle activado para todo lo que mueva grandes cantidades de datos.
+
+**El Read de mi servidor echo devolvió un error, pero el capítulo dice que debería mirar buf[:n] primero. ¿Por qué?**
+Porque el contrato de `io.Reader` permite explícitamente `n > 0` junto con un error no nulo, incluido `io.EOF`, en la misma llamada. El código que comprueba `err` primero y abandona ante cualquier valor no nulo puede descartar en silencio el último trozo de un mensaje que el par ya envió. Procesa siempre `buf[:n]` si `n > 0` y luego decide qué significa el error.
+
+**¿Por qué todos los ejemplos de servidor de este capítulo lanzan una goroutine por conexión en lugar de atender a los clientes de uno en uno?**
+Porque `Accept` solo devuelve una conexión a la vez, y atenderla en línea haría que todos los demás clientes en espera quedaran detrás de la que se está atendiendo. Las goroutines son baratas (unos pocos kilobytes de pila que crece bajo demanda), así que `go func(c net.Conn) { ... }(conn)` permite que el bucle de accept vuelva directamente a esperar al siguiente cliente. Pero no es gratis a escala ilimitada: una avalancha de clientes lentos o maliciosos, cada uno reteniendo una goroutine, un buffer y un descriptor de archivo, es exactamente la razón por la que los servidores de producción combinan este patrón con límites de conexiones y deadlines como `SetReadDeadline` de arriba.

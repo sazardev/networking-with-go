@@ -1,0 +1,189 @@
+---
+id: "[6.17.0]"
+title: "Desplegar y escalar APIs Go"
+---
+
+# Desplegar y escalar APIs Go
+
+Todo lo anterior ha corrido en el portátil de un desarrollador. Este capítulo cubre qué cambia cuando una API de Go tiene que funcionar de forma fiable, a escala y en producción: construir artefactos desplegables, meterlos en contenedores, ejecutar varias instancias de forma segura y apagarse sin tirar las peticiones en vuelo.
+
+---
+
+## Por qué Go se despliega bien
+
+Go compila a un único binario enlazado estáticamente, sin runtime, sin intérprete y (con `CGO_ENABLED=0`) sin ninguna dependencia de bibliotecas dinámicas:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o myapi ./cmd/myapi
+```
+
+Ese binario puede correr en un servidor Linux pelado, dentro de un contenedor mínimo o en la mayoría de los productos de cómputo en la nube sin instalar antes un runtime del lenguaje: una simplificación operativa nada menor comparada con ecosistemas que necesitan tener presente en cada host una versión del intérprete compatible.
+
+---
+
+## Un build multi-stage con Docker
+
+Compilar dentro de Docker mantiene pequeña la imagen final al descartar el toolchain de Go después de la compilación:
+
+```dockerfile
+# ---- build stage ----
+FROM golang:1.23 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/myapi ./cmd/myapi
+
+# ---- final stage ----
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/myapi /myapi
+EXPOSE 8080
+ENTRYPOINT ["/myapi"]
+```
+
+La etapa `build` tiene el toolchain completo de Go y la caché de módulos; la etapa final parte de `distroless/static`, una imagen sin shell, sin gestor de paquetes y sin utilidades del sistema operativo: justo lo necesario para ejecutar un único binario estático. El resultado típico es una imagen final de unas decenas de megabytes, con una superficie de ataque drásticamente menor que la de una imagen base completa de Linux, ya que no hay shell en la que un atacante pueda entrar aunque comprometa el proceso.
+
+Copiar `go.mod`/`go.sum` antes que el resto del código, y ejecutar `go mod download` antes de `COPY . .`, hace que la caché de capas de Docker reutilice los módulos descargados en las reconstrucciones salvo que las dependencias hayan cambiado de verdad: solo los cambios de código fuente disparan una recompilación, no una nueva descarga.
+
+---
+
+## Configuración mediante variables de entorno
+
+Las apps twelve-factor se configuran desde el entorno, no desde archivos de configuración versionados en el repo, de modo que la misma imagen corre sin cambios en todos los entornos:
+
+```go
+type Config struct {
+	Port        string
+	DatabaseURL string
+	LogLevel    string
+}
+
+func LoadConfig() Config {
+	return Config{
+		Port:        getEnv("PORT", "8080"),
+		DatabaseURL: getEnv("DATABASE_URL", ""),
+		LogLevel:    getEnv("LOG_LEVEL", "info"),
+	}
+}
+
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+```
+
+Esto mantiene los secretos (credenciales de la base de datos, claves de API) fuera de la imagen y fuera del control de versiones: los inyecta en el momento del despliegue lo que sea que ejecute el contenedor (un `Secret` de Kubernetes, el almacén de parámetros de un proveedor cloud o un simple archivo `.env` cargado fuera del control de versiones en desarrollo).
+
+---
+
+## Apagado ordenado, revisitado
+
+El capítulo 4 presentó el apagado ordenado para un solo proceso; importa aún más cuando un despliegue reemplaza rutinariamente instancias en ejecución (un despliegue rolling, un autoscaler reduciendo réplicas, un nodo siendo drenado):
+
+```go
+srv := &http.Server{Addr: ":" + cfg.Port, Handler: handler}
+
+go func() {
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Error("server error", "err", err)
+	}
+}()
+
+ctx, stop := signal.NotifyContext(
+	context.Background(), os.Interrupt, syscall.SIGTERM,
+)
+defer stop()
+<-ctx.Done()
+
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+defer cancel()
+srv.Shutdown(shutdownCtx)
+```
+
+Kubernetes envía `SIGTERM` y espera un periodo de gracia (30 segundos por defecto) antes de matar el contenedor a la fuerza con `SIGKILL`. `srv.Shutdown` deja de aceptar conexiones nuevas de inmediato y espera a que terminen las peticiones en vuelo, hasta el deadline que se le pasa en `shutdownCtx`: ajusta ese deadline para que quepa cómodamente dentro del periodo de gracia que te dé tu orquestador.
+
+---
+
+## Ejecutar múltiples instancias
+
+Un solo proceso Go puede manejar un gran volumen de peticiones concurrentes gracias a las goroutines, pero la resiliencia de verdad viene de ejecutar varias instancias detrás de un balanceador de carga: así, que una instancia se caiga, o que falle un nodo, no tumba toda la API.
+
+Un par mínimo de `Deployment` y `Service` de Kubernetes:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: myapi
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: myapi}
+  template:
+    metadata:
+      labels: {app: myapi}
+    spec:
+      containers:
+        - name: myapi
+          image: registry.example.com/myapi:1.4.0
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: myapi
+spec:
+  selector: {app: myapi}
+  ports: [{port: 80, targetPort: 8080}]
+```
+
+El `Service` balancea la carga entre todos los `Pods` que coinciden con la etiqueta `app: myapi`, y las dos sondas conectadas a `/readyz` y `/healthz` del capítulo anterior controlan, respectivamente, si el tráfico llega a una instancia y si Kubernetes la considera viva.
+
+<DeepDive title="Escalado horizontal de pods">Un `HorizontalPodAutoscaler` puede ajustar `replicas` automáticamente según el uso de CPU, la memoria o una métrica personalizada (como peticiones por segundo a partir de las métricas de Prometheus que montamos en el capítulo anterior). Como los servicios Go no guardan estado por diseño en esta arquitectura (no hay estado de sesión en memoria atado a una instancia concreta), escalar horizontalmente es solo cuestión de añadir más réplicas idénticas detrás del mismo `Service`, sin necesidad de coordinación especial entre ellas.</DeepDive>
+
+---
+
+## Diseñar para la ausencia de estado
+
+El escalado horizontal solo funciona limpiamente si cualquier instancia puede atender cualquier petición. Eso significa:
+
+- **Nada de estado de sesión en memoria** atado a un proceso concreto: guarda las sesiones en un almacén compartido (Redis, una base de datos) en lugar de un mapa local, o apóyate en tokens sin estado (los JWT del capítulo 10) que cualquier instancia pueda verificar por su cuenta.
+- **Nada de almacenamiento local para datos de usuario**: los archivos subidos van a almacenamiento de objetos (compatible con S3 o similar), no al disco local del contenedor, que es efímero y propio de cada instancia.
+- **Reintentos idempotentes**: que un cliente reintente una petición que le dio timeout debería ser seguro incluso si el primer intento en realidad se procesó en el servidor; normalmente esto implica soportar una clave de idempotencia en las operaciones de escritura.
+
+---
+
+## Ejemplo del mundo real: un despliegue rolling
+
+**Antes**: 3 réplicas ejecutando `myapi:1.4.0`.
+
+**Durante el despliegue**: Kubernetes arranca un `Pod` nuevo con `myapi:1.5.0`, espera a que pase su `readinessProbe` antes de enrutarle tráfico, y luego termina un `Pod` viejo: le envía `SIGTERM`, le da hasta el periodo de gracia para terminar las peticiones en vuelo con la lógica de apagado ordenado de arriba, y repite hasta que las tres réplicas estén en la versión nueva.
+
+**Después**: 3 réplicas ejecutando `myapi:1.5.0`, sin ninguna petición perdida en todo el proceso, suponiendo que tanto la sonda de readiness como el timeout de apagado ordenado estaban bien configurados.
+
+## Preguntas frecuentes
+
+**¿Por qué molestarse en hacer un build multi-stage de Docker en lugar de simplemente compilar el binario y copiarlo a una imagen base normal de Linux?**
+Porque el objetivo de la etapa final `distroless/static` es justamente eliminar todo lo que un atacante o una imagen inflada podrían aprovechar: sin shell, sin gestor de paquetes, sin utilidades del sistema operativo, solo el binario. Un build de una sola etapa sobre una imagen base completa también funcionaría, pero estarías enviando un toolchain de Go y una caché de módulos que no necesitas en runtime, además de una shell que un atacante podría usar si alguna vez compromete el proceso.
+
+**Si Kubernetes da un periodo de gracia de 30 segundos por defecto, ¿significa que el timeout de mi `shutdownCtx` también debería ser de 30 segundos?**
+No necesariamente: debería caber cómodamente dentro de ese periodo de gracia, no igualarlo exactamente. Si `srv.Shutdown` sigue esperando peticiones en vuelo cuando expira el periodo de gracia de Kubernetes, este manda `SIGKILL` sin importar lo que pretendiera tu código, así que dejar margen (el ejemplo del capítulo usa 15 segundos frente a los 30 por defecto) protege contra que la propia lógica de apagado quede cortada a mitad del drenado.
+
+**Mi sonda de readiness pasa y el despliegue rolling sigue perdiendo peticiones: ¿cuál es la causa habitual?**
+El ejemplo del mundo real al final del capítulo nombra directamente los dos culpables más comunes: una sonda de readiness que dice estar sana antes de que el servidor pueda atender tráfico de verdad, o un timeout de apagado ordenado más corto que tu petición real más lenta. Vale la pena probar ambos a propósito bajo carga en lugar de suponer que están bien porque el despliegue "se veía" limpio.
+
+**¿Por qué no puedo simplemente guardar las sesiones de usuario en un mapa en memoria de cada instancia, como hacían los capítulos anteriores por simplicidad?**
+Porque el escalado horizontal solo funciona limpiamente cuando cualquier instancia puede atender cualquier petición, y una sesión atada a la memoria de un proceso rompe eso en el momento en que el balanceador manda una petición de seguimiento a otra réplica. La sección sobre ausencia de estado de este capítulo apunta a dos soluciones reales: un almacén compartido como Redis para los datos de sesión, o los JWT sin estado del capítulo 10, que cualquier instancia puede verificar por su cuenta sin estado compartido alguno.
+
+**¿El escalado horizontal significa que ya nunca tengo que preocuparme por el rendimiento de una sola instancia?**
+No: las dos cosas son complementarias, no se sustituyen entre sí. Añadir réplicas detrás de un `Service` protege frente a la caída de una instancia o un nodo y reparte la carga, pero un handler genuinamente lento o una consulta sin índice (el tipo de cosa que diagnosticaba el ejemplo de tracing del capítulo 16) seguirá siendo lento en cada una de las réplicas; escalar horizontalmente multiplica la capacidad, no arregla un problema de rendimiento por petición.
+
+Esa última suposición es la que vale la pena probar a propósito: una sonda de readiness que devuelve estado sano antes de que el servidor esté realmente listo para atender tráfico, o un timeout de apagado más corto que tu petición real más lenta, son las dos causas más comunes de pérdida de peticiones durante un despliegue por lo demás rutinario.
+
+A continuación iremos más allá del rate limiting básico de antes en esta parte y veremos cómo defender una API frente a abusos más sofisticados a escala.

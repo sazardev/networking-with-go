@@ -1,0 +1,254 @@
+---
+id: "[6.43.0]"
+title: "Desplegar en Google Cloud"
+---
+
+# Desplegar en Google Cloud
+
+El capítulo 6.38 cubrió cómo compilar una API Go en una imagen de contenedor pequeña y distroless con un Dockerfile multi-stage, y el capítulo 6.17 cubrió la forma general de ejecutar esa imagen de manera fiable y a escala. Este capítulo toma esa misma imagen y la despliega específicamente en Google Cloud: Cloud Run como destino por defecto para la mayoría de las APIs Go, y Google Kubernetes Engine (GKE) como la opción a la que recurrir cuando los requisitos de un equipo de verdad superan lo que Cloud Run ofrece.
+
+---
+
+## Por qué Cloud Run encaja con una API Go en contenedores
+
+Cloud Run es una plataforma totalmente gestionada para ejecutar contenedores sin estado que responden a peticiones HTTP. Se sitúa deliberadamente entre las plataformas de funciones del estilo "sube un zip y reza" y operar un clúster de Kubernetes completo:
+
+- **Contenedores serverless** — tú entregas una imagen; Google la programa, parchea el host subyacente y se encarga del kernel. No hay nodos que gestionar ni clúster que actualizar.
+- **Escala a cero** — sin tráfico entrante, Cloud Run puede reducir un servicio a cero instancias en ejecución, y la facturación cae con ello.
+- **Pago por petición** — solo se te cobra CPU y memoria mientras una instancia de contenedor está atendiendo realmente una petición, no por la capacidad inactiva esperando tráfico.
+
+Un binario Go encaja especialmente bien aquí: arranca en milisegundos y no necesita ningún runtime del lenguaje incrustado en la imagen. La imagen distroless del capítulo 6.38 ya es pequeña, lo que importa directamente para los cold starts: con qué rapidez una instancia nueva puede empezar a servir una petición cuando Cloud Run tiene que levantar una desde cero.
+
+---
+
+## Construir la imagen
+
+Cloud Run despliega una imagen de contenedor, no código fuente, así que el primer paso es llevar ese Dockerfile del capítulo 6.38 a un registro. Artifact Registry es el registro que Google recomienda actualmente (sustituyó al antiguo Container Registry):
+
+```sh
+gcloud artifacts repositories create myapi-repo \
+    --repository-format=docker \
+    --location=us-central1
+```
+
+A partir de ahí, puedes compilar con Cloud Build (no hace falta un daemon de Docker local) y hacer push en un solo paso:
+
+```sh
+gcloud builds submit --tag \
+    us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0
+```
+
+o compilar en local con `docker build` y hacer push explícito:
+
+```sh
+docker build -t \
+    us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0 .
+
+gcloud auth configure-docker us-central1-docker.pkg.dev
+
+docker push \
+    us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0
+```
+
+Ambos enfoques producen el mismo artefacto: una imagen etiquetada en Artifact Registry, lista para que `gcloud run deploy` la referencie.
+
+<DeepDive title="Saltarse el paso de build explícito">`gcloud run deploy myapi --source .` compila y despliega en un solo comando: Cloud Build detecta el Dockerfile (o, si no hay uno, usa Buildpacks para compilar un binario Go automáticamente) y hace push del resultado antes de desplegarlo. Es cómodo para iterar al principio, pero un paso de build explícito y etiquetado como el de arriba merece la pena conservarlo cuando te importan los despliegues reproducibles, porque te da una referencia de imagen inmutable que puedes redesplegar, a la que puedes volver o que puedes promover entre entornos.</DeepDive>
+
+---
+
+## Desplegar en Cloud Run
+
+```sh
+gcloud run deploy myapi \
+    --image=us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0 \
+    --region=us-central1 \
+    --platform=managed \
+    --allow-unauthenticated \
+    --port=8080 \
+    --memory=256Mi \
+    --cpu=1 \
+    --concurrency=80 \
+    --min-instances=0 \
+    --max-instances=10 \
+    --set-env-vars=LOG_LEVEL=info
+```
+
+La mayoría de estos parámetros se corresponden directamente con la struct `Config` del capítulo 6.17: `--port` coincide con el puerto en el que el binario escucha internamente, `--set-env-vars` rellena las mismas variables de entorno que `LoadConfig` ya lee, y `--concurrency` establece cuántas peticiones concurrentes puede recibir una sola instancia antes de que Cloud Run enrute la siguiente a otra instancia (o a una nueva). `--allow-unauthenticated` hace pública la URL; omítelo para un servicio al que solo deberían poder llegar otros servicios de Google Cloud o llamadores autenticados por IAM.
+
+Cloud Run imprime una URL HTTPS si todo va bien, y cada `gcloud run deploy` posterior contra el mismo nombre de servicio crea una revisión nueva: Cloud Run desvía el tráfico hacia ella (100% por defecto, o de forma gradual si configuras el reparto de tráfico) y mantiene disponible la revisión anterior, así que volver atrás está a un solo comando de distancia.
+
+---
+
+## Variables de entorno y secretos
+
+La configuración plana (nivel de log, feature flags, región) cabe cómodamente en `--set-env-vars`. Cualquier cosa sensible (la contraseña de una base de datos, una clave de firma de JWT) va en Secret Manager, nunca en una variable de entorno plana visible en la configuración del servicio:
+
+```sh
+printf '%s' 'a-real-generated-secret-value' | \
+    gcloud secrets create db-password --data-file=-
+
+gcloud secrets add-iam-policy-binding db-password \
+    --member='serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com' \
+    --role='roles/secretmanager.secretAccessor'
+```
+
+Luego referencia el secreto por nombre al desplegar, y Cloud Run monta su valor actual como variable de entorno dentro del contenedor en ejecución:
+
+```sh
+gcloud run deploy myapi \
+    --image=us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0 \
+    --set-secrets=DB_PASSWORD=db-password:latest
+```
+
+`:latest` siempre resuelve a la versión más reciente del secreto en el momento del despliegue; fijar en cambio un número de versión concreto te da una referencia inmutable, a costa de tener que redesplegar explícitamente cada vez que el secreto rote.
+
+---
+
+## Conectar con Cloud SQL
+
+Una API Go respaldada por Postgres normalmente habla con una instancia gestionada de Cloud SQL en lugar de con una base de datos que opera ella misma. Crea la instancia y la base de datos:
+
+```sh
+gcloud sql instances create myapi-db \
+    --database-version=POSTGRES_15 \
+    --tier=db-f1-micro \
+    --region=us-central1
+
+gcloud sql databases create myapi --instance=myapi-db
+```
+
+Cloud Run tiene una integración incorporada con Cloud SQL: pasar `--add-cloudsql-instances` adjunta un sidecar gestionado de Cloud SQL Auth Proxy que Cloud Run ejecuta junto a tu contenedor, y ese sidecar expone la base de datos mediante un socket de dominio Unix en una ruta fija: tu código Go nunca necesita ejecutar el proxy por sí mismo ni gestionar directamente una conexión TLS con la base de datos:
+
+```sh
+gcloud run deploy myapi \
+    --image=us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0 \
+    --add-cloudsql-instances=PROJECT_ID:us-central1:myapi-db \
+    --set-env-vars=DB_SOCKET=/cloudsql/PROJECT_ID:us-central1:myapi-db \
+    --set-secrets=DB_PASSWORD=db-password:latest
+```
+
+La cuenta de servicio de runtime del servicio de Cloud Run también necesita tener concedido el rol de IAM `roles/cloudsql.client` antes de que se autorice la conexión por socket. Del lado de Go, el DSN apunta a esa ruta de socket en lugar de a un host y un puerto:
+
+```go
+dsn := fmt.Sprintf(
+    "host=%s user=%s password=%s dbname=%s sslmode=disable",
+    os.Getenv("DB_SOCKET"), os.Getenv("DB_USER"),
+    os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"),
+)
+db, err := sql.Open("pgx", dsn)
+```
+
+Fuera de Cloud Run (ejecutando el mismo binario en local, o en una VM sin la integración incorporada), el binario de Cloud SQL Auth Proxy te proporciona el socket equivalente (o un puerto TCP local):
+
+```sh
+./cloud-sql-proxy PROJECT_ID:us-central1:myapi-db --port=5432
+```
+
+apunta tu `DATABASE_URL` local a `localhost:5432` exactamente como si Postgres corriera en tu máquina, mientras el proxy se encarga en segundo plano del transporte autenticado y cifrado hacia la instancia real.
+
+<Warning title="Las instancias mínimas anulan en silencio la escala a cero">Poner `--min-instances` por encima de cero mantiene esa cantidad de instancias en ejecución las 24 horas precisamente para que la siguiente petición no tenga que pagar un cold start, lo que también significa que te las cobran las 24 horas, llegue o no tráfico. Para una API interna de poco tráfico, `--min-instances=1` puede convertir lo que debería ser una factura mensual casi nula en el coste de una VM pequeña corriendo permanentemente, echando por tierra toda la razón para elegir Cloud Run en lugar de un servidor de tamaño fijo. Recurre a un mínimo distinto de cero a propósito, por un requisito de latencia concreto, no como valor por defecto.</Warning>
+
+---
+
+## Cuentas de servicio y privilegios mínimos
+
+Cada servicio de Cloud Run se ejecuta como una identidad: por defecto, la cuenta de servicio de compute compartida del proyecto, que normalmente tiene amplios permisos a nivel de proyecto que no necesita. Una cuenta de servicio dedicada, acotada solo a aquello que toca esta API concreta (Cloud SQL, un secreto de Secret Manager y nada más), limita el radio de impacto si alguna vez comprometen el contenedor:
+
+```sh
+gcloud iam service-accounts create myapi-runtime \
+    --display-name='myapi Cloud Run runtime identity'
+
+gcloud projects add-iam-policy-binding PROJECT_ID \
+    --member='serviceAccount:myapi-runtime@PROJECT_ID.iam.gserviceaccount.com' \
+    --role='roles/cloudsql.client'
+
+gcloud run deploy myapi \
+    --image=us-central1-docker.pkg.dev/PROJECT_ID/myapi-repo/myapi:1.0.0 \
+    --service-account=myapi-runtime@PROJECT_ID.iam.gserviceaccount.com
+```
+
+Es el mismo principio de privilegios mínimos del checklist de seguridad del capítulo 6.10, aplicado a la identidad de la infraestructura en lugar de a los roles a nivel de aplicación: concede exactamente los roles que necesita este único servicio (`roles/cloudsql.client`, `roles/secretmanager.secretAccessor` sobre el secreto concreto) y nada más amplio.
+
+---
+
+## Revisiones, despliegues y rollbacks
+
+Cada `gcloud run deploy` crea una revisión nueva e inmutable sin borrar la anterior. Eso te da reparto de tráfico y rollback instantáneo prácticamente gratis:
+
+```sh
+gcloud run services update-traffic myapi \
+    --region=us-central1 \
+    --to-revisions=myapi-00042-abc=10,myapi-00041-xyz=90
+```
+
+envía el 10% del tráfico a una revisión nueva mientras la anterior sigue sirviendo el resto: un despliegue canario sin infraestructura adicional. Si la revisión nueva se porta mal, el rollback es solo otra actualización de tráfico que apunta el 100% de vuelta a la que sabes que funciona:
+
+```sh
+gcloud run services update-traffic myapi \
+    --region=us-central1 \
+    --to-revisions=myapi-00041-xyz=100
+```
+
+Los logs de peticiones y de contenedor de Cloud Run fluyen automáticamente a Cloud Logging, lo que merece la pena combinar con los patrones de logging estructurado y métricas del capítulo 6.16: la misma salida de `slog` que tu API ya emite aparece de forma buscable en Cloud Logging sin necesidad de configurar un agente de envío adicional.
+
+---
+
+## Cuándo pasar a GKE
+
+La sencillez de Cloud Run viene de renunciar a algo de control, y unas cuantas situaciones empujan a los equipos hacia GKE:
+
+- **Control de red**: el modelo de red de Cloud Run está deliberadamente limitado (un conector VPC para redes privadas, pero sin CNI personalizado, sin política de red pod a pod de grano fino y sin el sidecar de service mesh que tú elijas). GKE te da una pila de red de Kubernetes de verdad.
+- **Inversión existente en Kubernetes**: un equipo que ya ejecuta GKE para otros servicios suele preferir un `Deployment` más en un clúster existente antes que una segunda plataforma que operar, monitorizar y asegurar.
+- **Necesidades específicas de autoescalado**: Cloud Run escala según las peticiones concurrentes por instancia; el `HorizontalPodAutoscaler` de GKE puede escalar según CPU, memoria o una métrica personalizada (profundidad de la cola, peticiones por segundo de Prometheus), y un `VerticalPodAutoscaler` o la planificación personalizada pueden cubrir necesidades que el modelo más simple de Cloud Run no expone.
+
+GKE también tiene dos modos de funcionamiento que conviene conocer por separado: el modo Standard, donde eliges los tipos de máquina y gestionas los node pools directamente, y el modo Autopilot, donde Google gestiona los nodos por completo y en cambio se te cobra por los recursos solicitados por pod: un punto intermedio que conserva toda la superficie de la API de Kubernetes (recursos personalizados, service mesh, redes de grano fino) mientras elimina las operaciones a nivel de nodo, más cerca de la sencillez operativa de Cloud Run sin sus restricciones arquitectónicas.
+
+Un clúster de GKE mínimo para ejecutar la misma imagen sería algo así:
+
+```sh
+gcloud container clusters create myapi-cluster \
+    --region=us-central1 \
+    --num-nodes=3
+```
+
+(añade `--autopilot` en lugar de `--num-nodes` para crear en su lugar un clúster Autopilot) con el `Deployment` y el `Service` del capítulo 6.17 — y los patrones más profundos de réplicas, probes y presupuestos de interrupción del capítulo 6.44 — aplicados contra él con `kubectl apply`.
+
+<Axiom>Cloud Run cambia control por sencillez; GKE cambia sencillez por control. Ninguna es la plataforma "mejor" en abstracto: la elección correcta es el intercambio que de verdad pidan las restricciones de un equipo concreto y el patrón de tráfico de una API concreta.</Axiom>
+
+---
+
+## Preguntas frecuentes
+
+**Si Cloud Run escala a cero, ¿no significa eso que la primera petición tras un periodo de inactividad siempre es lenta?**
+Sí, y es exactamente el cold start al que este capítulo vuelve una y otra vez: una instancia nueva tiene que arrancar antes de poder responder, que es precisamente por lo que importa aquí la imagen distroless del capítulo 6.38: un binario Go sin runtime del lenguaje que inicializar arranca en milisegundos, manteniendo pequeña esa penalización. Si un requisito de latencia concreto no tolera ni eso, `--min-instances=1` elimina el cold start por completo, a costa de pagar una instancia inactiva las 24 horas, que es por lo que la advertencia de arriba insiste en que sea una decisión deliberada y no un valor por defecto.
+
+**¿Por qué el código Go se conecta a Cloud SQL por una ruta de socket Unix en lugar de un host y un puerto normales?**
+Porque `--add-cloudsql-instances` adjunta un sidecar de Cloud SQL Auth Proxy que Cloud Run gestiona por ti, y ese sidecar expone la base de datos en una ruta de socket fija en lugar de una dirección TCP. El DSN de este capítulo construye su cadena de conexión a partir de `DB_SOCKET` justo por eso: tu código nunca abre una conexión TLS directa y autogestionada con la base de datos ni ejecuta el binario del proxy; Cloud Run y el sidecar se encargan de ese transporte por debajo.
+
+**¿Por qué poner la contraseña de la base de datos en Secret Manager en lugar de simplemente en otra entrada de `--set-env-vars`?**
+Porque los valores de `--set-env-vars` son visibles en la configuración plana del servicio, lo cual está bien para un nivel de log pero no para nada que dé acceso a algo sensible. Secret Manager mantiene el valor real fuera de esa configuración y permite que Cloud Run monte su versión actual en el contenedor en el momento del despliegue; y referenciarlo con una versión fijada en lugar de `:latest` te da un valor inmutable que no descubrirás que ha rotado en silencio bajo una revisión en ejecución.
+
+**¿Qué pasa realmente con la revisión antigua después de ejecutar `gcloud run deploy` otra vez?**
+No desaparece: cada despliegue crea una revisión nueva e inmutable junto a las anteriores, que es exactamente lo que hace que el reparto de tráfico y el rollback salgan casi gratis. Repartir el tráfico entre dos revisiones con `update-traffic` te da un despliegue canario sin infraestructura adicional, y volver atrás de un despliegue malo es solo otra actualización de tráfico que apunta el 100% a la última revisión que sabes que funciona, no un redespliegue del código viejo.
+
+**Mi equipo ya ejecuta GKE para otros servicios: ¿significa eso que Cloud Run es la elección equivocada para una API Go nueva?**
+No automáticamente, pero es una de las tres situaciones que este capítulo nombra como razón real para inclinarse por GKE en lugar de la sencillez por defecto de Cloud Run. Una huella de Kubernetes existente significa un `Deployment` más en un clúster que ya operas, monitorizas y aseguras, en lugar de levantar una segunda plataforma: eso es un coste operativo real que merece la pena sopesar, distinto de las razones de control de red y autoescalado personalizado que también empujan a los equipos hacia GKE.
+
+---
+
+## Ejemplo real: los primeros seis meses de un equipo
+
+Un equipo pequeño publica su API Go en Cloud Run con `--min-instances=0`: coste casi nulo durante las primeras semanas de poco tráfico, ya que la escala a cero significa que el tiempo inactivo es de verdad gratis. A medida que crece el uso, ponen `--min-instances=1` en la región con el tráfico más sensible a la latencia, aceptando un pequeño coste fijo específicamente para quitar los cold starts de sus horas de más trabajo: un intercambio deliberado, hecho tras medir la latencia de cold start, no un valor por defecto cambiado por costumbre. Los secretos pasan a Secret Manager la misma semana en que añaden una base de datos real, y Cloud SQL se conecta mediante la integración incorporada de socket Unix en lugar de que el equipo gestione el proxy a mano.
+
+Un año después, el mismo equipo añade un segundo servicio interno que necesita llamar al primero por gRPC con TLS mutuo, además de un worker en segundo plano que necesita compartir un namespace de red con la API para un recolector de logs basado en sidecar: dos requisitos que el modelo de red de Cloud Run no cubre limpiamente. Ese es el momento en que migrar la misma imagen de contenedor a un clúster de GKE Standard, reutilizando los manifiestos de Kubernetes del capítulo 6.44, es la decisión correcta: no porque Cloud Run les haya fallado, sino porque sus requisitos de verdad crecieron más allá de lo que una plataforma de contenedores serverless está diseñada para exponer.
+
+---
+
+## Puntos clave
+
+- Cloud Run ejecuta directamente una imagen de contenedor, escala a cero con tráfico inactivo y factura por petición: un valor por defecto sólido para la mayoría de las APIs Go.
+- Compila con `gcloud builds submit` o con un `docker build` local más push a Artifact Registry, y luego `gcloud run deploy --image=...`.
+- Mantén la configuración plana en `--set-env-vars` y los valores sensibles en Secret Manager, referenciados con `--set-secrets`.
+- `--add-cloudsql-instances` le da a Cloud Run una conexión gestionada por socket Unix a Cloud SQL sin que ejecutes tú el proxy.
+- Pasa a GKE cuando el control de red, una huella existente de Kubernetes o la lógica de autoescalado personalizada superen lo que expone Cloud Run.
+- Un `--min-instances` distinto de cero es un intercambio deliberado entre coste y latencia, no un valor por defecto que parezca seguro.

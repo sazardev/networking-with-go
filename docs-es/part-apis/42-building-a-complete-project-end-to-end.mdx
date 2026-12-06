@@ -1,0 +1,406 @@
+---
+id: "[6.42.0]"
+title: "Construyendo un proyecto completo de extremo a extremo"
+---
+
+# Construyendo un proyecto completo de extremo a extremo
+
+Los últimos tres capítulos construyeron el ejemplo de gestión de pedidos por partes: la disposición de paquetes y la dirección de dependencias (capítulo 6.39), el vocabulario de puertos y adaptadores y un doble de prueba en memoria rápido (capítulo 6.40), y el agregado `Order` modelado con DDD junto con sus invariantes y eventos de dominio (capítulo 6.41). El trabajo de este capítulo es más acotado que el de cualquiera de ellos y, en cierto modo, más difícil: conectar cada pieza en un único programa que de verdad se ejecute, y seguir una petición real a través de todo ello, de arriba abajo.
+
+Aquí no se vuelve a enseñar nada de los capítulos anteriores. El capítulo 6.36 ya cubre en profundidad el pool de conexiones y los patrones de consulta de `pgx`; el capítulo 6.4 ya cubre el enrutamiento y los patrones de handler de `net/http`; el capítulo 6.38 ya cubre Docker; y un capítulo posterior, el 6.43, cubre el despliegue en Google Cloud. El único contenido nuevo de este capítulo es la integración entre todos ellos: la parte que es fácil saltarse cuando cada patrón se enseña de forma aislada, y la parte que determina si un proyecto construido a partir de todos ellos realmente se sostiene bajo un deadline real.
+
+---
+
+## El árbol de directorios
+
+```
+ordermgmt/
+  cmd/
+    api/
+      main.go
+  internal/
+    domain/
+      order.go
+      money.go
+      events.go
+      repository.go
+      refund_service.go
+    usecase/
+      place_order.go
+      mark_paid.go
+      ship_order.go
+      cancel_order.go
+    adapter/
+      http/
+        handler.go
+        router.go
+      postgres/
+        order_repository.go
+      paymentgateway/
+        stub_refunder.go
+      webhook/
+        publisher.go
+    platform/
+      config.go
+  migrations/
+    0001_create_orders.sql
+  Dockerfile
+  go.mod
+  go.sum
+```
+
+`domain` contiene todo lo del capítulo 6.41 sin más importaciones que la biblioteca estándar. `usecase` depende solo de `domain`. `adapter/*` depende de `domain` y `usecase`, nunca al revés. `cmd/api/main.go` es el único archivo del árbol autorizado a importarlos todos a la vez.
+
+---
+
+## Un sustituto deliberado: el adaptador de pasarela de pagos
+
+El puerto `domain.Refunder` del capítulo 6.41 existe específicamente para mantener una pasarela de pago real (Stripe, Adyen o similar) fuera del paquete `domain`, ya que llamar a una es exactamente el tipo de dependencia que un agregado nunca debe tener. Este proyecto todavía no integra una pasarela real, y no debería fingir que lo hace: `paymentgateway.StubRefunder` satisface `domain.Refunder` con un ID de confirmación falso y sin ninguna llamada de red, lo que hace explícito el sustituto en lugar de conectar en silencio un adaptador de base de datos en su lugar.
+
+```go
+// internal/adapter/paymentgateway/stub_refunder.go
+package paymentgateway
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+)
+
+// StubRefunder is a deliberate stand-in for a real payment gateway
+// client. It satisfies domain.Refunder without ever calling out to an
+// actual processor — swap it for a Stripe or Adyen client once this
+// project needs to process real refunds.
+type StubRefunder struct{}
+
+func NewStubRefunder() *StubRefunder {
+	return &StubRefunder{}
+}
+
+func (r *StubRefunder) Refund(
+	ctx context.Context, orderID string,
+) (string, error) {
+	return uuid.NewString(), nil
+}
+```
+
+Aquí nada habla con un procesador de pagos: `uuid.NewString()` inventa un ID de confirmación que parece el real, lo cual basta para ejercitar `CancellationService.CancelShippedOrder` de extremo a extremo sin una clave de API de Stripe, sin una cuenta de sandbox y sin una dependencia de red en el ciclo de pruebas/desarrollo. El nombre del paquete (`paymentgateway`, no `postgres`) dice qué abstrae; el nombre del tipo (`StubRefunder`, no `Refunder`) dice que todavía no está listo para producción. Ambos son intencionales, para que nadie confunda esto con la integración real leyendo solo el cableado de `main.go`.
+
+---
+
+## Cableado: main.go
+
+```go
+// cmd/api/main.go
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	adapterhttp "ordermgmt/internal/adapter/http"
+	"ordermgmt/internal/adapter/paymentgateway"
+	"ordermgmt/internal/adapter/postgres"
+	"ordermgmt/internal/adapter/webhook"
+	"ordermgmt/internal/domain"
+	"ordermgmt/internal/usecase"
+)
+
+func main() {
+	ctx := context.Background()
+
+	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatalf("connect to postgres: %v", err)
+	}
+	defer pool.Close()
+
+	orders := postgres.NewOrderRepository(pool)
+	refunder := paymentgateway.NewStubRefunder()
+	publisher := webhook.NewPublisher(os.Getenv("WEBHOOK_ENDPOINT"))
+
+	cancelSvc := &domain.CancellationService{Refunder: refunder}
+
+	placeOrder := &usecase.PlaceOrder{Orders: orders}
+	markPaid := &usecase.MarkPaid{Orders: orders}
+	shipOrder := &usecase.ShipOrder{Orders: orders, Publisher: publisher}
+	cancelOrder := &usecase.CancelOrder{
+		Orders: orders, Cancellation: cancelSvc, Publisher: publisher,
+	}
+
+	handler := &adapterhttp.OrderHandler{
+		PlaceOrder:  placeOrder,
+		MarkPaid:    markPaid,
+		ShipOrder:   shipOrder,
+		CancelOrder: cancelOrder,
+	}
+
+	mux := adapterhttp.NewRouter(handler)
+
+	log.Println("listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+Cada flecha de dependencia aquí apunta en la dirección que describieron los últimos tres capítulos: `main.go` construye adaptadores concretos (`postgres.OrderRepository`, `webhook.Publisher`) y los entrega a los casos de uso como valores de interfaz. Nada aguas abajo de esta función construye jamás sus propias dependencias: todas llegan a través de un constructor o de un literal de struct, que es toda la respuesta de Go a la inyección de dependencias.
+
+<DeepDive title="Por qué no hay contenedor de DI aquí">Un código base de este tamaño tiene cuatro casos de uso (`PlaceOrder`, `MarkPaid`, `ShipOrder`, `CancelOrder`) y cuatro adaptadores (`http`, `postgres`, `paymentgateway`, `webhook`): lo bastante pequeño como para que cablearlos a mano en `main.go` sea una única función legible y no una carga de mantenimiento. Recurre a `google/wire` (mencionado en el capítulo 6.15) cuando el cableado crezca más de lo que cabe cómodamente en una pantalla, o cuando los mismos adaptadores deban ensamblarse de varias maneras (un binario de pruebas, un binario worker, el binario de la API) y copiar y pegar el código de cableado entre ellos empiece a doler.</DeepDive>
+
+---
+
+## Rastrear una petición: enviar un pedido
+
+Sigue `PUT /orders/{id}/ship` desde la red hasta Postgres y de vuelta. Es la misma regla `Ship` de los capítulos 6.39–6.41, ahora ejecutándose de verdad.
+
+**1. El adaptador HTTP recibe la petición y llama al caso de uso.**
+
+```go
+// internal/adapter/http/handler.go
+func (h *OrderHandler) Ship(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	if err := h.ShipOrder.Execute(r.Context(), id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+```
+
+**2. El caso de uso carga el agregado, le delega, guarda y publica.**
+
+```go
+// internal/usecase/ship_order.go
+func (uc *ShipOrder) Execute(ctx context.Context, orderID string) error {
+	order, err := uc.Orders.FindByID(ctx, orderID)
+	if err != nil {
+		return err
+	}
+	if err := order.Ship(); err != nil {
+		return err
+	}
+	if err := uc.Orders.Save(ctx, order); err != nil {
+		return err
+	}
+	for _, event := range order.PullEvents() {
+		if err := uc.Publisher.Publish(ctx, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+```
+
+**3. El agregado de dominio hace cumplir la invariante.** Este es el método `Ship` exacto del capítulo 6.41: o cambia el estado `pending`/`paid` a `shipped` y registra un evento `OrderShipped`, o rechaza con `ErrOrderNotPaid` si el pedido nunca se pagó. Ninguna capa por encima de esta contiene esa regla; toda capa superior simplemente reacciona a si tuvo éxito.
+
+**4. El adaptador de repositorio persiste el nuevo estado.**
+
+```go
+// internal/adapter/postgres/order_repository.go
+func (r *OrderRepository) Save(ctx context.Context, o *domain.Order) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE orders SET status = $2 WHERE id = $1`,
+		o.ID(), string(o.Status()))
+	return err
+}
+```
+
+El capítulo 6.36 cubre el pool de conexiones, las sentencias preparadas y los patrones de transacción para `pgx`: este adaptador es una aplicación directa de ese material, sin ninguna técnica de consulta nueva introducida aquí.
+
+El paso 2 anterior llama a `uc.Orders.FindByID` antes de todo esto: el lado de lectura del mismo adaptador, y la pieza que el capítulo 6.41 solo pudo declarar como puerto, ya que reconstruir un `Order` a partir de dos tablas de base de datos exige saltarse por completo las invariantes de `domain.NewOrder`:
+
+```go
+// internal/adapter/postgres/order_repository.go (continued)
+func (r *OrderRepository) FindByID(
+	ctx context.Context, id string,
+) (*domain.Order, error) {
+	var customerID, status string
+	row := r.pool.QueryRow(ctx,
+		`SELECT customer_id, status FROM orders WHERE id = $1`, id)
+	if err := row.Scan(&customerID, &status); err != nil {
+		return nil, err
+	}
+
+	rows, err := r.pool.Query(ctx,
+		`SELECT product_id, quantity, unit_price, currency
+		 FROM order_lines WHERE order_id = $1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var lines []domain.OrderLine
+	for rows.Next() {
+		var productID, currency string
+		var qty int
+		var cents int64
+		err := rows.Scan(&productID, &qty, &cents, &currency)
+		if err != nil {
+			return nil, err
+		}
+		price, err := domain.NewMoney(cents, currency)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, domain.OrderLine{
+			ProductID: productID, Quantity: qty, UnitPrice: price,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return domain.Rehydrate(
+		id, customerID, domain.OrderStatus(status), lines, nil,
+	), nil
+}
+```
+
+La fila de `orders` aporta `customerID` y `status`; las filas de `order_lines` se reensamblan en `domain.Money` mediante `domain.NewMoney(cents, currency)` fila a fila, exactamente la traducción que describe el comentario de esquema de la migración de más arriba. El último argumento de `Rehydrate` es `nil` en lugar de una lista de eventos a propósito: un caso de uso siempre llama a `order.PullEvents()` y publica el resultado inmediatamente después de un `Save` exitoso (paso 2 anterior), así que para cuando cualquier `FindByID` posterior recarga esa misma fila, sus eventos pendientes ya se han drenado y publicado: nunca queda ninguno por restaurar.
+
+**5. El adaptador webhook convierte el evento de dominio en una llamada saliente**, usando los patrones de reintento y entrega del capítulo 6.23:
+
+```go
+// internal/adapter/webhook/publisher.go
+func (p *Publisher) Publish(ctx context.Context, e domain.DomainEvent) error {
+	body, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(
+		ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+```
+
+**6. La respuesta vuelve al cliente** como un `200 OK`, o con un estado de error mapeado si `order.Ship()` rechazó. El viaje completo: del handler HTTP al caso de uso, al agregado de dominio, al repositorio, a Postgres, y de vuelta por una publicación webhook: seis saltos, y la regla de negocio vive exactamente en uno de ellos.
+
+Desde fuera, todo ese viaje de ida y vuelta parece una simple llamada HTTP:
+
+```http
+PUT /orders/order-42/ship HTTP/1.1
+Host: api.ordermgmt.example.com
+```
+
+```http
+HTTP/1.1 409 Conflict
+Content-Type: application/json
+
+{"error": "order: not in paid status"}
+```
+
+Todo lo que este capítulo rastreó a través de seis saltos es invisible desde aquí: el cliente solo ve un código de estado y un cuerpo JSON, exactamente como debería.
+
+### El otro camino común: crear un pedido
+
+`POST /orders` sigue la misma forma con una diferencia que vale la pena señalar: `PlaceOrder` llama a `domain.NewOrder` seguido de un `order.AddLine` por cada elemento del cuerpo de la petición, de modo que la misma invariante del capítulo 6.41 (ninguna línea de pedido una vez que un pedido sale de `pending`) se hace cumplir también durante la creación, y no solo en las transiciones posteriores. El `NextID` del repositorio (declarado en `domain.OrderRepository` en el capítulo 6.41) genera el identificador antes del primer `Save`, manteniendo la generación de IDs como una preocupación de persistencia en lugar de algo que el agregado inventa para sí mismo.
+
+### Migraciones
+
+`migrations/0001_create_orders.sql` define la tabla que el adaptador de Postgres lee y escribe: las herramientas de gestión de esquema son una preocupación de despliegue, así que basta con un archivo SQL plano y numerado (aplicado con la herramienta de migración que elijas):
+
+```sql
+CREATE TABLE orders (
+    id          TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending'
+);
+
+CREATE TABLE order_lines (
+    order_id    TEXT NOT NULL REFERENCES orders(id),
+    product_id  TEXT NOT NULL,
+    quantity    INT NOT NULL,
+    unit_price  BIGINT NOT NULL,
+    currency    TEXT NOT NULL
+);
+```
+
+Observa que la forma refleja el modelo de dominio del capítulo 6.41 (`Order` y sus `OrderLine`s) pero no es idéntica a él: aquí `unit_price` es un `BIGINT` plano de céntimos, reensamblado en un objeto de valor `domain.Money` solo dentro del adaptador de Postgres. Al esquema de la base de datos se le permite parecer una base de datos; solo el adaptador necesita saber cómo traducirlo.
+
+<Axiom>Integrar no es «¿compila?», sino «¿la única regla que importa sigue haciéndose cumplir sin importar por cuál de las seis capas esté pasando una petición?».</Axiom>
+
+---
+
+## Contenedores y despliegue, en breve
+
+El capítulo 6.38 cubre por completo cómo escribir un `Dockerfile` de calidad de producción para un servicio Go (builds multi-stage, imágenes base mínimas, usuarios no root); este proyecto usa exactamente ese patrón sin cambios. Para el desarrollo diario, un `docker-compose.yml` que ejecute solo Postgres (no el servicio Go en sí) junto a `go run ./cmd/api` en el host ofrece el ciclo editar-ejecutar más rápido, ya que reconstruir una imagen de contenedor en cada cambio rara vez vale la pena antes de un despliegue; reserva el build multi-stage completo para CI y el artefacto desplegado:
+
+```dockerfile
+# Dockerfile
+FROM golang:1.23 AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/api ./cmd/api
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/api /api
+ENTRYPOINT ["/api"]
+```
+
+El capítulo 6.43 cubre por completo el despliegue de un contenedor como este en Google Cloud (Cloud Run, GKE o Compute Engine, con sus ventajas y desventajas); nada de este servicio en particular cambia esa guía: es un contenedor sin estado que lee `DATABASE_URL` y `WEBHOOK_ENDPOINT` del entorno, que es exactamente la forma que esperan esos destinos de despliegue.
+
+<Warning title="No dejes que las preocupaciones de despliegue se filtren de vuelta a internal/">Es tentador leer una variable de entorno específica de Cloud Run, o ramificar según `os.Getenv("K_SERVICE")`, en algún lugar dentro de `internal/adapter` o, peor, `internal/domain`. Mantén la detección de plataforma y el parseo de configuración enteramente dentro de `cmd/api/main.go` e `internal/platform`: en el momento en que el nombre de un destino de despliegue aparece dentro de `internal/domain`, la regla de dependencias hacia dentro del capítulo 6.39 ha sido violada por el anillo más nuevo y menos obvio de todos: la propia plataforma de despliegue.</Warning>
+
+---
+
+## Preguntas frecuentes
+
+**¿Por qué `main.go` construye `postgres.NewOrderRepository` y `webhook.NewPublisher` directamente en lugar de pasar por algún tipo de contenedor?**
+Porque con cuatro casos de uso y cuatro adaptadores, una única función legible es la forma más barata posible de cablear dependencias, y añadir aquí un contenedor de DI sería resolver un problema que este proyecto todavía no tiene. El análisis anterior es explícito sobre cuándo cambia eso: recurre a algo como `google/wire` cuando el cableado no quepa en una pantalla, o cuando los mismos adaptadores deban ensamblarse de varias maneras: un binario de pruebas, un binario worker y el binario de la API compartiendo todos el mismo `postgres.OrderRepository`, por ejemplo.
+
+**En el rastreo de envío de pedido, ¿cuál de los seis saltos contiene realmente la regla de negocio?**
+Exactamente uno: el paso 3, dentro de `order.Ship()` mismo. Todos los demás saltos (el handler HTTP, el caso de uso, el adaptador de Postgres, el publicador webhook) solo reaccionan a si esa llamada tuvo éxito o devolvió `ErrOrderNotPaid`. Ese es todo el beneficio que este capítulo rastrea: una petición puede pasar por seis capas de traducción sin que la regla se duplique jamás ni pueda saltarse desde ninguna de ellas.
+
+**La tabla `orders` guarda `unit_price` como un `BIGINT` plano, pero el dominio usa un objeto de valor `Money`: ¿es eso un bug de desajuste?**
+No, es intencional, y el capítulo lo señala directamente: al esquema de la base de datos se le permite parecer una base de datos, guardando céntimos como entero, mientras que solo el adaptador de Postgres sabe cómo reensamblar ese entero y una columna de moneda en un valor `domain.Money`. Confinar esa traducción a un solo adaptador es lo que permite que el esquema evolucione (un índice, una columna nueva) sin tocar jamás `domain.Money` mismo.
+
+**¿Por qué el capítulo advierte contra comprobar `os.Getenv("K_SERVICE")` dentro de `internal/adapter` o `internal/domain`?**
+Porque esa única línea reintroduciría en silencio exactamente la violación a la que el capítulo 6.39 dedicó toda su introducción: una capa interna importando conocimiento sobre una externa, solo que esta vez con el nombre de una plataforma cloud en lugar de un driver de base de datos. La detección de plataforma y el parseo del entorno pertenecen enteramente a `cmd/api/main.go` e `internal/platform`: en el momento en que el nombre de un destino de despliegue se filtra a `internal/domain`, la flecha de dependencia ha vuelto a apuntar en la dirección equivocada.
+
+**¿Por qué `FindByID` pasa `nil` como argumento de eventos a `domain.Rehydrate` en lugar de cargar los eventos que se registraron por última vez?**
+Porque no hay nada que cargar: un caso de uso siempre llama a `order.PullEvents()` y entrega cada evento al publicador inmediatamente después de un `Save` exitoso, así que cuando una llamada posterior a `FindByID` recarga esa misma fila, sus eventos ya se han drenado y publicado. Pasar `nil` no es un atajo que descarta datos; refleja que los eventos de dominio pendientes están pensados para ser transitorios, publicados una vez y olvidados, no una columna duradera que esta consulta necesite traer.
+
+**¿Por qué existe `paymentgateway.StubRefunder` en lugar de simplemente cablear un cliente real de Stripe o Adyen en `main.go`?**
+Porque este proyecto nunca pretendió procesar reembolsos reales, y fingir lo contrario cableando un cliente de pasarela real a medio terminar sería peor que ser explícito sobre el hueco. `StubRefunder` satisface `domain.Refunder` por completo (en tiempo de compilación, `CancellationService.CancelShippedOrder` no puede notar la diferencia) y a la vez deja obvio para cualquiera que lea `main.go` que cambiar a un procesador real sigue siendo una tarea pendiente, no un problema ya resuelto que en silencio lleva el nombre de `postgres`.
+
+**Este capítulo menciona que faltan auth, limitación de tasa y reintentos de webhook reales: ¿por qué entregar algo tan incompleto?**
+Porque el objetivo del arco de cuatro capítulos nunca fue entregar un servicio listo para producción, sino demostrar que las costuras funcionan: un caso de uso nuevo, un adaptador nuevo o una capa de middleware nueva deberían tener cada uno un lugar obvio donde encajar. La lista «Qué construir después» de abajo es en realidad una prueba de esa afirmación: el middleware de auth del capítulo 6.10 envuelve el router sin cambios en los handlers, y el limitador de tasa del capítulo 6.11 encaja de la misma manera, lo cual solo es posible porque las preocupaciones HTTP se quedaron en el adaptador y nunca se filtraron al dominio.
+
+---
+
+## Qué construir después
+
+Este proyecto es un esqueleto pensado para extenderse, no un juguete terminado. Algunos pasos siguientes concretos, cada uno señalando a un capítulo que ya está en este libro:
+
+- **Entrega real de webhooks.** El `webhook.Publisher` de arriba dispara una sola vez, sin lógica de reintento. El capítulo 6.23 cubre la firma de payloads, el reintento con backoff y dar a los suscriptores un endpoint de replay: aplica las tres cosas a `OrderShipped` y `OrderCancelled` antes de que esto se acerque al tráfico de producción.
+- **Autenticación en cada endpoint.** Nada en el adaptador HTTP de este capítulo comprueba quién llama. El capítulo 6.10 cubre la autenticación basada en tokens de extremo a extremo; envuelve el mux de `adapterhttp.NewRouter` en ese middleware antes de exponer nada de esto públicamente.
+- **Limitación de tasa por cliente.** Un endpoint `POST /orders` sin limitación es un blanco fácil para el abuso. El middleware de token bucket del capítulo 6.11 encaja alrededor del mismo router sin cambios en las capas de handler o de casos de uso: una demostración directa de por qué mantener las preocupaciones HTTP en el adaptador, y no en el dominio, rinde frutos en el momento en que necesitas añadir una.
+- **Más casos de uso sobre el mismo agregado.** `Order`, en el capítulo 6.41, ya tiene espacio para envíos parciales, descuentos o un caso de uso `PlaceOrder` que valide la disponibilidad de productos contra un servicio de inventario: cada uno es un caso de uso nuevo y posiblemente un servicio de dominio nuevo, nunca un cambio en cómo `Order` protege sus propias invariantes.
+- **Un modelo de lectura para reporting.** El diseño actual optimiza la protección de las escrituras. Un dashboard que muestre pedidos por día no necesita pasar por el agregado en absoluto: una ruta de lectura separada y desnormalizada (una vista SQL simple, o una proyección materializada construida a partir de los eventos de dominio que ya se publican) evita que las consultas de reporting presionen el esquema del lado de escritura.
+
+Cada una de estas extensiones encaja en una costura que este capítulo ya construyó: un middleware nuevo alrededor del router, un adaptador nuevo que implementa un puerto existente, o un caso de uso nuevo que llama al mismo agregado. Esa es la prueba real de si los capítulos 6.39 a 6.42 hicieron su trabajo: no que la versión inicial funcione, sino que las peticiones de funcionalidades de los próximos seis meses tengan un lugar obvio adonde ir.
+
+---
+
+## Puntos clave
+
+- `main.go` es el único archivo autorizado a importar todas las capas: su único trabajo es construir adaptadores concretos y entregarlos a los casos de uso como interfaces, sin lógica de negocio propia.
+- Rastrear una sola petición (handler HTTP, caso de uso, agregado de dominio, repositorio, Postgres y de vuelta) muestra la arquitectura pagando por sí misma: la regla de negocio vive en exactamente un lugar, sin importar qué salto inspecciones.
+- Los adaptadores para Postgres, Docker y despliegue en la nube son aplicaciones directas de los capítulos 6.36, 6.38 y 6.43: el único material nuevo de este capítulo es el cableado entre ellos, no las tecnologías en sí.
+- Mantén el conocimiento de la plataforma de despliegue confinado a `main.go` y a un paquete delgado de plataforma/configuración: dejarlo filtrarse a `internal/domain` repite exactamente el error contra el que advirtió el capítulo 6.39, solo que con una tecnología más nueva.
+- Este proyecto está incompleto a propósito: auth, limitación de tasa, entrega real de webhooks y un modelo de lectura son las siguientes adiciones naturales, y cada una tiene una costura ya construida.
+- `postgres.OrderRepository.FindByID` completa el adaptador de persistencia llamando a `domain.Rehydrate` con eventos `nil`, ya que los eventos pendientes siempre se drenan y publican antes de un guardado, nunca se conservan entre recargas.
+- `paymentgateway.StubRefunder` es un adaptador deliberado de doble de prueba, no una integración de pagos real: satisface `domain.Refunder` para que el resto del sistema pueda cablearse y ejecutarse de extremo a extremo antes de que exista una pasarela real.
