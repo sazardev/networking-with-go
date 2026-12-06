@@ -6,8 +6,14 @@
 
 importScripts('sw-precache.js');
 
-var CACHE = 'nwg-v4';
+// BUILD_ID is written into sw-precache.js by buildreader, so every deploy
+// gets a fresh cache and activate() deletes the previous one.
+var CACHE = 'nwg-' + (self.BUILD_ID || 'v4');
+// Third-party assets (Prism, Mermaid) live in their own cache: they are
+// immutable per CDN version and should survive a rebuild of the book.
+var CDN_CACHE = 'nwg-cdn-v1';
 var CORE = (typeof PRECACHE_URLS !== 'undefined') ? PRECACHE_URLS : [];
+var NAV_TIMEOUT_MS = 3500;
 
 self.addEventListener('install', function (e) {
   e.waitUntil(
@@ -22,11 +28,16 @@ self.addEventListener('install', function (e) {
   );
 });
 
+// The reader sends this when the user clicks "Refresh" in the update banner.
+self.addEventListener('message', function (e) {
+  if (e.data === 'SKIP_WAITING') self.skipWaiting();
+});
+
 self.addEventListener('activate', function (e) {
   e.waitUntil(
     caches.keys().then(function (keys) {
       return Promise.all(keys.map(function (key) {
-        if (key !== CACHE) return caches.delete(key);
+        if (key !== CACHE && key !== CDN_CACHE) return caches.delete(key);
       }));
     }).then(function () {
       return self.clients.claim();
@@ -38,43 +49,64 @@ self.addEventListener('fetch', function (e) {
   if (e.request.method !== 'GET') return;
 
   var url = new URL(e.request.url);
-  if (url.origin !== self.location.origin) return;
+
+  if (url.origin !== self.location.origin) {
+    if (url.hostname === 'cdn.jsdelivr.net') {
+      e.respondWith(staleWhileRevalidate(e.request, CDN_CACHE));
+    }
+    return;
+  }
 
   // Navigations are network-first: a deploy must be visible on the next page
   // load, not one reload later. The cache is the offline fallback.
   if (e.request.mode === 'navigate') {
-    e.respondWith(
-      fetch(e.request).then(function (res) {
-        if (res && res.status === 200 && res.type === 'basic') {
-          var clone = res.clone();
-          caches.open(CACHE).then(function (cache) { cache.put(e.request, clone); });
-        }
-        return res;
-      }).catch(function () {
-        return caches.match(e.request).then(function (cached) {
-          return cached || caches.match('read/index.html');
-        });
-      })
-    );
+    e.respondWith(networkFirst(e.request));
     return;
   }
 
-  // Everything else is cache-first with a background refresh. reader.css and
-  // reader.js carry a content hash in the query string (see buildreader), so
-  // a changed asset always misses the cache instead of serving an old build.
-  e.respondWith(
-    caches.match(e.request).then(function (cached) {
-      var fetchPromise = fetch(e.request).then(function (res) {
-        if (res && res.status === 200 && res.type === 'basic') {
-          var clone = res.clone();
-          caches.open(CACHE).then(function (cache) { cache.put(e.request, clone); });
+  e.respondWith(staleWhileRevalidate(e.request, CACHE));
+});
+
+// networkFirst answers from the network when it is quick, and falls back to
+// the cache after a few seconds instead of leaving the reader on a blank page
+// on a flaky connection. The cache is refreshed in the background either way.
+function networkFirst(request) {
+  var network = fetch(request).then(function (res) {
+    if (res && res.status === 200 && res.type === 'basic') {
+      var clone = res.clone();
+      caches.open(CACHE).then(function (cache) { cache.put(request, clone); });
+    }
+    return res;
+  });
+  var timeout = new Promise(function (resolve) {
+    setTimeout(function () {
+      resolve(caches.match(request).then(function (cached) {
+        return cached || network;
+      }));
+    }, NAV_TIMEOUT_MS);
+  });
+  return Promise.race([network, timeout]).then(function (res) {
+    return res || network;
+  }).catch(function () {
+    return caches.match(request).then(function (cached) {
+      return cached || caches.match('read/index.html');
+    });
+  });
+}
+
+// staleWhileRevalidate serves the cached copy immediately and refreshes it in
+// the background, which is right for static assets and already-read pages.
+function staleWhileRevalidate(request, cacheName) {
+  return caches.open(cacheName).then(function (cache) {
+    return cache.match(request).then(function (cached) {
+      var fetched = fetch(request).then(function (res) {
+        if (res && res.status === 200 &&
+            (res.type === 'basic' || res.type === 'cors')) {
+          cache.put(request, res.clone());
         }
         return res;
-      }).catch(function () {
-        if (cached) return cached;
-        return caches.match('read/index.html');
-      });
-      return cached || fetchPromise;
-    })
-  );
-});
+      }).catch(function () { return cached; });
+      return cached || fetched;
+    });
+  });
+}

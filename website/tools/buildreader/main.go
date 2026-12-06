@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -187,25 +188,53 @@ type searchEntry struct {
 // look like it never happened.
 var readerAssetStamp string
 
+// buildID fingerprints everything this build deploys: the reader's own CSS/JS
+// plus every chapter. It versions the service-worker cache and is exposed to
+// the page so the reader can detect that a newer build exists.
+var buildID string
+
 func main() {
 	log.SetFlags(0)
 	readerAssetStamp = computeReaderAssetStamp()
+	buildID = computeBuildID(readerAssetStamp)
 
 	outDir := "website/read"
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		log.Fatalf("create %s: %v", outDir, err)
 	}
 
+	// Compose every part concurrently: each one starts its own pretty-pdf
+	// server on a free port, so they do not contend for a single process.
+	// Results are kept by index so the rest of the pipeline stays
+	// deterministic and the theme is taken from the first part, as before.
+	composed := make([]struct {
+		raw string
+		err error
+	}, len(parts))
+	var wg sync.WaitGroup
+	for i, p := range parts {
+		wg.Add(1)
+		go func(i int, p part) {
+			defer wg.Done()
+			log.Printf("composing %s ...", p.Dir)
+			raw, err := composePartHTML(p.Dir)
+			composed[i] = struct {
+				raw string
+				err error
+			}{raw, err}
+		}(i, p)
+	}
+	wg.Wait()
+
 	var results []partResult
 	var search []searchEntry
 	var theme string
 
-	for _, p := range parts {
-		log.Printf("composing %s ...", p.Dir)
-		raw, err := composePartHTML(p.Dir)
-		if err != nil {
+	for i, p := range parts {
+		if err := composed[i].err; err != nil {
 			log.Fatalf("%s: %v", p.Dir, err)
 		}
+		raw := composed[i].raw
 
 		if theme == "" {
 			if m := styleRe.FindStringSubmatch(raw); m != nil {
@@ -334,11 +363,27 @@ func main() {
 	writePrecache(results)
 	writeLLMS(results)
 	writeLLMSFull(results)
+	writeWhatsNew(results)
 
 	log.Printf("done: %d parts, %d chapters, %d search entries", len(results), totalChapters, len(search))
 }
 
+// composeCacheVersion must be bumped whenever the way pretty-pdf renders a
+// part changes, so old cached HTML is never reused across a renderer upgrade.
+const composeCacheVersion = "1"
+
 func composePartHTML(sourceDir string) (string, error) {
+	cacheKey, err := hashDir(sourceDir)
+	if err != nil {
+		return "", err
+	}
+	cachePath := filepath.Join(".cache", "buildreader",
+		composeCacheVersion+"-"+cacheKey+".html")
+	if data, err := os.ReadFile(cachePath); err == nil {
+		log.Printf("  cache hit %s", sourceDir)
+		return string(data), nil
+	}
+
 	port, err := freePort()
 	if err != nil {
 		return "", fmt.Errorf("find free port: %w", err)
@@ -370,7 +415,42 @@ func composePartHTML(sourceDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read response body: %w", err)
 	}
+
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
+		if err := os.WriteFile(cachePath, body, 0o644); err != nil {
+			log.Printf("cache write %s: %v", cachePath, err)
+		}
+	}
 	return string(body), nil
+}
+
+// hashDir fingerprints every .mdx file in dir, path and content included, so
+// any edit invalidates that part's cached composition.
+func hashDir(dir string) (string, error) {
+	h := sha256.New()
+	var files []string
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".mdx") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(files)
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(path))
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
 func freePort() (int, error) {
@@ -553,6 +633,9 @@ func buildSidebar(results []partResult, ctx linkCtx, topicsHref string) string {
 }
 
 func writeFile(path, content string) {
+	if old, err := os.ReadFile(path); err == nil && string(old) == content {
+		return
+	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		log.Fatalf("write %s: %v", path, err)
 	}
@@ -778,23 +861,9 @@ func pageHead(m pageMeta, ctx linkCtx, theme string) string {
 
 	b.WriteString("<style>\n" + theme + "\n</style>\n")
 	fmt.Fprintf(&b, `<link rel="stylesheet" href="%sreader.css?v=%s">`+"\n", ctx.toRead, readerAssetStamp)
-	b.WriteString(`<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>` + "\n")
-	b.WriteString(`<script>mermaid.initialize({startOnLoad:false});addEventListener('DOMContentLoaded',function(){document.querySelectorAll('code.language-mermaid').forEach(function(c){var p=c.closest('pre');p.className='mermaid';p.textContent=c.textContent});mermaid.run()})</script>` + "\n")
-	// Syntax highlighting for the book's code blocks. The autoloader fetches
-	// the grammar for whatever language-* class a block has (go, bash, json,
-	// sql, ...) on demand. Runs on DOMContentLoaded, i.e. after the mermaid
-	// blocks above have been converted, so the two never fight.
-	b.WriteString(`<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/prism.min.js"></script>` + "\n")
-	// Load the Go grammar eagerly so the extension below can enrich it before
-	// highlighting (the autoloader would otherwise fetch it asynchronously).
-	b.WriteString(`<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-go.min.js"></script>` + "\n")
-	// Richer Go tokens for a more visible grayscale: exported identifiers
-	// (types, struct fields, exported funcs/consts) become class-name, map /
-	// literal keys become property, and the package name gets its own token.
-	b.WriteString(`<script>if(window.Prism&&Prism.languages.go){var g=Prism.languages.go;g.exported={pattern:/\b[A-Z][\w]*\b/,alias:'class-name'};g.mapKey={pattern:/\b[a-zA-Z_][\w]*(?=\s*:)/,alias:'property'};Prism.languages.insertBefore(g,'keyword',{packageStmt:{pattern:/\bpackage\s+[a-z_][\w]*/,inside:{keyword:/\bpackage\b/,'class-name':/\b[a-z_][\w]*$/}}})}</script>` + "\n")
-	b.WriteString(`<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>` + "\n")
-	b.WriteString(`<script>if(window.Prism){Prism.plugins.autoloader.languages_path='https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/';document.addEventListener('DOMContentLoaded',function(){Prism.highlightAll()})}</script>` + "\n")
-	fmt.Fprintf(&b, `<script>if('serviceWorker' in navigator){addEventListener('load',function(){navigator.serviceWorker.register('%ssw.js').catch(function(e){console.warn('SW registration failed',e)})})}</script>`+"\n", ctx.toSite)
+	// Mermaid, Prism and service-worker registration are loaded on demand by
+	// reader.js: pages without diagrams or code never fetch those scripts,
+	// and registering the worker there lets it carry this build's id.
 	b.WriteString("</head>\n")
 	return b.String()
 }
@@ -937,6 +1006,31 @@ func shareBarHTML(canonical, title string) string {
 `, t, u)
 }
 
+// githubActionsHTML renders the per-chapter GitHub discussion block. The
+// hrefs for the comment and rating links are filled by reader.js from the
+// data attributes, so the prefilled issue text lives in one place.
+func githubActionsHTML(chapterTitle, canonical string) string {
+	return fmt.Sprintf(`<section class="gh-actions" id="gh-actions" data-title="%s" data-url="%s">
+  <div class="gh-head">
+    <span class="gh-title">Discuss this chapter</span>
+    <a class="gh-link" href="https://github.com/sazardev/networking-with-go" target="_blank" rel="noopener">Star the book <span class="gh-stars" id="gh-stars"></span></a>
+  </div>
+  <div class="gh-row">
+    <a class="gh-btn" id="gh-comment" href="https://github.com/sazardev/networking-with-go/issues/new" target="_blank" rel="noopener">Comment on GitHub</a>
+    <div class="gh-rate" role="group" aria-label="Rate this chapter">
+      <span class="gh-rate-label">Rate</span>
+      <button type="button" data-rate="1" aria-label="Rate 1 of 5">1</button>
+      <button type="button" data-rate="2" aria-label="Rate 2 of 5">2</button>
+      <button type="button" data-rate="3" aria-label="Rate 3 of 5">3</button>
+      <button type="button" data-rate="4" aria-label="Rate 4 of 5">4</button>
+      <button type="button" data-rate="5" aria-label="Rate 5 of 5">5</button>
+    </div>
+  </div>
+  <div class="gh-issues" id="gh-issues" hidden></div>
+</section>
+`, html.EscapeString(chapterTitle), html.EscapeString(canonical))
+}
+
 func chapterNavHTML(ctx linkCtx, prev, next *flatRef) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="chapter-nav">`)
@@ -961,9 +1055,9 @@ func paletteMarkup(ctx linkCtx) string {
     <div id="palette-results"></div>
   </div>
 </div>
-<script>window.READER_BASE = "%s";</script>
+<script>window.READER_BASE = "%s"; window.READER_BUILD = "%s";</script>
 <script src="%sreader.js?v=%s"></script>
-`, ctx.toRead, ctx.toRead, readerAssetStamp)
+`, ctx.toRead, buildID, ctx.toRead, readerAssetStamp)
 }
 
 func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos int, sidebar, theme string) string {
@@ -993,6 +1087,7 @@ func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos i
 	b.WriteString(ch.BodyHTML)
 	b.WriteString(`<div class="read-sentinel" aria-hidden="true"></div>` + "\n")
 	b.WriteString("\n" + chapterNavHTML(ctxDepth1, prev, next) + "\n")
+	b.WriteString(githubActionsHTML(ch.Title, canonical))
 	b.WriteString(siteFooter(ctxDepth1))
 	b.WriteString("</main>\n</div>\n")
 	b.WriteString(paletteMarkup(ctxDepth1))
@@ -1241,6 +1336,90 @@ func writeLLMSFull(results []partResult) {
 	log.Printf("llms-full.txt: %d chapters, full text", chapterCount)
 }
 
+type whatsNewChapter struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+type whatsNewEntry struct {
+	Hash     string            `json:"hash"`
+	Date     string            `json:"date"`
+	Subject  string            `json:"subject"`
+	Chapters []whatsNewChapter `json:"chapters"`
+}
+
+// writeWhatsNew turns recent commits touching docs/ into a small JSON feed the
+// reader's "new version" banner can show: what changed, when, and which
+// chapters it affected.
+func writeWhatsNew(results []partResult) {
+	refs := map[string]whatsNewChapter{}
+	for _, r := range results {
+		for _, ch := range r.chapters {
+			refs[ch.Source] = whatsNewChapter{
+				Title: ch.Title,
+				URL:   "read/" + r.meta.Slug + "/" + ch.Slug + ".html",
+			}
+		}
+	}
+
+	cmd := exec.Command("git", "log", "-n", "80",
+		"--format=%x00%h%x00%cI%x00%s", "--name-only", "--", "docs")
+	raw, err := cmd.Output()
+	if err != nil {
+		log.Printf("whats-new: git history unavailable (%v); skipping", err)
+		return
+	}
+
+	var entries []whatsNewEntry
+	fields := strings.Split(string(raw), "\x00")
+	for i := 0; i+3 < len(fields); i += 4 {
+		hash := strings.TrimSpace(fields[i+1])
+		date := strings.TrimSpace(fields[i+2])
+		lines := strings.Split(strings.TrimSpace(fields[i+3]), "\n")
+		if len(lines) == 0 {
+			continue
+		}
+		subject := strings.TrimSpace(lines[0])
+
+		seen := map[string]bool{}
+		var chapters []whatsNewChapter
+		for _, line := range lines[1:] {
+			line = strings.TrimSpace(line)
+			if line == "" || seen[line] {
+				continue
+			}
+			seen[line] = true
+			if ref, ok := refs[line]; ok {
+				chapters = append(chapters, ref)
+			}
+		}
+		if len(chapters) == 0 {
+			continue
+		}
+		sort.Slice(chapters, func(a, b int) bool {
+			return chapters[a].Title < chapters[b].Title
+		})
+		entries = append(entries, whatsNewEntry{
+			Hash: hash, Date: date, Subject: subject, Chapters: chapters,
+		})
+		if len(entries) == 20 {
+			break
+		}
+	}
+
+	doc := map[string]any{
+		"build":     buildID,
+		"generated": time.Now().UTC().Format(time.RFC3339),
+		"entries":   entries,
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal whats-new: %v", err)
+	}
+	writeFile("website/whats-new.json", string(data)+"\n")
+	log.Printf("whats-new: %d recent changes", len(entries))
+}
+
 // topicChapters matches a topic's keywords against chapter titles so the
 // "browse by topic" page stays auto-generated. Returns the flat chapter refs.
 type topicRef struct {
@@ -1447,10 +1626,46 @@ func computeReaderAssetStamp() string {
 	return hex.EncodeToString(h.Sum(nil))[:10]
 }
 
+// computeBuildID combines the reader asset stamp with a hash of every chapter
+// (and the PDF config), so any deployed change produces a new id. The service
+// worker uses it to version its cache and the reader uses it to notice that a
+// newer build exists while a page is open.
+func computeBuildID(assetStamp string) string {
+	h := sha256.New()
+	h.Write([]byte(assetStamp))
+	var files []string
+	err := filepath.Walk("docs", func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".mdx") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatalf("hash docs: %v", err)
+	}
+	sort.Strings(files)
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatalf("hash %s: %v", path, err)
+		}
+		h.Write([]byte(path))
+		h.Write(data)
+	}
+	if data, err := os.ReadFile("go-pretty-pdf.yml"); err == nil {
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
 func writePrecache(results []partResult) {
 	paths := []string{
 		"index.html",
 		"resources.html",
+		"whats-new.json",
 		"read/index.html",
 		"read/reader.css?v=" + readerAssetStamp,
 		"read/reader.js?v=" + readerAssetStamp,
@@ -1473,6 +1688,7 @@ func writePrecache(results []partResult) {
 
 	var b strings.Builder
 	b.WriteString("// Generated by website/tools/buildreader — do not edit by hand.\n")
+	fmt.Fprintf(&b, "self.BUILD_ID = %q;\n", buildID)
 	b.WriteString("self.PRECACHE_URLS = [\n")
 	for _, p := range paths {
 		fmt.Fprintf(&b, "  %q,\n", p)

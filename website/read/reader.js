@@ -925,6 +925,288 @@
   update();
 })();
 
+/* On-demand CDN assets: Mermaid only on pages with diagrams, Prism only on
+   pages with code. Most chapters therefore ship far less JavaScript than when
+   every page loaded both libraries up front. */
+(function () {
+  var CDN = 'https://cdn.jsdelivr.net/npm/';
+
+  function load(src, done) {
+    var s = document.createElement('script');
+    s.src = src;
+    s.onload = done;
+    s.onerror = function () { console.warn('Failed to load', src); };
+    document.head.appendChild(s);
+  }
+
+  function loadMermaid() {
+    load(CDN + 'mermaid@11/dist/mermaid.min.js', function () {
+      mermaid.initialize({ startOnLoad: false });
+      document.querySelectorAll('code.language-mermaid').forEach(function (c) {
+        var p = c.closest('pre');
+        p.className = 'mermaid';
+        p.textContent = c.textContent;
+      });
+      mermaid.run();
+    });
+  }
+
+  function loadPrism() {
+    load(CDN + 'prismjs@1.29.0/prism.min.js', function () {
+      load(CDN + 'prismjs@1.29.0/components/prism-go.min.js', function () {
+        // Richer Go tokens for a more visible grayscale: exported
+        // identifiers become class-name, map/literal keys property, and the
+        // package name gets its own token.
+        if (window.Prism && Prism.languages.go) {
+          var g = Prism.languages.go;
+          g.exported = { pattern: /\b[A-Z][\w]*\b/, alias: 'class-name' };
+          g.mapKey = { pattern: /\b[a-zA-Z_][\w]*(?=\s*:)/, alias: 'property' };
+          Prism.languages.insertBefore(g, 'keyword', {
+            packageStmt: {
+              pattern: /\bpackage\s+[a-z_][\w]*/,
+              inside: { keyword: /\bpackage\b/, 'class-name': /\b[a-z_][\w]*$/ }
+            }
+          });
+        }
+        load(CDN + 'prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js', function () {
+          if (window.Prism && Prism.plugins.autoloader) {
+            Prism.plugins.autoloader.languages_path = CDN + 'prismjs@1.29.0/components/';
+          }
+          Prism.highlightAll();
+        });
+      });
+    });
+  }
+
+  if (document.querySelector('code.language-mermaid')) loadMermaid();
+  if (document.querySelector('pre code[class*="language-"]:not(.language-mermaid)')) loadPrism();
+})();
+
+/* Service worker: register with this build's id, watch for a newer build, and
+   offer a refresh plus a "what's new" list generated from recent commits. */
+(function () {
+  if (!('serviceWorker' in navigator)) return;
+  var build = window.READER_BUILD || 'dev';
+  var base = window.READER_BASE || '';
+  var root = base + '../';
+  var refreshing = false;
+
+  function escapeHTML(s) {
+    var d = document.createElement('div');
+    d.textContent = s || '';
+    return d.innerHTML;
+  }
+
+  function loadWhatsNew(panel) {
+    if (panel.getAttribute('data-loaded')) return;
+    fetch(root + 'whats-new.json')
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var entries = (data.entries || []).slice(0, 6);
+        if (!entries.length) {
+          panel.textContent = 'No recent changes recorded.';
+          return;
+        }
+        panel.innerHTML = entries.map(function (e) {
+          var date = (e.date || '').slice(0, 10);
+          var chapters = (e.chapters || []).map(function (c) {
+            return '<a href="' + root + c.url + '">' + escapeHTML(c.title) + '</a>';
+          }).join(', ');
+          return '<div class="ub-entry">' +
+            '<div class="ub-entry-head"><span class="ub-date">' + date + '</span>' +
+            '<span class="ub-subject">' + escapeHTML(e.subject) + '</span></div>' +
+            '<div class="ub-chapters">' + chapters + '</div></div>';
+        }).join('');
+        panel.setAttribute('data-loaded', '1');
+      })
+      .catch(function () { panel.textContent = 'Could not load the change list.'; });
+  }
+
+  function showUpdate(reg) {
+    if (document.getElementById('update-banner')) return;
+    var el = document.createElement('div');
+    el.id = 'update-banner';
+    el.className = 'update-banner';
+    el.setAttribute('role', 'status');
+    el.innerHTML =
+      '<div class="ub-main"><strong>A new version of the book is available.</strong>' +
+      '<div class="ub-actions">' +
+      '<button type="button" class="ub-whats">What&rsquo;s new</button>' +
+      '<button type="button" class="ub-refresh">Refresh</button>' +
+      '<button type="button" class="ub-close" aria-label="Dismiss">&times;</button>' +
+      '</div></div><div class="ub-list" hidden></div>';
+    document.body.appendChild(el);
+
+    var panel = el.querySelector('.ub-list');
+    el.querySelector('.ub-whats').addEventListener('click', function () {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) loadWhatsNew(panel);
+    });
+    el.querySelector('.ub-close').addEventListener('click', function () {
+      el.remove();
+    });
+    el.querySelector('.ub-refresh').addEventListener('click', function () {
+      refreshing = true;
+      if (reg && reg.waiting) reg.waiting.postMessage('SKIP_WAITING');
+      window.location.reload();
+    });
+  }
+
+  navigator.serviceWorker.addEventListener('controllerchange', function () {
+    if (refreshing) window.location.reload();
+  });
+
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register(root + 'sw.js?v=' + encodeURIComponent(build))
+      .then(function (reg) {
+        function watch(worker) {
+          if (!worker) return;
+          worker.addEventListener('statechange', function () {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              showUpdate(reg);
+            }
+          });
+        }
+        if (reg.installing) watch(reg.installing);
+        reg.addEventListener('updatefound', function () { watch(reg.installing); });
+        if (reg.waiting && navigator.serviceWorker.controller) showUpdate(reg);
+
+        // The registration URL carries this build's id, so a reload after a
+        // deploy installs the new worker. To discover that deploy while the
+        // page is open, poll the (tiny) change feed with a cache-busting
+        // query and compare build ids.
+        function checkVersion() {
+          fetch(root + 'whats-new.json?ts=' + Date.now(), { cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+              if (data && data.build && data.build !== build) showUpdate(reg);
+            })
+            .catch(function () {});
+        }
+        checkVersion();
+        setInterval(checkVersion, 15 * 60 * 1000);
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden) checkVersion();
+        });
+      })
+      .catch(function (e) { console.warn('SW registration failed', e); });
+  });
+})();
+
+/* GitHub-backed discussion: comment and rating links open a prefilled
+   issue, the star count comes from the public API (cached), and existing
+   chapter threads are listed inline. */
+(function () {
+  var box = document.getElementById('gh-actions');
+  if (!box) return;
+  var REPO = 'sazardev/networking-with-go';
+  var repoURL = 'https://github.com/' + REPO;
+  var title = box.getAttribute('data-title') || document.title;
+  var pageURL = box.getAttribute('data-url') || location.href;
+
+  function issueURL(kind, rating) {
+    var issueTitle = kind === 'rating'
+      ? '[Rating ' + rating + '/5] ' + title
+      : '[Chapter] ' + title;
+    var body = 'Chapter: ' + title + '\n' + pageURL + '\n\n';
+    body += kind === 'rating'
+      ? 'My rating: ' + rating + '/5\n\nWhat I thought: '
+      : 'What I thought: ';
+    return repoURL + '/issues/new?title=' + encodeURIComponent(issueTitle) +
+      '&body=' + encodeURIComponent(body);
+  }
+
+  var comment = document.getElementById('gh-comment');
+  if (comment) comment.href = issueURL('chapter');
+
+  box.querySelectorAll('[data-rate]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      window.open(issueURL('rating', btn.getAttribute('data-rate')),
+        '_blank', 'noopener');
+    });
+  });
+
+  // Star count: at most one API call every six hours, cached locally.
+  var stars = document.getElementById('gh-stars');
+  var KEY = 'ghRepoStars';
+  var cachedStars = null;
+  function showStars(n) {
+    if (stars && typeof n === 'number') {
+      stars.textContent = '\u00b7 ' + n.toLocaleString('en-US');
+    }
+  }
+  try {
+    cachedStars = JSON.parse(localStorage.getItem(KEY) || 'null');
+  } catch (e) { cachedStars = null; }
+  if (cachedStars && Date.now() - cachedStars.at < 6 * 60 * 60 * 1000) {
+    showStars(cachedStars.n);
+  } else {
+    fetch('https://api.github.com/repos/' + REPO)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (!data) return;
+        showStars(data.stargazers_count);
+        try {
+          localStorage.setItem(KEY, JSON.stringify({
+            n: data.stargazers_count, at: Date.now()
+          }));
+        } catch (e) {}
+      })
+      .catch(function () {});
+  }
+
+  // Existing threads for this chapter, read-only, cached per session.
+  var list = document.getElementById('gh-issues');
+  if (!list) return;
+  var SKEY = 'ghIssues:' + title;
+  function escapeHTML(s) {
+    var d = document.createElement('div');
+    d.textContent = s;
+    return d.innerHTML;
+  }
+  function render(items) {
+    list.hidden = false;
+    if (!items.length) {
+      list.innerHTML = '<span class="gh-none">No threads yet. Start the first one above.</span>';
+      return;
+    }
+    list.innerHTML = items.slice(0, 3).map(function (it) {
+      return '<div class="gh-issue"><a href="' + it.html_url +
+        '" target="_blank" rel="noopener">#' + it.number + ' ' +
+        escapeHTML(it.title) + '</a><span class="meta">' + it.comments +
+        (it.comments === 1 ? ' comment' : ' comments') + '</span></div>';
+    }).join('');
+  }
+  var saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(SKEY) || 'null');
+  } catch (e) { saved = null; }
+  if (saved && Date.now() - saved.at < 10 * 60 * 1000) {
+    render(saved.items);
+  } else {
+    var clean = title.replace(/"/g, '');
+    var q = encodeURIComponent('repo:' + REPO + ' in:title "' + clean + '"');
+    fetch('https://api.github.com/search/issues?q=' + q)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (!data || !data.items) return;
+        var items = data.items.map(function (it) {
+          return {
+            number: it.number, title: it.title,
+            comments: it.comments, html_url: it.html_url
+          };
+        });
+        render(items);
+        try {
+          sessionStorage.setItem(SKEY, JSON.stringify({
+            at: Date.now(), items: items
+          }));
+        } catch (e) {}
+      })
+      .catch(function () {});
+  }
+})();
+
 /* Newsletter signup (reader index). Endpoint is configured per-site via
    window.SUBSCRIBE_ENDPOINT; until then the form directs to the RSS feed. */
 (function () {
