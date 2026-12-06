@@ -1191,8 +1191,36 @@
       .catch(function () { panel.textContent = 'Could not load the change list.'; });
   }
 
-  function showUpdate(reg) {
-    if (document.getElementById('update-banner')) return;
+  function isDismissed(newBuild) {
+    try {
+      if (newBuild && localStorage.getItem('dismissedBuild') === newBuild) return true;
+      if (sessionStorage.getItem('updateDismissed') === '1') return true;
+    } catch (e) {}
+    return false;
+  }
+  function dismiss(newBuild) {
+    try {
+      if (newBuild) localStorage.setItem('dismissedBuild', newBuild);
+      sessionStorage.setItem('updateDismissed', '1');
+    } catch (e) {}
+  }
+  // A reload that drops the service worker and adds a query string, so the
+  // browser has to hit the network instead of answering from a stale cache.
+  function freshReload() {
+    var u = new URL(location.href);
+    u.searchParams.set('fresh', String(Date.now()));
+    var go = function () { location.replace(u.toString()); };
+    if (navigator.serviceWorker.getRegistration) {
+      navigator.serviceWorker.getRegistration()
+        .then(function (r) { return r ? r.unregister() : null; })
+        .then(go, go);
+    } else {
+      go();
+    }
+  }
+
+  function showUpdate(reg, newBuild) {
+    if (document.getElementById('update-banner') || isDismissed(newBuild)) return;
     var el = document.createElement('div');
     el.id = 'update-banner';
     el.className = 'update-banner';
@@ -1213,17 +1241,19 @@
       if (!panel.hidden) loadWhatsNew(panel);
     });
     el.querySelector('.ub-close').addEventListener('click', function () {
+      dismiss(newBuild);
       el.remove();
     });
     el.querySelector('.ub-refresh').addEventListener('click', function () {
+      dismiss(newBuild);
       refreshing = true;
       if (reg && reg.waiting) reg.waiting.postMessage('SKIP_WAITING');
-      window.location.reload();
+      freshReload();
     });
   }
 
   navigator.serviceWorker.addEventListener('controllerchange', function () {
-    if (refreshing) window.location.reload();
+    if (refreshing) freshReload();
   });
 
   window.addEventListener('load', function () {
@@ -1249,7 +1279,10 @@
           fetch(root + 'whats-new.json?ts=' + Date.now(), { cache: 'no-store' })
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (data) {
-              if (data && data.build && data.build !== build) showUpdate(reg);
+              if (data && data.build && data.build !== build &&
+                  !isDismissed(data.build)) {
+                showUpdate(reg, data.build);
+              }
             })
             .catch(function () {});
         }

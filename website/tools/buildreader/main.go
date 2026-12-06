@@ -693,6 +693,14 @@ func partOGDescription(p part, chapterCount int) string {
 func buildSidebar(results []partResult, ctx linkCtx, topicsHref string, esIDs map[string]bool) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="reader-sidebar" aria-label="Table of contents">`)
+	enHref, esHref := ctx.toRead+"index.html", ctx.AltHref
+	enActive, esActive := " active", ""
+	if ctx.Lang == "es" {
+		enHref, esHref = ctx.AltHref, ctx.toRead+"index.html"
+		enActive, esActive = "", " active"
+	}
+	fmt.Fprintf(&b, `<div class="toc-lang"><a class="lang-switch en%s" href="%s" hreflang="en">English</a><a class="lang-switch es%s" href="%s" hreflang="es">Español</a></div>`,
+		enActive, enHref, esActive, esHref)
 	b.WriteString(`<div class="toc-tools"><input id="toc-filter" type="search" placeholder="Filter chapters..." aria-label="Filter chapters" autocomplete="off"></div>`)
 	b.WriteString(`<div class="toc-progress" id="toc-progress"></div>`)
 	b.WriteString(`<div class="toc-bookmarks" id="toc-bookmarks" hidden></div>`)
@@ -2026,27 +2034,32 @@ func computeReaderAssetStamp() string {
 func computeBuildID(assetStamp string) string {
 	h := sha256.New()
 	h.Write([]byte(assetStamp))
+	// Compute a new id for docs-es/ edits too, so the service worker cache
+	// and the "new version" banner stay honest when only Spanish changes.
 	var files []string
-	err := filepath.Walk("docs", func(path string, info os.FileInfo, err error) error {
+	for _, dir := range []string{"docs", "docs-es"} {
+		files = nil
+		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() && strings.HasSuffix(path, ".mdx") {
+				files = append(files, path)
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			log.Fatalf("hash %s: %v", dir, err)
 		}
-		if !info.IsDir() && strings.HasSuffix(path, ".mdx") {
-			files = append(files, path)
+		sort.Strings(files)
+		for _, path := range files {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				log.Fatalf("hash %s: %v", path, err)
+			}
+			h.Write([]byte(path))
+			h.Write(data)
 		}
-		return nil
-	})
-	if err != nil {
-		log.Fatalf("hash docs: %v", err)
-	}
-	sort.Strings(files)
-	for _, path := range files {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			log.Fatalf("hash %s: %v", path, err)
-		}
-		h.Write([]byte(path))
-		h.Write(data)
 	}
 	if data, err := os.ReadFile("go-pretty-pdf.yml"); err == nil {
 		h.Write(data)
