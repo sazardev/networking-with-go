@@ -1,17 +1,16 @@
 (function () {
   var root = document.documentElement;
   var group = document.getElementById('prefs-theme');
-  var MODES = ['light', 'sepia', 'dark'];
+  var MODES = ['auto', 'light', 'sepia', 'dark'];
 
-  function effectiveTheme() {
-    var attr = root.getAttribute('data-theme');
-    if (attr) return attr;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  // "auto" means no data-theme attribute: follow the operating system.
+  function selectedTheme() {
+    return root.getAttribute('data-theme') || 'auto';
   }
 
   function render() {
     if (!group) return;
-    var current = effectiveTheme();
+    var current = selectedTheme();
     Array.prototype.forEach.call(group.querySelectorAll('button[data-value]'), function (b) {
       var on = b.getAttribute('data-value') === current;
       b.classList.toggle('active', on);
@@ -20,7 +19,7 @@
   }
 
   var saved = localStorage.getItem('theme');
-  if (MODES.indexOf(saved) !== -1) {
+  if (saved && saved !== 'auto' && MODES.indexOf(saved) !== -1) {
     root.setAttribute('data-theme', saved);
   }
   render();
@@ -33,8 +32,13 @@
     root.classList.add('theme-anim');
     clearTimeout(root._themeAnim);
     root._themeAnim = setTimeout(function () { root.classList.remove('theme-anim'); }, 320);
-    root.setAttribute('data-theme', next);
-    localStorage.setItem('theme', next);
+    if (next === 'auto') {
+      root.removeAttribute('data-theme');
+      localStorage.removeItem('theme');
+    } else {
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('theme', next);
+    }
     render();
   });
 })();
@@ -374,11 +378,19 @@
   var toggle = document.getElementById('prefs-toggle');
   if (!panel || !toggle) return;
 
-  var DEFAULTS = { font: 'sans', size: 16, leading: 1.7, measure: 72, bold: false, justify: false };
+  var DEFAULTS = { font: 'sans', size: 16, leading: 1.7, measure: 72, bold: false, justify: false, codeScale: 1, hyphen: false };
   var FONTS = {
     sans: 'var(--sans)',
     serif: '"Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, "Liberation Serif", serif',
     mono: 'var(--mono)'
+  };
+  // One-click bundles for common reading situations. They only set the
+  // text controls; the theme is applied by clicking its own button.
+  var PRESETS = {
+    comfort: { font: 'sans', size: 17, leading: 1.8, measure: 70, bold: false, justify: false, codeScale: 1, hyphen: false, theme: 'light' },
+    compact: { font: 'sans', size: 15, leading: 1.55, measure: 82, bold: false, justify: false, codeScale: 0.95, hyphen: false, theme: 'light' },
+    large: { font: 'sans', size: 21, leading: 1.9, measure: 60, bold: false, justify: false, codeScale: 1.15, hyphen: false, theme: 'light' },
+    night: { font: 'sans', size: 17, leading: 1.75, measure: 72, bold: false, justify: false, codeScale: 1, hyphen: false, theme: 'dark' }
   };
 
   var els = {
@@ -389,8 +401,12 @@
     leadingOut: document.getElementById('prefs-leading-out'),
     measure: document.getElementById('prefs-measure'),
     measureOut: document.getElementById('prefs-measure-out'),
+    code: document.getElementById('prefs-code'),
+    codeOut: document.getElementById('prefs-code-out'),
     bold: document.getElementById('prefs-bold'),
     justify: document.getElementById('prefs-justify'),
+    hyphen: document.getElementById('prefs-hyphen'),
+    presets: document.getElementById('prefs-presets'),
     reset: document.getElementById('prefs-reset')
   };
 
@@ -409,6 +425,7 @@
     p.size = clamp(p.size, 13, 30);
     p.leading = clamp(p.leading, 1.3, 2.2);
     p.measure = clamp(p.measure, 50, 95);
+    p.codeScale = clamp(p.codeScale, 0.8, 1.3);
     return p;
   }
 
@@ -424,7 +441,9 @@
     root.style.setProperty('--reader-leading', String(prefs.leading));
     root.style.setProperty('--reader-measure', prefs.measure + 'ch');
     root.style.setProperty('--reader-weight', prefs.bold ? '600' : '400');
+    root.style.setProperty('--reader-code-scale', String(prefs.codeScale));
     root.classList.toggle('justify-text', !!prefs.justify);
+    root.classList.toggle('hyphenate', !!prefs.hyphen);
     sync();
   }
 
@@ -432,8 +451,10 @@
     if (els.size) { els.size.value = prefs.size; els.sizeOut.textContent = prefs.size + ' px'; }
     if (els.leading) { els.leading.value = prefs.leading; els.leadingOut.textContent = Number(prefs.leading).toFixed(2); }
     if (els.measure) { els.measure.value = prefs.measure; els.measureOut.textContent = prefs.measure + ' ch'; }
+    if (els.code) { els.code.value = prefs.codeScale; els.codeOut.textContent = Math.round(prefs.codeScale * 100) + '%'; }
     if (els.bold) els.bold.checked = !!prefs.bold;
     if (els.justify) els.justify.checked = !!prefs.justify;
+    if (els.hyphen) els.hyphen.checked = !!prefs.hyphen;
     if (els.font) Array.prototype.forEach.call(els.font.querySelectorAll('button[data-value]'), function (b) {
       var on = b.getAttribute('data-value') === prefs.font;
       b.classList.toggle('active', on);
@@ -447,8 +468,21 @@
   if (els.size) els.size.addEventListener('input', function () { prefs.size = parseInt(this.value, 10) || DEFAULTS.size; changed(); });
   if (els.leading) els.leading.addEventListener('input', function () { prefs.leading = parseFloat(this.value) || DEFAULTS.leading; changed(); });
   if (els.measure) els.measure.addEventListener('input', function () { prefs.measure = parseInt(this.value, 10) || DEFAULTS.measure; changed(); });
+  if (els.code) els.code.addEventListener('input', function () { prefs.codeScale = parseFloat(this.value) || DEFAULTS.codeScale; changed(); });
   if (els.bold) els.bold.addEventListener('change', function () { prefs.bold = this.checked; changed(); });
   if (els.justify) els.justify.addEventListener('change', function () { prefs.justify = this.checked; changed(); });
+  if (els.hyphen) els.hyphen.addEventListener('change', function () { prefs.hyphen = this.checked; changed(); });
+  if (els.presets) els.presets.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-preset]');
+    if (!btn) return;
+    var preset = Object.assign({}, PRESETS[btn.getAttribute('data-preset')] || {});
+    var theme = preset.theme;
+    delete preset.theme;
+    prefs = Object.assign({}, DEFAULTS, preset);
+    var themeBtn = document.querySelector('#prefs-theme button[data-value="' + theme + '"]');
+    if (themeBtn) themeBtn.click();
+    changed();
+  });
   if (els.font) els.font.addEventListener('click', function (e) {
     var btn = e.target.closest('button[data-value]');
     if (!btn) return;

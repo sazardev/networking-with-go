@@ -893,6 +893,15 @@ func pageHeader(ctx linkCtx) string {
     <button id="prefs-close" type="button" aria-label="Close reading settings">&times;</button>
   </div>
   <div class="prefs-group">
+    <span class="prefs-label">Comfort presets</span>
+    <div class="prefs-presets" id="prefs-presets" role="group" aria-label="Comfort presets">
+      <button type="button" data-preset="comfort">Comfort</button>
+      <button type="button" data-preset="compact">Compact</button>
+      <button type="button" data-preset="large">Large print</button>
+      <button type="button" data-preset="night">Night</button>
+    </div>
+  </div>
+  <div class="prefs-group">
     <span class="prefs-label">Typeface</span>
     <div class="prefs-seg" id="prefs-font" role="group" aria-label="Typeface">
       <button type="button" data-value="sans">Sans</button>
@@ -912,19 +921,26 @@ func pageHeader(ctx linkCtx) string {
     <span>Line width</span><output id="prefs-measure-out">72 ch</output>
     <input id="prefs-measure" type="range" min="50" max="95" step="1" value="72">
   </label>
+  <label class="prefs-range">
+    <span>Code size</span><output id="prefs-code-out">100%%</output>
+    <input id="prefs-code" type="range" min="0.8" max="1.3" step="0.05" value="1">
+  </label>
   <div class="prefs-checks">
     <label><input id="prefs-bold" type="checkbox"> Bold text</label>
     <label><input id="prefs-justify" type="checkbox"> Justify</label>
+    <label><input id="prefs-hyphen" type="checkbox"> Hyphenate</label>
   </div>
   <div class="prefs-group">
     <span class="prefs-label">Theme</span>
     <div class="prefs-seg" id="prefs-theme" role="group" aria-label="Theme">
+      <button type="button" data-value="auto">Auto</button>
       <button type="button" data-value="light">Light</button>
       <button type="button" data-value="sepia">Sepia</button>
       <button type="button" data-value="dark">Dark</button>
     </div>
   </div>
-  <button id="prefs-reset" class="prefs-reset" type="button">Reset text settings</button>
+  <div class="prefs-shortcuts"><kbd>Ctrl K</kbd> search <span>&middot;</span> <kbd>[</kbd> <kbd>]</kbd> chapters</div>
+  <button id="prefs-reset" class="prefs-reset" type="button">Reset reading settings</button>
 </div>
 <div class="sidebar-scrim"></div>
 <div id="notes-panel" class="notes-panel" hidden>
