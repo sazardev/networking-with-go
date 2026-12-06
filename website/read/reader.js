@@ -30,6 +30,9 @@
     var btn = e.target.closest('button[data-value]');
     if (!btn) return;
     var next = btn.getAttribute('data-value');
+    root.classList.add('theme-anim');
+    clearTimeout(root._themeAnim);
+    root._themeAnim = setTimeout(function () { root.classList.remove('theme-anim'); }, 320);
     root.setAttribute('data-theme', next);
     localStorage.setItem('theme', next);
     render();
@@ -42,6 +45,14 @@
     var el = document.querySelector('.toc-part[data-part="' + currentPart + '"]');
     if (el) el.classList.add('current-part');
   }
+  /* Mark the chapter being read so the TOC shows where you are. */
+  var here = location.pathname.replace(/index\.html$/, '');
+  document.querySelectorAll('.toc-part a[href]').forEach(function (a) {
+    try {
+      var target = new URL(a.getAttribute('href'), location.href).pathname.replace(/index\.html$/, '');
+      if (target === here) a.setAttribute('aria-current', 'page');
+    } catch (e) {}
+  });
 })();
 
 (function () {
@@ -296,6 +307,8 @@
       refresh();
     });
 
+    /* Never start with the section you are reading collapsed. */
+    if (part.querySelector('a[aria-current="page"]')) partsMap[id] = false;
     part.classList.toggle('collapsed', !!partsMap[id]);
     part._tocRefresh = refresh;
     refreshers.push(refresh);
@@ -837,6 +850,57 @@
       done();
     }
   });
+})();
+
+/* Speculative prefetch: warm a chapter page when its link is hovered or
+   focused, and the next chapter once this one is idle. Same-origin only, and
+   each URL is requested at most once. Browsers without prefetch support
+   simply ignore the injected <link>. */
+(function () {
+  if (!window.fetch) return;
+  var seen = {};
+  function prefetch(href) {
+    try {
+      var u = new URL(href, location.href);
+      if (u.origin !== location.origin || seen[u.href]) return;
+      seen[u.href] = true;
+      var l = document.createElement('link');
+      l.rel = 'prefetch';
+      l.href = u.href;
+      l.setAttribute('as', 'document');
+      document.head.appendChild(l);
+    } catch (e) {}
+  }
+  function fromEvent(e) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (a) prefetch(a.getAttribute('href'));
+  }
+  document.addEventListener('pointerover', fromEvent, { passive: true });
+  document.addEventListener('focusin', fromEvent);
+  var idle = window.requestIdleCallback || function (fn) { return setTimeout(fn, 1200); };
+  idle(function () {
+    var next = document.querySelector('.chapter-nav-next');
+    if (next) prefetch(next.getAttribute('href'));
+  });
+})();
+
+/* Back-to-top control, shown after the reader has scrolled a screenful. */
+(function () {
+  var btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'back-to-top';
+  btn.setAttribute('aria-label', 'Back to top');
+  btn.textContent = '\u2191';
+  document.body.appendChild(btn);
+  function update() {
+    btn.classList.toggle('visible', window.scrollY > 600);
+  }
+  window.addEventListener('scroll', update, { passive: true });
+  btn.addEventListener('click', function () {
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+  });
+  update();
 })();
 
 /* Newsletter signup (reader index). Endpoint is configured per-site via

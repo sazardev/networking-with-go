@@ -73,7 +73,7 @@ var parts = []part{
 	{"networking-foundations", "Networking Foundations", "OSI & TCP/IP models, Ethernet and ARP, VLANs and spanning tree, IP addressing and subnetting, routing (OSPF/BGP), ICMP and MTU, DNS and DNSSEC, ports, sockets, firewalls, NAT, VPNs, the physical layer (signals, copper, fiber, transceivers, NIC-to-Go packet flow), and packet reading (hex, headers, captures) — theory only, no code, told through real history.", "docs/part1"},
 	{"go-fundamentals", "Go From Scratch", "A full Go language crash course before the networking code starts, capped by a flagship chapter on goroutines, channels, and concurrency.", "docs/go-fundamentals"},
 	{"core-go-networking", "Core Go Networking", "TCP, UDP, HTTP, JSON, WebSockets, DNS, proxies, chat apps, file transfer, NAT traversal, context, and TLS — theory paired with runnable Go every time.", "docs/part2"},
-	{"advanced-specialized", "Advanced & Specialized", "gRPC, WebRTC, MQTT/IoT, SDN, NFV, packet inspection, custom protocols, mesh networks, and real-time networking for games and blockchain.", "docs/advanced"},
+	{"advanced-specialized", "Advanced & Specialized", "gRPC, WebRTC, MQTT/IoT, SDN, NFV, packet inspection, custom protocols, mesh networks, real-time networking for games and blockchain, and a 2026 refresh of the modern Go networking toolkit.", "docs/advanced"},
 	{"cybersecurity-ethical-hacking", "Cybersecurity & Ethical Hacking", "Scanning, sniffing, vulnerability assessment, IDS/IPS, SIEM, malware analysis, red team vs blue team, honeypots, and PKI — for authorized, ethical use.", "docs/part3"},
 	{"production-apis-architecture", "Production APIs & Architecture", "REST and gRPC APIs with Gin and Fiber, PostgreSQL and SQLite, Docker and Google Cloud, Clean/Hexagonal Architecture, and Domain-Driven Design.", "docs/part-apis"},
 	{"back-matter", "A Final Word", "Parting thoughts, advice on where to go from here, and how to keep growing after the last chapter.", "docs/back-matter"},
@@ -101,6 +101,7 @@ var topics = []topic{
 	{"databases", "Databases & Persistence", "PostgreSQL, SQLite, caching, and Redis in Go APIs.", []string{"PostgreSQL", "SQLite", "Redis", "Database", "Caching"}},
 	{"containers-cloud", "Containers, Cloud & DevOps", "Docker, Kubernetes, Google Cloud, CI/CD, serverless, and deployment.", []string{"Docker", "Kubernetes", "Google Cloud", "Container", "Deploy", "Serverless", "CI/CD", "Observability", "Tracing"}},
 	{"blockchain-iot", "Blockchain, IoT & Emerging", "Blockchain, Web3 networking, IoT messaging, and wireless networks.", []string{"Blockchain", "WebRTC", "IoT", "Wireless", "P2P", "Mesh"}},
+	{"modern-go", "Modern Go & 2026 Updates", "What changed in Go 1.24 through 1.27: post-quantum TLS, encoding/json/v2, synctest, netip dialing, WaitGroup.Go, and the rest of the modern standard library.", []string{"2026", "Standard Library", "synctest", "WaitGroup", "JSON"}},
 }
 
 var (
@@ -737,6 +738,8 @@ func pageHead(m pageMeta, ctx linkCtx, theme string) string {
 	fmt.Fprintf(&b, `<link rel="alternate" type="application/atom+xml" title="%s — New Chapters" href="%sfeed.xml">`+"\n", html.EscapeString(bookName), ctx.toSite)
 	fmt.Fprintf(&b, `<link rel="preload" as="image" href="%s">`+"\n", ogImg)
 	b.WriteString(`<meta name="theme-color" content="#0a0a0a">` + "\n")
+	fmt.Fprintf(&b, `<link rel="preload" href="%sassets/fonts/geist-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>`+"\n", ctx.toSite)
+	fmt.Fprintf(&b, `<link rel="preload" href="%sassets/fonts/geist-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>`+"\n", ctx.toSite)
 	b.WriteString(`<link rel="preconnect" href="https://cdn.jsdelivr.net">` + "\n")
 	b.WriteString(`<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">` + "\n")
 
@@ -1449,6 +1452,13 @@ func writePrecache(results []partResult) {
 		"read/search-index.json",
 		"read/topics/index.html",
 		"assets/og-card.png",
+		"assets/fonts/geist-sans-latin-400-normal.woff2",
+		"assets/fonts/geist-sans-latin-500-normal.woff2",
+		"assets/fonts/geist-sans-latin-600-normal.woff2",
+		"assets/fonts/geist-sans-latin-700-normal.woff2",
+		"assets/fonts/geist-mono-latin-400-normal.woff2",
+		"assets/fonts/geist-mono-latin-500-normal.woff2",
+		"assets/fonts/geist-mono-latin-600-normal.woff2",
 		"manifest.webmanifest",
 		"feed.xml",
 	}
