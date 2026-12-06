@@ -924,7 +924,8 @@
     if (n.parentNode) n.parentNode.removeChild(n);
   });
   var words = (clone.textContent || '').trim().split(/\s+/).filter(Boolean).length;
-  el.textContent = '\u00b7 ' + Math.max(1, Math.round(words / 200)) + ' min read';
+  var suffix = document.documentElement.lang === 'es' ? ' min de lectura' : ' min read';
+  el.textContent = '\u00b7 ' + Math.max(1, Math.round(words / 200)) + suffix;
 })();
 
 /* Per-page notes panel, autosaved to localStorage. */
@@ -1156,7 +1157,7 @@
   if (!('serviceWorker' in navigator)) return;
   var build = window.READER_BUILD || 'dev';
   var base = window.READER_BASE || '';
-  var root = base + '../';
+  var root = window.READER_ROOT || (base + '../');
   var refreshing = false;
 
   function escapeHTML(s) {

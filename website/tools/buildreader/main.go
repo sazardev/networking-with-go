@@ -80,6 +80,35 @@ var parts = []part{
 	{"back-matter", "A Final Word", "Parting thoughts, advice on where to go from here, and how to keep growing after the last chapter.", "docs/back-matter"},
 }
 
+// partTitlesES are the Spanish labels for the same parts. Slugs stay
+// identical so both editions share one structure.
+var partTitlesES = map[string]string{
+	"front-matter":                  "Sobre el autor",
+	"networking-foundations":        "Fundamentos de redes",
+	"go-fundamentals":               "Go desde cero",
+	"core-go-networking":            "Redes en Go",
+	"advanced-specialized":          "Avanzado y especializado",
+	"cybersecurity-ethical-hacking": "Ciberseguridad y hacking ético",
+	"production-apis-architecture":  "APIs de producción y arquitectura",
+	"back-matter":                   "Cierre",
+}
+
+// esEdition is the Spanish tree composed from docs-es/. It grows chapter by
+// chapter as translations land, so every consumer tolerates a partial tree.
+type esEdition struct {
+	results []partResult
+	search  []searchEntry
+	ids     map[string]bool // section ids that have a Spanish translation
+}
+
+func (ed *esEdition) chapterCount() int {
+	n := 0
+	for _, r := range ed.results {
+		n += len(r.chapters)
+	}
+	return n
+}
+
 // topic describes a curated "browse by topic" page. Chapters are matched
 // automatically against Keywords in their title, so the topic index stays
 // in sync with the book with no manual chapter list to maintain.
@@ -134,15 +163,22 @@ var commonWords = map[string]bool{
 }
 
 // linkCtx carries the relative-path prefixes needed at a given page depth.
-// Only two depths exist: read/ itself (depth0) and read/<part>/ (depth1).
+// Only two depths exist per edition: the edition root and one part below it.
 type linkCtx struct {
-	toRead string // prefix to reach website/read/
-	toSite string // prefix to reach website/ (the main landing page)
+	toRead   string // prefix to reach this edition's read/ root
+	toSite   string // prefix to reach website/ (the main landing page)
+	toAssets string // prefix to reach the shared reader.css/reader.js
+	Lang     string // "en" or "es": the edition being rendered
+	AltHref  string // link to the other language's edition
 }
 
 var (
-	ctxDepth0 = linkCtx{toRead: "", toSite: "../"}
-	ctxDepth1 = linkCtx{toRead: "../", toSite: "../../"}
+	ctxDepth0 = linkCtx{toRead: "", toSite: "../", toAssets: "", Lang: "en", AltHref: "../read/es/index.html"}
+	ctxDepth1 = linkCtx{toRead: "../", toSite: "../../", toAssets: "../", Lang: "en", AltHref: "../../read/es/index.html"}
+	// The Spanish edition lives one level deeper, under read/es/, so it
+	// reaches the shared assets and the site root with absolute paths.
+	ctxDepth0ES = linkCtx{toRead: "", toSite: "/", toAssets: "/read/", Lang: "es", AltHref: "/read/index.html"}
+	ctxDepth1ES = linkCtx{toRead: "../", toSite: "/", toAssets: "/read/", Lang: "es", AltHref: "/read/index.html"}
 )
 
 type headingInfo struct {
@@ -308,9 +344,14 @@ func main() {
 		log.Printf("  -> %d chapters", len(chapters))
 	}
 
-	sidebarDepth0 := buildSidebar(results, ctxDepth0, "topics/index.html")
-	sidebarDepth1 := buildSidebar(results, ctxDepth1, "../topics/index.html")
-	sidebarTopics := buildSidebar(results, ctxDepth1, "index.html")
+	// Compose the Spanish tree before the sidebars so translated chapters can
+	// carry an ES badge everywhere.
+	es := composeEdition()
+	log.Printf("  es -> %d chapters translated", es.chapterCount())
+
+	sidebarDepth0 := buildSidebar(results, ctxDepth0, "topics/index.html", es.ids)
+	sidebarDepth1 := buildSidebar(results, ctxDepth1, "../topics/index.html", es.ids)
+	sidebarTopics := buildSidebar(results, ctxDepth1, "index.html", es.ids)
 
 	var flat []flatRef
 	for _, r := range results {
@@ -327,7 +368,7 @@ func main() {
 			log.Fatalf("create %s: %v", partDir, err)
 		}
 
-		writeFile(filepath.Join(partDir, "index.html"), renderPartIndexPage(r, sidebarDepth1, theme))
+		writeFile(filepath.Join(partDir, "index.html"), renderPartIndexPage(r, sidebarDepth1, theme, ctxDepth1))
 
 		for _, ch := range r.chapters {
 			globalPos++
@@ -338,13 +379,13 @@ func main() {
 			if globalPos < len(flat) {
 				next = &flat[globalPos]
 			}
-			page := renderChapterPage(ch, r.meta, prev, next, globalPos, sidebarDepth1, theme)
+			page := renderChapterPage(ch, r.meta, prev, next, globalPos, sidebarDepth1, theme, ctxDepth1)
 			writeFile(filepath.Join(partDir, ch.Slug+".html"), page)
 		}
 		totalChapters += len(r.chapters)
 	}
 
-	writeFile(filepath.Join(outDir, "index.html"), renderIndexPage(results, sidebarDepth0, theme))
+	writeFile(filepath.Join(outDir, "index.html"), renderIndexPage(results, sidebarDepth0, theme, es.chapterCount()))
 
 	topicsDir := filepath.Join(outDir, "topics")
 	if err := os.MkdirAll(topicsDir, 0o755); err != nil {
@@ -358,7 +399,9 @@ func main() {
 		log.Fatalf("create %s: %v", whatsDir, err)
 	}
 	writeFile(filepath.Join(whatsDir, "index.html"),
-		renderWhatsNewPage(changes, buildSidebar(results, ctxDepth1, "../topics/index.html"), theme))
+		renderWhatsNewPage(changes, buildSidebar(results, ctxDepth1, "../topics/index.html", es.ids), theme))
+
+	writeSpanishEdition(es, theme, outDir)
 
 	data, err := json.MarshalIndent(search, "", "  ")
 	if err != nil {
@@ -367,7 +410,7 @@ func main() {
 	writeFile(filepath.Join(outDir, "search-index.json"), string(data))
 
 	mods := lastModified()
-	writeSitemap(results, mods)
+	writeSitemap(results, mods, es)
 	writeFeed(results, mods)
 	writePrecache(results)
 	writeLLMS(results)
@@ -548,8 +591,18 @@ func addLazyImages(s string) string {
 	})
 }
 
+var slugFold = strings.NewReplacer(
+	"á", "a", "à", "a", "ä", "a", "â", "a", "ã", "a",
+	"é", "e", "è", "e", "ë", "e", "ê", "e",
+	"í", "i", "ì", "i", "ï", "i", "î", "i",
+	"ó", "o", "ò", "o", "ö", "o", "ô", "o", "õ", "o",
+	"ú", "u", "ù", "u", "ü", "u", "û", "u",
+	"ñ", "n", "ç", "c", "ß", "ss", "&", "and",
+)
+
 func slugify(s string) string {
 	s = strings.ToLower(s)
+	s = slugFold.Replace(s)
 	s = slugNonAlnum.ReplaceAllString(s, "-")
 	return strings.Trim(s, "-")
 }
@@ -637,7 +690,7 @@ func partOGDescription(p part, chapterCount int) string {
 	return truncateWords(desc, 300)
 }
 
-func buildSidebar(results []partResult, ctx linkCtx, topicsHref string) string {
+func buildSidebar(results []partResult, ctx linkCtx, topicsHref string, esIDs map[string]bool) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="reader-sidebar" aria-label="Table of contents">`)
 	b.WriteString(`<div class="toc-tools"><input id="toc-filter" type="search" placeholder="Filter chapters..." aria-label="Filter chapters" autocomplete="off"></div>`)
@@ -648,7 +701,11 @@ func buildSidebar(results []partResult, ctx linkCtx, topicsHref string) string {
 		fmt.Fprintf(&b, `<div class="toc-part" data-part="%s"><div class="toc-part-title"><a href="%s%s/index.html">%s</a></div><ul>`,
 			r.meta.Slug, ctx.toRead, r.meta.Slug, html.EscapeString(r.meta.Title))
 		for _, ch := range r.chapters {
-			fmt.Fprintf(&b, `<li><a data-chapter-id="%s" href="%s%s/%s.html">%s</a></li>`, ch.SectionID, ctx.toRead, r.meta.Slug, ch.Slug, html.EscapeString(ch.Title))
+			badge := ""
+			if esIDs[ch.SectionID] {
+				badge = ` <span class="lang-badge" title="Disponible en español">ES</span>`
+			}
+			fmt.Fprintf(&b, `<li><a data-chapter-id="%s" href="%s%s/%s.html">%s%s</a></li>`, ch.SectionID, ctx.toRead, r.meta.Slug, ch.Slug, html.EscapeString(ch.Title), badge)
 		}
 		b.WriteString(`</ul></div>`)
 	}
@@ -822,7 +879,11 @@ func pageHead(m pageMeta, ctx linkCtx, theme string) string {
 	}
 
 	var b strings.Builder
-	b.WriteString("<!doctype html>\n<html lang=\"en\">\n<head>\n")
+	lang := ctx.Lang
+	if lang == "" {
+		lang = "en"
+	}
+	fmt.Fprintf(&b, "<!doctype html>\n<html lang=\"%s\">\n<head>\n", lang)
 	b.WriteString(`<meta charset="utf-8">` + "\n")
 	b.WriteString(`<meta name="viewport" content="width=device-width, initial-scale=1">` + "\n")
 	fullTitle := m.Title + " — Networking with Go, Made Easy"
@@ -884,7 +945,7 @@ func pageHead(m pageMeta, ctx linkCtx, theme string) string {
 	}
 
 	b.WriteString("<style>\n" + theme + "\n</style>\n")
-	fmt.Fprintf(&b, `<link rel="stylesheet" href="%sreader.css?v=%s">`+"\n", ctx.toRead, readerAssetStamp)
+	fmt.Fprintf(&b, `<link rel="stylesheet" href="%sreader.css?v=%s">`+"\n", ctx.toAssets, readerAssetStamp)
 	// Mermaid, Prism and service-worker registration are loaded on demand by
 	// reader.js: pages without diagrams or code never fetch those scripts,
 	// and registering the worker there lets it carry this build's id.
@@ -893,7 +954,7 @@ func pageHead(m pageMeta, ctx linkCtx, theme string) string {
 }
 
 func pageHeader(ctx linkCtx) string {
-	return fmt.Sprintf(`<a class="skip-link" href="#main-content">Skip to content</a>
+	out := fmt.Sprintf(`<a class="skip-link" href="#main-content">Skip to content</a>
 <div class="reading-progress" id="reading-progress"></div>
 <header class="reader-top">
   <div class="reader-top-left">
@@ -904,6 +965,7 @@ func pageHeader(ctx linkCtx) string {
     <a href="%sindex.html">All Parts</a>
     <a href="%smarketing.html">Marketing</a>
     <a href="%sresources.html">Resources</a>
+    <!--LANG-->
     <button id="prefs-toggle" type="button" aria-expanded="false" aria-controls="prefs-panel" aria-label="Reading settings" title="Reading settings">Aa</button>
     <button id="focus-toggle" type="button">Focus</button>
     <button id="search-open" type="button">Search <kbd>Ctrl K</kbd></button>
@@ -987,12 +1049,23 @@ func pageHeader(ctx linkCtx) string {
 </div>
 <div class="notes-scrim" id="notes-scrim" hidden></div>
 `, ctx.toSite, ctx.toRead, ctx.toSite, ctx.toSite)
+	lang := ""
+	if ctx.Lang == "es" {
+		lang = `<a class="lang-switch" href="` + ctx.AltHref + `" hreflang="en" title="Read in English">EN</a>`
+	} else if ctx.Lang == "en" {
+		lang = `<a class="lang-switch" href="` + ctx.AltHref + `" hreflang="es" title="Leer en español">ES</a>`
+	}
+	return strings.Replace(out, "<!--LANG-->", lang, 1)
 }
 
 func breadcrumbHTML(ctx linkCtx, p part, ch *chapterEntry) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="breadcrumb" aria-label="Breadcrumb">`)
-	fmt.Fprintf(&b, `<a href="%sindex.html">Read Online</a>`, ctx.toRead)
+	readLabel := "Read Online"
+	if ctx.Lang == "es" {
+		readLabel = "Leer en línea"
+	}
+	fmt.Fprintf(&b, `<a href="%sindex.html">%s</a>`, ctx.toRead, readLabel)
 	b.WriteString(` <span class="crumb-sep">&rsaquo;</span> `)
 	fmt.Fprintf(&b, `<a href="%s%s/index.html">%s</a>`, ctx.toRead, p.Slug, html.EscapeString(p.Title))
 	if ch != nil {
@@ -1084,15 +1157,19 @@ func githubActionsHTML(chapterTitle, canonical string) string {
 func chapterNavHTML(ctx linkCtx, prev, next *flatRef) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="chapter-nav">`)
+	prevLabel, nextLabel := "&larr; Previous", "Next &rarr;"
+	if ctx.Lang == "es" {
+		prevLabel, nextLabel = "&larr; Anterior", "Siguiente &rarr;"
+	}
 	if prev != nil {
-		fmt.Fprintf(&b, `<a class="chapter-nav-prev" href="%s%s/%s.html"><span class="chapter-nav-label">&larr; Previous</span><span class="chapter-nav-title">%s</span></a>`,
-			ctx.toRead, prev.PartSlug, prev.ChapterSlug, html.EscapeString(prev.ChapterTitle))
+		fmt.Fprintf(&b, `<a class="chapter-nav-prev" href="%s%s/%s.html"><span class="chapter-nav-label">%s</span><span class="chapter-nav-title">%s</span></a>`,
+			ctx.toRead, prev.PartSlug, prev.ChapterSlug, prevLabel, html.EscapeString(prev.ChapterTitle))
 	} else {
 		b.WriteString(`<span></span>`)
 	}
 	if next != nil {
-		fmt.Fprintf(&b, `<a class="chapter-nav-next" href="%s%s/%s.html"><span class="chapter-nav-label">Next &rarr;</span><span class="chapter-nav-title">%s</span></a>`,
-			ctx.toRead, next.PartSlug, next.ChapterSlug, html.EscapeString(next.ChapterTitle))
+		fmt.Fprintf(&b, `<a class="chapter-nav-next" href="%s%s/%s.html"><span class="chapter-nav-label">%s</span><span class="chapter-nav-title">%s</span></a>`,
+			ctx.toRead, next.PartSlug, next.ChapterSlug, nextLabel, html.EscapeString(next.ChapterTitle))
 	}
 	b.WriteString(`</nav>`)
 	return b.String()
@@ -1105,13 +1182,17 @@ func paletteMarkup(ctx linkCtx) string {
     <div id="palette-results"></div>
   </div>
 </div>
-<script>window.READER_BASE = "%s"; window.READER_BUILD = "%s";</script>
+<script>window.READER_BASE = "%s"; window.READER_BUILD = "%s"; window.READER_ROOT = "%s";</script>
 <script src="%sreader.js?v=%s"></script>
-`, ctx.toRead, buildID, ctx.toRead, readerAssetStamp)
+`, ctx.toRead, buildID, ctx.toSite, ctx.toAssets, readerAssetStamp)
 }
 
-func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos int, sidebar, theme string) string {
-	canonical := fmt.Sprintf("%s/read/%s/%s.html", siteBase, p.Slug, ch.Slug)
+func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos int, sidebar, theme string, ctx linkCtx) string {
+	edition := ""
+	if ctx.Lang == "es" {
+		edition = "es/"
+	}
+	canonical := fmt.Sprintf("%s/read/%s%s/%s.html", siteBase, edition, p.Slug, ch.Slug)
 	keywords := keywordsString(deriveKeywords(ch.Title, p.Title, ch.Excerpt))
 	meta := pageMeta{
 		Title:          ch.Title,
@@ -1126,28 +1207,32 @@ func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos i
 		JSONLD:         chapterJSONLD(ch, p, globalPos, canonical, keywords, matchingTopicTitles(ch.Title), cardURLFor(p.Slug, ch.Slug)),
 	}
 	var b strings.Builder
-	b.WriteString(pageHead(meta, ctxDepth1, theme))
+	b.WriteString(pageHead(meta, ctx, theme))
 	fmt.Fprintf(&b, "<body data-current-part=\"%s\" data-page-type=\"chapter\" data-chapter-id=\"%s\">\n", p.Slug, ch.SectionID)
-	b.WriteString(pageHeader(ctxDepth1))
+	b.WriteString(pageHeader(ctx))
 	b.WriteString(`<div class="reader-layout">` + "\n")
 	b.WriteString(sidebar)
 	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
-	b.WriteString(breadcrumbHTML(ctxDepth1, p, &ch))
+	b.WriteString(breadcrumbHTML(ctx, p, &ch))
 	b.WriteString(shareBarHTML(canonical, ch.Title))
 	fmt.Fprintf(&b, `<button class="bookmark-btn" id="bookmark-toggle" type="button" data-title="%s" aria-pressed="false">Save chapter</button>`+"\n", html.EscapeString(ch.Title))
 	b.WriteString(ch.BodyHTML)
 	b.WriteString(`<div class="read-sentinel" aria-hidden="true"></div>` + "\n")
-	b.WriteString("\n" + chapterNavHTML(ctxDepth1, prev, next) + "\n")
+	b.WriteString("\n" + chapterNavHTML(ctx, prev, next) + "\n")
 	b.WriteString(githubActionsHTML(ch.Title, canonical))
-	b.WriteString(siteFooter(ctxDepth1))
+	b.WriteString(siteFooter(ctx))
 	b.WriteString("</main>\n</div>\n")
-	b.WriteString(paletteMarkup(ctxDepth1))
+	b.WriteString(paletteMarkup(ctx))
 	b.WriteString("</body>\n</html>\n")
 	return b.String()
 }
 
-func renderPartIndexPage(r partResult, sidebar, theme string) string {
-	canonical := fmt.Sprintf("%s/read/%s/index.html", siteBase, r.meta.Slug)
+func renderPartIndexPage(r partResult, sidebar, theme string, ctx linkCtx) string {
+	edition := ""
+	if ctx.Lang == "es" {
+		edition = "es/"
+	}
+	canonical := fmt.Sprintf("%s/read/%s%s/index.html", siteBase, edition, r.meta.Slug)
 	meta := pageMeta{
 		Title:         r.meta.Title,
 		Description:   truncateWords(r.meta.Desc, 160),
@@ -1159,27 +1244,28 @@ func renderPartIndexPage(r partResult, sidebar, theme string) string {
 		OGImage:       cardURLFor(r.meta.Slug),
 		JSONLD:        partIndexJSONLD(r.meta, r.chapters)}
 	var b strings.Builder
-	b.WriteString(pageHead(meta, ctxDepth1, theme))
+	b.WriteString(pageHead(meta, ctx, theme))
 	fmt.Fprintf(&b, "<body data-current-part=\"%s\" data-page-type=\"part-index\">\n", r.meta.Slug)
-	b.WriteString(pageHeader(ctxDepth1))
+	b.WriteString(pageHeader(ctx))
 	b.WriteString(`<div class="reader-layout">` + "\n")
 	b.WriteString(sidebar)
 	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
-	b.WriteString(breadcrumbHTML(ctxDepth1, r.meta, nil))
+	b.WriteString(breadcrumbHTML(ctx, r.meta, nil))
 	fmt.Fprintf(&b, "<h1>%s</h1>\n<p>%s</p>\n", html.EscapeString(r.meta.Title), html.EscapeString(r.meta.Desc))
 	b.WriteString(`<ol class="chapter-list">` + "\n")
 	for _, ch := range r.chapters {
 		fmt.Fprintf(&b, `<li><a data-chapter-id="%s" href="%s.html"><span class="chapter-list-title">%s</span><span class="chapter-list-excerpt">%s</span></a></li>`+"\n",
 			ch.SectionID, ch.Slug, html.EscapeString(ch.Title), html.EscapeString(truncateRunes(ch.Excerpt, 160)))
 	}
-	b.WriteString(siteFooter(ctxDepth1))
-	b.WriteString("</ol>\n</main>\n</div>\n")
-	b.WriteString(paletteMarkup(ctxDepth1))
+	b.WriteString("</ol>\n")
+	b.WriteString(siteFooter(ctx))
+	b.WriteString("</main>\n</div>\n")
+	b.WriteString(paletteMarkup(ctx))
 	b.WriteString("</body>\n</html>\n")
 	return b.String()
 }
 
-func renderIndexPage(results []partResult, sidebar, theme string) string {
+func renderIndexPage(results []partResult, sidebar, theme string, esCount int) string {
 	totalChapters := 0
 	for _, r := range results {
 		totalChapters += len(r.chapters)
@@ -1208,6 +1294,9 @@ func renderIndexPage(results []partResult, sidebar, theme string) string {
 	fmt.Fprintf(&b, `<p>All %d chapters, eight parts, right in the browser — same content as the PDF, same fonts, always in sync with the latest edit.</p>`+"\n", totalChapters)
 	b.WriteString(`<div class="part-grid">` + "\n")
 	fmt.Fprintf(&b, `<a class="part-card topics-card" href="topics/index.html"><span class="part-idx">&#9673;</span><h2>Browse by Topic</h2><p>Jump straight to the chapters that matter to you — TCP/IP, HTTP, WebSockets, gRPC, security, databases, containers, and more.</p><span class="part-count">%d topics</span></a>`+"\n", len(topics))
+	if esCount > 0 {
+		fmt.Fprintf(&b, `<a class="part-card" href="es/index.html"><span class="part-idx">ES</span><h2>Edición en español</h2><p>La misma guía en español, traducida capítulo por capítulo.</p><span class="part-count">%d chapters translated</span></a>`+"\n", esCount)
+	}
 	for i, r := range results {
 		fmt.Fprintf(&b, `<a class="part-card" href="%s/index.html"><span class="part-idx">%02d</span><h2>%s</h2><p>%s</p><span class="part-count">%d chapters</span></a>`+"\n",
 			r.meta.Slug, i+1, html.EscapeString(r.meta.Title), html.EscapeString(r.meta.Desc), len(r.chapters))
@@ -1235,7 +1324,7 @@ func newsletterBox(ctx linkCtx) string {
 `, ctx.toSite)
 }
 
-func writeSitemap(results []partResult, mods map[string]string) {
+func writeSitemap(results []partResult, mods map[string]string, ed *esEdition) {
 	type urlEntry struct{ Loc, Lastmod, ChangeFreq, Priority, Img string }
 
 	now := time.Now().UTC().Format("2006-01-02")
@@ -1256,6 +1345,14 @@ func writeSitemap(results []partResult, mods map[string]string) {
 				}
 			}
 			urls = append(urls, urlEntry{siteBase + "/read/" + r.meta.Slug + "/" + ch.Slug + ".html", last, "monthly", "0.7", cardURLFor(r.meta.Slug, ch.Slug)})
+		}
+	}
+	if ed != nil {
+		for _, r := range ed.results {
+			urls = append(urls, urlEntry{siteBase + "/read/es/" + r.meta.Slug + "/index.html", now, "monthly", "0.6", cardURLFor(r.meta.Slug)})
+			for _, ch := range r.chapters {
+				urls = append(urls, urlEntry{siteBase + "/read/es/" + r.meta.Slug + "/" + ch.Slug + ".html", now, "monthly", "0.6", cardURLFor(r.meta.Slug, ch.Slug)})
+			}
 		}
 	}
 
@@ -1516,6 +1613,201 @@ func renderWhatsNewPage(entries []whatsNewEntry, sidebar, theme string) string {
 	b.WriteString(siteFooter(ctxDepth1))
 	b.WriteString("</main>\n</div>\n")
 	b.WriteString(paletteMarkup(ctxDepth1))
+	b.WriteString("</body>\n</html>\n")
+	return b.String()
+}
+
+// composeEdition renders every docs-es/ part that has files. It mirrors the
+// English pipeline (compose, slice sections, rewrite heading ids) but keeps
+// its own tree, search index and sidebar.
+func composeEdition() *esEdition {
+	ed := &esEdition{ids: map[string]bool{}}
+
+	type esPart struct {
+		p   part
+		dir string
+		raw string
+		err error
+	}
+	var list []*esPart
+	for _, p := range parts {
+		dir := strings.Replace(p.Dir, "docs/", "docs-es/", 1)
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		list = append(list, &esPart{p: p, dir: dir})
+	}
+	var wg sync.WaitGroup
+	for _, ep := range list {
+		wg.Add(1)
+		go func(ep *esPart) {
+			defer wg.Done()
+			ep.raw, ep.err = composePartHTML(ep.dir)
+		}(ep)
+	}
+	wg.Wait()
+
+	for _, ep := range list {
+		if ep.err != nil {
+			log.Printf("es %s: %v", ep.dir, ep.err)
+			continue
+		}
+		raw := ep.raw
+		contentStart := strings.Index(raw, `<section id="section-`)
+		if contentStart == -1 {
+			log.Printf("es %s: no <section> found", ep.dir)
+			continue
+		}
+		content := raw[contentStart:]
+		lastClose := strings.LastIndex(content, "</section>")
+		if lastClose == -1 {
+			continue
+		}
+		content = content[:lastClose+len("</section>")]
+		opens := sectionOpen.FindAllStringSubmatchIndex(content, -1)
+
+		meta := ep.p
+		if t, ok := partTitlesES[ep.p.Slug]; ok {
+			meta.Title = t
+		}
+		sources := sourceByID(ep.dir)
+		var chapters []chapterEntry
+		for i, om := range opens {
+			start := om[0]
+			end := len(content)
+			if i+1 < len(opens) {
+				end = opens[i+1][0]
+			}
+			sectionHTML := content[start:end]
+			sectionID := content[om[2]:om[3]]
+
+			openTagEnd := strings.Index(sectionHTML, ">") + 1
+			innerBody := sectionHTML[openTagEnd:]
+
+			newBody, chapterTitle, headings := rewriteHeadings(innerBody, sectionID)
+			newBody = addLazyImages(newBody)
+			chapterSlug := fmt.Sprintf("%02d-%s", i+1, slugify(chapterTitle))
+			bodyHTML := fmt.Sprintf(`<section id="%s">`, sectionID) + newBody
+
+			excerpt := ""
+			if len(headings) > 0 {
+				excerpt = headings[0].Excerpt
+			}
+			chapters = append(chapters, chapterEntry{
+				SectionID: sectionID,
+				Source:    sources[sectionID],
+				Title:     chapterTitle,
+				Slug:      chapterSlug,
+				BodyHTML:  bodyHTML,
+				Excerpt:   excerpt,
+			})
+			ed.ids[sectionID] = true
+			for _, h := range headings {
+				ed.search = append(ed.search, searchEntry{
+					ID:      "es--" + h.ID,
+					Page:    ep.p.Slug + "/" + chapterSlug + ".html",
+					Part:    meta.Title,
+					Chapter: chapterTitle,
+					Heading: h.Text,
+					Level:   h.Level,
+					Excerpt: h.Excerpt,
+				})
+			}
+		}
+		ed.results = append(ed.results, partResult{meta: meta, chapters: chapters})
+	}
+	return ed
+}
+
+// writeSpanishEdition emits the Spanish tree under website/read/es/. Shared
+// assets are referenced with absolute paths because this tree is one level
+// deeper than the English reader.
+func writeSpanishEdition(ed *esEdition, theme, outDir string) {
+	if len(ed.results) == 0 {
+		return
+	}
+	esDir := filepath.Join(outDir, "es")
+	// The tree is fully generated: drop stale pages from previous builds so
+	// renamed chapters do not linger at old URLs.
+	if err := os.RemoveAll(esDir); err != nil {
+		log.Fatalf("clean %s: %v", esDir, err)
+	}
+	if err := os.MkdirAll(esDir, 0o755); err != nil {
+		log.Fatalf("create %s: %v", esDir, err)
+	}
+	sidebar0 := buildSidebar(ed.results, ctxDepth0ES, "/read/topics/index.html", nil)
+	sidebar1 := buildSidebar(ed.results, ctxDepth1ES, "/read/topics/index.html", nil)
+
+	var flat []flatRef
+	for _, r := range ed.results {
+		for _, ch := range r.chapters {
+			flat = append(flat, flatRef{PartSlug: r.meta.Slug, ChapterSlug: ch.Slug, ChapterTitle: ch.Title})
+		}
+	}
+	globalPos := 0
+	for _, r := range ed.results {
+		partDir := filepath.Join(esDir, r.meta.Slug)
+		if err := os.MkdirAll(partDir, 0o755); err != nil {
+			log.Fatalf("create %s: %v", partDir, err)
+		}
+		writeFile(filepath.Join(partDir, "index.html"),
+			renderPartIndexPage(r, sidebar1, theme, ctxDepth1ES))
+		for _, ch := range r.chapters {
+			globalPos++
+			var prev, next *flatRef
+			if globalPos-2 >= 0 {
+				prev = &flat[globalPos-2]
+			}
+			if globalPos < len(flat) {
+				next = &flat[globalPos]
+			}
+			page := renderChapterPage(ch, r.meta, prev, next, globalPos, sidebar1, theme, ctxDepth1ES)
+			writeFile(filepath.Join(partDir, ch.Slug+".html"), page)
+		}
+	}
+	writeFile(filepath.Join(esDir, "index.html"), renderSpanishIndexPage(ed, sidebar0, theme))
+
+	data, err := json.MarshalIndent(ed.search, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal es search index: %v", err)
+	}
+	writeFile(filepath.Join(esDir, "search-index.json"), string(data))
+}
+
+// renderSpanishIndexPage is the home of the Spanish edition: a progress note
+// and every translated chapter grouped by part.
+func renderSpanishIndexPage(ed *esEdition, sidebar, theme string) string {
+	canonical := siteBase + "/read/es/index.html"
+	meta := pageMeta{
+		Title:         "Edición en español",
+		Description:   "La edición en español de Networking with Go, Made Easy: los mismos capítulos, traducidos uno por uno.",
+		OGTitle:       "Edición en español — Networking with Go, Made Easy",
+		OGDescription: "Lee en español la guía libre de redes y programación de redes en Go, capítulo por capítulo.",
+		Canonical:     canonical,
+		OGType:        "website",
+		OGImage:       cardURLFor("read"),
+	}
+	var b strings.Builder
+	b.WriteString(pageHead(meta, ctxDepth0ES, theme))
+	b.WriteString(`<body data-page-type="index">` + "\n")
+	b.WriteString(pageHeader(ctxDepth0ES))
+	b.WriteString(`<div class="reader-layout">` + "\n")
+	b.WriteString(sidebar)
+	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
+	b.WriteString(`<h1>Networking with Go, Made Easy</h1>` + "\n")
+	fmt.Fprintf(&b, `<p>Edición en español. Hay <strong>%d</strong> capítulos traducidos y la edición completa en inglés sigue disponible en <a href="/read/index.html">read/index.html</a>. La traducción avanza por tandas: cualquier capítulo que falte aquí está en la edición inglesa.</p>`+"\n", ed.chapterCount())
+	for _, r := range ed.results {
+		fmt.Fprintf(&b, `<h2>%s</h2>`+"\n", html.EscapeString(r.meta.Title))
+		b.WriteString(`<ol class="chapter-list">` + "\n")
+		for _, ch := range r.chapters {
+			fmt.Fprintf(&b, `<li><a href="%s/%s.html"><span class="chapter-list-title">%s</span><span class="chapter-list-excerpt">%s</span></a></li>`+"\n",
+				r.meta.Slug, ch.Slug, html.EscapeString(ch.Title), html.EscapeString(truncateRunes(ch.Excerpt, 160)))
+		}
+		b.WriteString("</ol>\n")
+	}
+	b.WriteString(siteFooter(ctxDepth0ES))
+	b.WriteString("</main>\n</div>\n")
+	b.WriteString(paletteMarkup(ctxDepth0ES))
 	b.WriteString("</body>\n</html>\n")
 	return b.String()
 }
@@ -1786,6 +2078,9 @@ func writePrecache(results []partResult) {
 	}
 	for _, r := range results {
 		paths = append(paths, "read/"+r.meta.Slug+"/index.html")
+	}
+	if _, err := os.Stat("website/read/es/index.html"); err == nil {
+		paths = append(paths, "read/es/index.html")
 	}
 
 	var b strings.Builder
