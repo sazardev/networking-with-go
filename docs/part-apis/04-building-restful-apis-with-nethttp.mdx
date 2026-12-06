@@ -21,11 +21,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"os"
-	"os/signal"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -40,6 +37,10 @@ type Store struct {
 	nextID int
 	tasks  map[int]Task
 }
+
+// errNotFound is a sentinel: handlers test it with errors.Is instead of
+// guessing that any error from the store means "404".
+var errNotFound = errors.New("task not found")
 
 func NewStore() *Store {
 	return &Store{nextID: 1, tasks: make(map[int]Task)}
@@ -69,7 +70,7 @@ func (s *Store) Get(id int) (Task, error) {
 	defer s.mu.Unlock()
 	t, ok := s.tasks[id]
 	if !ok {
-		return Task{}, errors.New("not found")
+		return Task{}, errNotFound
 	}
 	return t, nil
 }
@@ -79,7 +80,7 @@ func (s *Store) Update(id int, done bool) (Task, error) {
 	defer s.mu.Unlock()
 	t, ok := s.tasks[id]
 	if !ok {
-		return Task{}, errors.New("not found")
+		return Task{}, errNotFound
 	}
 	t.Done = done
 	s.tasks[id] = t
@@ -90,7 +91,7 @@ func (s *Store) Delete(id int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.tasks[id]; !ok {
-		return errors.New("not found")
+		return errNotFound
 	}
 	delete(s.tasks, id)
 	return nil
@@ -111,19 +112,30 @@ type API struct {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// The status line is already sent, so this can only be logged.
+		log.Printf("writeJSON: %v", err)
+	}
+}
+
+// fail writes a JSON error body. The message is for humans; clients should
+// branch on the status code, not on this string.
+func fail(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }
 
 func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
+	// Never decode an unbounded body: one client could otherwise stream
+	// gigabytes into memory. 1 MiB is plenty for this API.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
 	var body struct {
 		Text string `json:"text"`
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil || body.Text == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "text is required",
-		})
+		fail(w, http.StatusBadRequest, "text is required")
 		return
 	}
 	task := a.store.Create(body.Text)
@@ -137,63 +149,59 @@ func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "invalid id",
-		})
+		fail(w, http.StatusBadRequest, "invalid id")
 		return
 	}
 	task, err := a.store.Get(id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "task not found",
-		})
-		return
+	switch {
+	case errors.Is(err, errNotFound):
+		fail(w, http.StatusNotFound, "task not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, task)
 	}
-	writeJSON(w, http.StatusOK, task)
 }
 
 func (a *API) updateTask(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "invalid id",
-		})
+		fail(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Done bool `json:"done"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "invalid body",
-		})
+		fail(w, http.StatusBadRequest, "invalid body")
 		return
 	}
 	task, err := a.store.Update(id, body.Done)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "task not found",
-		})
-		return
+	switch {
+	case errors.Is(err, errNotFound):
+		fail(w, http.StatusNotFound, "task not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		writeJSON(w, http.StatusOK, task)
 	}
-	writeJSON(w, http.StatusOK, task)
 }
 
 func (a *API) deleteTask(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "invalid id",
-		})
+		fail(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	if err := a.store.Delete(id); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "task not found",
-		})
-		return
+	switch err := a.store.Delete(id); {
+	case errors.Is(err, errNotFound):
+		fail(w, http.StatusNotFound, "task not found")
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "internal error")
+	default:
+		w.WriteHeader(http.StatusNoContent)
 	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func main() {
@@ -205,9 +213,29 @@ func main() {
 	mux.HandleFunc("PATCH /tasks/{id}", api.updateTask)
 	mux.HandleFunc("DELETE /tasks/{id}", api.deleteTask)
 
-	http.ListenAndServe(":8080", mux)
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
+
+<DeepDive title="Why a bare ListenAndServe is a production bug">`http.ListenAndServe` uses an `http.Server` with every timeout set to zero, which means no timeout at all. A client that opens a connection and sends one byte per minute can hold a file descriptor and a goroutine for as long as it likes; enough of them and the server runs out of both. `ReadHeaderTimeout` alone kills the classic slowloris attack, and the other three bound the rest of a request's life: reading the body, writing the response, and idling between keep-alive requests. The numbers above are a starting point, not a law: tune them to your slowest legitimate client.</DeepDive>
+
+## Status Codes Are Part of the API
+
+The handlers above draw a line you will reuse in every API you write: a malformed request (bad path parameter, unreadable JSON) is `400 Bad Request`; a well-formed request for something that does not exist is `404 Not Found`; an unexpected failure inside your code is `500 Internal Server Error`; a successful create is `201 Created`; a successful delete with nothing left to say is `204 No Content`.
+
+That last one matters for a subtle reason: `DELETE` and `PUT` are idempotent by design. Repeating the same request should leave the server in the same state, which is why a second `DELETE /tasks/1` returning `404` is honest and useful, while a `POST /tasks` that silently creates a duplicate is not. If you want a delete that always succeeds (a "make sure it is gone" operation), return `204` even when the row was already missing, and document that choice. What you should not do is what the first draft of these handlers did: collapse every store error into `404`, which turns a locked mutex or a future database outage into a lie about the client's URL.
+
+The sentinel error is what makes the distinction possible. `errors.Is(err, errNotFound)` asks "is this specifically the not-found error, possibly wrapped?" rather than "is there any error at all?", so unexpected errors still surface as `500` instead of disappearing into a misleading `404`.
 
 **Request:**
 
@@ -260,7 +288,7 @@ Chain them around the mux once, at the top level:
 
 ```go
 handler := loggingMiddleware(recoverMiddleware(mux))
-http.ListenAndServe(":8080", handler)
+// then use handler as the http.Server's Handler field
 ```
 
 Because each middleware only depends on `http.Handler`, you can stack as many as you need, in any order, without touching the handlers themselves.
@@ -274,7 +302,15 @@ Because each middleware only depends on `http.Handler`, you can stack as many as
 Production services should stop accepting new connections and let in-flight requests finish before exiting:
 
 ```go
-srv := &http.Server{Addr: ":8080", Handler: handler}
+// Needs "context", "os/signal" and "syscall" added to the imports.
+srv := &http.Server{
+	Addr:              ":8080",
+	Handler:           handler,
+	ReadHeaderTimeout: 5 * time.Second,
+	ReadTimeout:       15 * time.Second,
+	WriteTimeout:      15 * time.Second,
+	IdleTimeout:       60 * time.Second,
+}
 
 go func() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -288,12 +324,39 @@ ctx, stop := signal.NotifyContext(
 defer stop()
 <-ctx.Done()
 
-shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+shutdownCtx, cancel := context.WithTimeout(
+	context.Background(), 10*time.Second,
+)
 defer cancel()
-srv.Shutdown(shutdownCtx)
+if err := srv.Shutdown(shutdownCtx); err != nil {
+	log.Printf("graceful shutdown: %v", err)
+}
 ```
 
----
+`Shutdown` stops accepting new connections and waits for in-flight requests, which is exactly what you want on a deploy: a client mid-upload gets to finish instead of seeing the connection vanish. The ten-second context is the upper bound: past it, `Shutdown` returns an error and you decide whether to exit anyway. Ignoring that error, as the earlier draft did, means a stuck request can hang your process forever with no record of why.
+
+## Context: The Request's Own Lifetime
+
+Every `*http.Request` carries `r.Context()`, which is canceled the moment the client disconnects or the server shuts down. Passing it into anything slow (a database call, an outbound HTTP request, a queue publish) is what makes cancellation actually propagate:
+
+```go
+upstream, err := http.NewRequestWithContext(
+	r.Context(), http.MethodGet, "https://api.example.com/rates", nil,
+)
+if err != nil {
+	fail(w, http.StatusInternalServerError, "bad upstream request")
+	return
+}
+resp, err := http.DefaultClient.Do(upstream)
+if err != nil {
+	// Includes context.Canceled when the client hung up first.
+	fail(w, http.StatusBadGateway, "upstream unavailable")
+	return
+}
+defer resp.Body.Close()
+```
+
+The same rule applies to the database: `db.QueryRowContext(r.Context(), ...)` instead of `db.QueryRow(...)`. The store in this chapter is in-memory, so it has nothing to cancel, which is why the original code can get away with ignoring the context. The moment a handler talks to Postgres, Redis, or another service, using `context.Background()` instead of `r.Context()` means the work keeps running after the user gave up, and under load that is how a small timeout becomes a pile of orphaned queries.
 
 ## Why Stick to the Standard Library
 
@@ -317,3 +380,13 @@ Yes, and they solve different problems. Per-request recovery (built into `net/ht
 The method-and-wildcard patterns on `http.ServeMux` (`"POST /tasks"`, `"GET /tasks/{id}"`) already get you most of what a router library provides — method matching and path parameters — which is exactly why this chapter could build a full CRUD API without a framework at all. What Gin adds on top is convenience: route grouping, built-in JSON binding and validation, and a larger middleware ecosystem, not capabilities that are fundamentally missing from the standard library.
 
 Next, we'll see how Gin trims that boilerplate down while keeping the same REST principles.
+
+## Key Takeaways
+
+- `net/http` plus `ServeMux` method-and-wildcard patterns is enough for a real CRUD API; a framework buys convenience, not capability.
+- Distinguish `400`, `404`, `500`, `201` and `204` deliberately, and use a sentinel error with `errors.Is` so unexpected failures do not masquerade as missing resources.
+- Always bound what a client can send: `http.MaxBytesReader` before decoding, and a decoder with `DisallowUnknownFields` when strictness helps.
+- A production `http.Server` sets `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout` and `IdleTimeout`; a bare `ListenAndServe` sets none.
+- Propagate `r.Context()` into every slow call so a disconnected client stops the work it started.
+- Middleware is just `func(http.Handler) http.Handler`, so it composes in any order without touching your handlers.
+- Graceful shutdown on `SIGTERM` is what makes deploys invisible: stop accepting, let in-flight requests finish, then exit.
