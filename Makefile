@@ -7,7 +7,7 @@
 # those SVGs; it needs Node.js and is never used by CI.
 PRETTY_PDF ?= pretty-pdf
 
-.PHONY: pdf epub diagrams clean
+.PHONY: pdf epub pdf-es epub-es check-es diagrams clean
 
 pdf:
 	go run tools/diagrams/main.go
@@ -16,6 +16,18 @@ pdf:
 epub:
 	go run tools/diagrams/main.go
 	$(PRETTY_PDF) epub --source build/docs --out networking-with-go.epub
+
+# Spanish edition (docs-es/). It has no Mermaid diagrams of its own yet, so
+# these targets call pretty-pdf directly; add a diagrams step only if a
+# translated chapter introduces a Mermaid block.
+pdf-es:
+	$(PRETTY_PDF) build --config go-pretty-pdf-es.yml --out networking-with-go-es.pdf
+
+epub-es:
+	$(PRETTY_PDF) epub --config go-pretty-pdf-es.yml --out networking-with-go-es.epub
+
+check-es:
+	$(PRETTY_PDF) check --config go-pretty-pdf-es.yml
 
 diagrams:
 	go run tools/diagrams/main.go -render
