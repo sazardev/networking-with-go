@@ -273,6 +273,7 @@ func main() {
 			innerBody := sectionHTML[openTagEnd:]
 
 			newBody, chapterTitle, headings := rewriteHeadings(innerBody, sectionID)
+			newBody = addLazyImages(newBody)
 			chapterSlug := fmt.Sprintf("%02d-%s", i+1, slugify(chapterTitle))
 			bodyHTML := fmt.Sprintf(`<section id="%s">`, sectionID) + newBody
 
@@ -525,6 +526,19 @@ func plainText(s string) string {
 	s = tagStripRe.ReplaceAllString(s, " ")
 	s = html.UnescapeString(s)
 	return strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+}
+
+var imgTagRe = regexp.MustCompile(`<img\b[^>]*>`)
+
+// addLazyImages marks content images as non-blocking: a chapter with many
+// screenshots should not fetch all of them before the reader scrolls.
+func addLazyImages(s string) string {
+	return imgTagRe.ReplaceAllStringFunc(s, func(tag string) string {
+		if strings.Contains(tag, "loading=") {
+			return tag
+		}
+		return strings.Replace(tag, "<img", `<img loading="lazy" decoding="async"`, 1)
+	})
 }
 
 func slugify(s string) string {
