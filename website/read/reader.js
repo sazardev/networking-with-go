@@ -1199,6 +1199,7 @@
     el.innerHTML =
       '<div class="ub-main"><strong>A new version of the book is available.</strong>' +
       '<div class="ub-actions">' +
+      '<a class="ub-all" href="' + root + 'read/whats-new/index.html">All changes</a>' +
       '<button type="button" class="ub-whats">What&rsquo;s new</button>' +
       '<button type="button" class="ub-refresh">Refresh</button>' +
       '<button type="button" class="ub-close" aria-label="Dismiss">&times;</button>' +

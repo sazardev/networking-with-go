@@ -352,6 +352,14 @@ func main() {
 	}
 	writeFile(filepath.Join(topicsDir, "index.html"), renderTopicsPage(results, sidebarTopics, theme))
 
+	changes := writeWhatsNew(results)
+	whatsDir := filepath.Join(outDir, "whats-new")
+	if err := os.MkdirAll(whatsDir, 0o755); err != nil {
+		log.Fatalf("create %s: %v", whatsDir, err)
+	}
+	writeFile(filepath.Join(whatsDir, "index.html"),
+		renderWhatsNewPage(changes, buildSidebar(results, ctxDepth1, "../topics/index.html"), theme))
+
 	data, err := json.MarshalIndent(search, "", "  ")
 	if err != nil {
 		log.Fatalf("marshal search index: %v", err)
@@ -364,7 +372,6 @@ func main() {
 	writePrecache(results)
 	writeLLMS(results)
 	writeLLMSFull(results)
-	writeWhatsNew(results)
 
 	log.Printf("done: %d parts, %d chapters, %d search entries", len(results), totalChapters, len(search))
 }
@@ -1236,6 +1243,7 @@ func writeSitemap(results []partResult, mods map[string]string) {
 	urls = append(urls, urlEntry{siteBase + "/", now, "weekly", "1.0", ogCardURL})
 	urls = append(urls, urlEntry{siteBase + "/read/index.html", now, "weekly", "0.9", cardURLFor("read")})
 	urls = append(urls, urlEntry{siteBase + "/read/topics/index.html", now, "monthly", "0.8", cardURLFor("topics")})
+	urls = append(urls, urlEntry{siteBase + "/read/whats-new/index.html", now, "daily", "0.8", cardURLFor("read")})
 	urls = append(urls, urlEntry{siteBase + "/marketing.html", now, "monthly", "0.6", ogCardURL})
 	urls = append(urls, urlEntry{siteBase + "/resources.html", now, "monthly", "0.6", ogCardURL})
 	for _, r := range results {
@@ -1394,8 +1402,9 @@ type whatsNewEntry struct {
 
 // writeWhatsNew turns recent commits touching docs/ into a small JSON feed the
 // reader's "new version" banner can show: what changed, when, and which
-// chapters it affected.
-func writeWhatsNew(results []partResult) {
+// chapters it affected. It returns the entries so the same data can render the
+// full changelog page.
+func writeWhatsNew(results []partResult) []whatsNewEntry {
 	refs := map[string]whatsNewChapter{}
 	for _, r := range results {
 		for _, ch := range r.chapters {
@@ -1411,7 +1420,7 @@ func writeWhatsNew(results []partResult) {
 	raw, err := cmd.Output()
 	if err != nil {
 		log.Printf("whats-new: git history unavailable (%v); skipping", err)
-		return
+		return nil
 	}
 
 	var entries []whatsNewEntry
@@ -1462,6 +1471,53 @@ func writeWhatsNew(results []partResult) {
 	}
 	writeFile("website/whats-new.json", string(data)+"\n")
 	log.Printf("whats-new: %d recent changes", len(entries))
+	return entries
+}
+
+// renderWhatsNewPage is the full changelog the banner and the landing strip
+// link to: one block per commit, with links to every chapter it touched.
+func renderWhatsNewPage(entries []whatsNewEntry, sidebar, theme string) string {
+	canonical := siteBase + "/read/whats-new/index.html"
+	meta := pageMeta{
+		Title:         "What's new",
+		Description:   "Recent changes to Networking with Go, Made Easy, generated from the book's commit history.",
+		OGTitle:       "What's new — Networking with Go, Made Easy",
+		OGDescription: "Recent chapters and fixes, generated from the book's commit history.",
+		Keywords:      keywordsString(deriveKeywords("what's new changelog updates networking go")),
+		Canonical:     canonical,
+		OGType:        "website",
+		OGImage:       cardURLFor("read"),
+	}
+	var b strings.Builder
+	b.WriteString(pageHead(meta, ctxDepth1, theme))
+	b.WriteString(`<body data-page-type="whats-new">` + "\n")
+	b.WriteString(pageHeader(ctxDepth1))
+	b.WriteString(`<div class="reader-layout">` + "\n")
+	b.WriteString(sidebar)
+	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
+	b.WriteString(`<h1>What's new</h1>` + "\n")
+	b.WriteString(`<p>Every change to the book, newest first, generated from its commit history. Each entry links to the chapters it touched.</p>` + "\n")
+	if len(entries) == 0 {
+		b.WriteString(`<p>The change history is not available in this build.</p>` + "\n")
+	}
+	for _, e := range entries {
+		date := e.Date
+		if len(date) >= 10 {
+			date = date[:10]
+		}
+		fmt.Fprintf(&b, `<div class="changelog-entry"><div class="changelog-date">%s &middot; <code>%s</code></div><h2>%s</h2><ul class="changelog-list">`,
+			html.EscapeString(date), html.EscapeString(e.Hash), html.EscapeString(e.Subject))
+		for _, ch := range e.Chapters {
+			rel := strings.TrimPrefix(ch.URL, "read/")
+			fmt.Fprintf(&b, `<li><a href="../%s">%s</a></li>`, rel, html.EscapeString(ch.Title))
+		}
+		b.WriteString("</ul></div>\n")
+	}
+	b.WriteString(siteFooter(ctxDepth1))
+	b.WriteString("</main>\n</div>\n")
+	b.WriteString(paletteMarkup(ctxDepth1))
+	b.WriteString("</body>\n</html>\n")
+	return b.String()
 }
 
 // topicChapters matches a topic's keywords against chapter titles so the
@@ -1645,11 +1701,12 @@ func siteFooter(ctx linkCtx) string {
       <a href="%sread/index.html">All chapters</a>
       <a href="%smarketing.html">Press kit</a>
       <a href="%sresources.html">Resources</a>
+      <a href="%sread/whats-new/index.html">What's new</a>
       <a href="https://github.com/sazardev/networking-with-go">GitHub</a>
     </nav>
   </div>
 </footer>
-`, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite)
+`, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite, ctx.toSite)
 }
 
 // writePrecache emits the service-worker precache list (paths relative to the
@@ -1715,6 +1772,7 @@ func writePrecache(results []partResult) {
 		"read/reader.js?v=" + readerAssetStamp,
 		"read/search-index.json",
 		"read/topics/index.html",
+		"read/whats-new/index.html",
 		"assets/og-card.png",
 		"assets/fonts/geist-sans-latin-400-normal.woff2",
 		"assets/fonts/geist-sans-latin-500-normal.woff2",
