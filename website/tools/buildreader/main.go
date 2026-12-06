@@ -800,7 +800,8 @@ func pageHead(m pageMeta, ctx linkCtx, theme string) string {
 }
 
 func pageHeader(ctx linkCtx) string {
-	return fmt.Sprintf(`<div class="reading-progress" id="reading-progress"></div>
+	return fmt.Sprintf(`<a class="skip-link" href="#main-content">Skip to content</a>
+<div class="reading-progress" id="reading-progress"></div>
 <header class="reader-top">
   <div class="reader-top-left">
     <button id="sidebar-toggle" type="button" aria-label="Toggle contents">&#9776;</button>
@@ -985,7 +986,7 @@ func renderChapterPage(ch chapterEntry, p part, prev, next *flatRef, globalPos i
 	b.WriteString(pageHeader(ctxDepth1))
 	b.WriteString(`<div class="reader-layout">` + "\n")
 	b.WriteString(sidebar)
-	b.WriteString(`<main class="reader-content">` + "\n")
+	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
 	b.WriteString(breadcrumbHTML(ctxDepth1, p, &ch))
 	b.WriteString(shareBarHTML(canonical, ch.Title))
 	b.WriteString(ch.BodyHTML)
@@ -1016,7 +1017,7 @@ func renderPartIndexPage(r partResult, sidebar, theme string) string {
 	b.WriteString(pageHeader(ctxDepth1))
 	b.WriteString(`<div class="reader-layout">` + "\n")
 	b.WriteString(sidebar)
-	b.WriteString(`<main class="reader-content">` + "\n")
+	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
 	b.WriteString(breadcrumbHTML(ctxDepth1, r.meta, nil))
 	fmt.Fprintf(&b, "<h1>%s</h1>\n<p>%s</p>\n", html.EscapeString(r.meta.Title), html.EscapeString(r.meta.Desc))
 	b.WriteString(`<ol class="chapter-list">` + "\n")
@@ -1055,7 +1056,7 @@ func renderIndexPage(results []partResult, sidebar, theme string) string {
 	b.WriteString(pageHeader(ctxDepth0))
 	b.WriteString(`<div class="reader-layout">` + "\n")
 	b.WriteString(sidebar)
-	b.WriteString(`<main class="reader-content">` + "\n")
+	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
 	b.WriteString(`<h1>Read Networking with Go, Made Easy — online</h1>` + "\n")
 	fmt.Fprintf(&b, `<p>All %d chapters, eight parts, right in the browser — same content as the PDF, same fonts, always in sync with the latest edit.</p>`+"\n", totalChapters)
 	b.WriteString(`<div class="part-grid">` + "\n")
@@ -1280,7 +1281,7 @@ func renderTopicsPage(results []partResult, sidebar, theme string) string {
 	b.WriteString(pageHeader(ctxDepth1))
 	b.WriteString(`<div class="reader-layout">` + "\n")
 	b.WriteString(sidebar)
-	b.WriteString(`<main class="reader-content">` + "\n")
+	b.WriteString(`<main class="reader-content" id="main-content">` + "\n")
 	b.WriteString(`<h1>Browse by Topic</h1>` + "\n")
 	b.WriteString(`<p>Each topic below is generated from the chapters that cover it — click one to jump straight to the list of matching chapters.</p>` + "\n")
 	for _, t := range topics {

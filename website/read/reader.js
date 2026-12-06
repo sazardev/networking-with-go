@@ -723,6 +723,28 @@
   });
 })();
 
+/* Copy button on every code block. */
+(function () {
+  var content = document.querySelector('.reader-content');
+  if (!content || !navigator.clipboard) return;
+  content.querySelectorAll('pre > code').forEach(function (code) {
+    var pre = code.parentElement;
+    if (code.classList.contains('language-mermaid')) return;
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'copy-code';
+    btn.textContent = 'Copy';
+    btn.setAttribute('aria-label', 'Copy code');
+    btn.addEventListener('click', function () {
+      navigator.clipboard.writeText(code.textContent).then(function () {
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+      });
+    });
+    pre.appendChild(btn);
+  });
+})();
+
 /* Estimated reading time for chapter pages (~200 wpm). */
 (function () {
   var el = document.getElementById('reading-time');
