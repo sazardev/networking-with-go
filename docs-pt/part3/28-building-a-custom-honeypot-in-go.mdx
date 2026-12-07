@@ -1,0 +1,138 @@
+---
+id: "[5.28.0]"
+title: "Construindo um Honeypot Personalizado em Go"
+---
+
+# Construindo um Honeypot Personalizado em Go
+
+> Um honeypot é um cofre falso ao lado do verdadeiro, equipado com um alarme e uma câmera. Ninguém com negócios legítimos tem motivo para abri-lo, então qualquer interação com ele - por definição - merece investigação. Essa única propriedade é o que torna os honeypots uma ferramenta de detecção de alto sinal e baixo ruído comparada a quase todo o resto nesta parte do livro.
+
+---
+
+## Para Que Serve um Honeypot
+
+Um honeypot é um sistema chamariz exposto de propósito para atrair e registrar interações não autorizadas. Como um honeypot bem implantado não tem função legítima, toda conexão a ele é inerentemente suspeita - não há uma linha de base de "usuário normal" da qual distinguir ruído, que é exatamente o problema de fadiga de alertas que torna o ajuste de regras de IDS e SIEM (vistos antes nesta parte) genuinamente difícil. Os honeypots contornam esse problema quase por completo.
+
+**Honeypots de baixa interação** simulam apenas o suficiente da superfície de um serviço (um banner, um prompt de login) para registrar tentativas de conexão e interação básica sem expor nenhuma funcionalidade real que um atacante pudesse de fato explorar - simples de construir e muito seguros de executar. **Honeypots de alta interação** executam serviços ou sistemas operacionais reais (mas isolados e fortemente monitorados), capturando dados comportamentais muito mais ricos ao custo de risco operacional e complexidade significativamente maiores, já que um serviço real pode mesmo ser explorado se o isolamento falhar.
+
+Honeypots também cumprem um propósito de pesquisa distinto além da detecção: capturar as ferramentas, credenciais e técnicas reais que atacantes tentam contra um determinado tipo de serviço, o que alimenta diretamente as práticas de análise de malware e inteligência de ameaças vistas antes nesta parte.
+
+<Warning title="Isolamento e Cuidado Legal Não São Opcionais">Um honeypot deve rodar em um segmento de rede isolado, sem rota para sistemas de produção ou dados sensíveis - trate-o como território hostil que, por desenho, atrairá atacantes. Registrar a entrada do atacante pode, por si só, levantar considerações legais de privacidade e do tipo escuta telefônica, dependendo da jurisdição e do que for capturado, então evite registrar além do necessário para detecção e análise, e obtenha aprovação explícita antes de implantar um honeypot em qualquer rede que você não controle totalmente. Nunca implante um honeypot que um usuário legítimo possa plausivelmente confundir com um sistema de produção real - isso é um passivo, não uma ferramenta de detecção.</Warning>
+
+---
+
+## Implementação em Go: um Honeypot SSH de Baixa Interação
+
+Um honeypot mínimo, mas genuinamente útil, precisa de surpreendentemente pouco código: escutar na porta que um serviço real usaria, apresentar um banner convincente, capturar o que o cliente que se conecta enviar e registrar tudo com estrutura suficiente para alimentar um SIEM.
+
+```go
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"log/slog"
+	"net"
+	"os"
+	"time"
+)
+
+// Event is a single recorded interaction with the honeypot, structured
+// for direct ingestion by a SIEM or log pipeline.
+type Event struct {
+	Timestamp time.Time `json:"timestamp"`
+	SourceIP  string    `json:"source_ip"`
+	Banner    string    `json:"banner_sent"`
+	Input     string    `json:"input_received"`
+}
+
+const fakeBanner = "SSH-2.0-OpenSSH_8.9\r\n"
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	ln, err := net.Listen("tcp", ":2222")
+	if err != nil {
+		logger.Error("failed to start honeypot listener", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("honeypot listening", "addr", ln.Addr().String())
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go handleSession(conn, logger)
+	}
+}
+
+func handleSession(conn net.Conn, logger *slog.Logger) {
+	defer conn.Close()
+	// Bound how long any single connection can occupy a goroutine -
+	// a honeypot is an attractive target for simple resource exhaustion.
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	conn.Write([]byte(fakeBanner))
+
+	scanner := bufio.NewScanner(conn)
+	var input string
+	if scanner.Scan() {
+		input = scanner.Text()
+	}
+
+	event := Event{
+		Timestamp: time.Now().UTC(),
+		SourceIP:  host,
+		Banner:    fakeBanner,
+		Input:     input,
+	}
+	payload, _ := json.Marshal(event)
+	logger.Info("honeypot interaction recorded", "event", string(payload))
+}
+```
+
+Isso deliberadamente não faz mais nada: nunca autentica uma sessão real, nunca executa o que o cliente envia e nunca expõe qualquer sistema de arquivos ou shell real. O valor está inteiramente na linha de log que produz - um IP de origem real, um carimbo de data/hora real e os bytes exatos que um scanner automatizado ou atacante humano enviou logo após ver o que parece um banner SSH real, o que muitas vezes basta por si só para identificar ferramentas de varredura conhecidas ou scripts de credential stuffing pela sua primeira mensagem característica.
+
+---
+
+## O Que Fazer com os Dados
+
+Um honeypot só produz valor quando sua saída chega de fato a algo que age com base nela. Os eventos JSON estruturados acima se encaixam naturalmente no mesmo pipeline de normalização de SIEM descrito antes nesta parte: IPs de origem vistos atingindo o honeypot são fortes candidatos a uma blocklist automática (uma aplicação das práticas de automação de segurança do capítulo anterior), e padrões de entrada únicos merecem comparação com assinaturas conhecidas de ferramentas de ataque ou feeds de inteligência de ameaças.
+
+Como nada legítimo jamais conversa com um honeypot, até um único acerto merece um alerta - um contraste forte com o ajuste de IDS em produção, onde o desafio inteiro é separar verdadeiros positivos raros de um volume muito maior de tráfego normal.
+
+---
+
+## Estendendo o Conceito
+
+O mesmo esqueleto se generaliza para qualquer serviço que valha a pena iscar: um painel administrativo HTTP falso que registra cada caminho de requisição e tentativa de credencial, um listener de banco de dados falso que registra tentativas de conexão e qualquer texto de consulta enviado antes da conexão ser fechada, ou vários serviços falsos rodando simultaneamente em um único host para ampliar a rede. Em todos os casos, o princípio de design permanece o mesmo: superfície convincente o bastante para atrair interação, zero funcionalidade real por trás dela e registro estruturado de tudo o que acontece.
+
+---
+
+## Perguntas Frequentes
+
+**É legal rodar um honeypot que captura o IP de um atacante e os bytes exatos que ele enviou?**
+Em geral é uma prática sólida em infraestrutura que você possui e controla, mas o aviso do capítulo é deliberado: registrar a entrada do atacante pode esbarrar em leis de privacidade ou do tipo escuta telefônica, dependendo da jurisdição e exatamente do que for capturado, então a postura mais segura é registrar apenas o que sustenta detecção e análise, isolar o honeypot completamente de produção e dados sensíveis e obter aprovação explícita antes de implantá-lo em qualquer rede que não seja inequivocamente sua para testar.
+
+**Posso simplesmente apontar o honeypot SSH para uma rede de produção movimentada para pegar mais atacantes mais rápido?**
+Não - isso vai diretamente contra o requisito de isolamento que este capítulo trata como não negociável. Um honeypot precisa ficar em um segmento sem rota para sistemas de produção, justamente porque existe para atrair tráfego hostil; colocá-lo perto de infraestrutura real transforma uma ferramenta de detecção em um passivo no momento em que o isolamento tiver sequer uma brecha.
+
+**As goroutines do listener do meu honeypot parecem acumular sob uma rajada de varredura automatizada - o que está acontecendo?**
+Verifique se toda conexão realmente recebe um deadline limitado, como `handleSession` faz com `conn.SetDeadline`. Sem isso, um cliente que abre uma conexão e simplesmente nunca envia nada pode prender uma goroutine aberta indefinidamente, e como um honeypot é um alvo inerentemente atraente para exatamente esse tipo de esgotamento de recursos, um deadline ausente ou generoso demais costuma ser a primeira coisa a checar.
+
+**Por que até um único acerto no honeypot merece um alerta, quando um IDS real trataria um acerto como ruído?**
+Porque um honeypot não tem linha de base de tráfego legítimo contra a qual se proteger de falsos positivos, para começar. Um IDS precisa separar ataques verdadeiros raros de um volume muito maior de atividade comum de usuários, mas nada legítimo tem motivo para jamais conversar com um serviço chamariz, então todo o problema de ajuste que torna a detecção em produção difícil simplesmente não se aplica aqui.
+
+**Como este capítulo sobre honeypot se conecta ao capítulo de automação de segurança logo antes dele?**
+De forma muito direta - a saída JSON estruturada do honeypot é exatamente o tipo de fluxo de eventos pré-processado que os padrões de automação do capítulo anterior foram feitos para consumir. Um IP de origem visto atingindo o honeypot é um candidato forte, de baixo índice de falsos positivos, para o tipo de ação automatizada e reversível de contenção (como um bloqueio temporário de firewall) descrito lá, já que um acerto no honeypot carrega desde já muito mais certeza do que o gatilho típico de automação.
+
+---
+
+## Resumo
+
+- O valor central de um honeypot é que qualquer interação com ele é inerentemente suspeita, contornando o problema de ajuste de falsos positivos que domina a maioria das outras ferramentas de detecção.
+- Honeypots de baixa interação são simples e seguros; honeypots de alta interação capturam dados mais ricos com risco operacional significativamente maior.
+- Isolamento de sistemas de produção e atenção cuidadosa ao que é registrado não são negociáveis antes da implantação.
+- Um honeypot funcional pode ser construído sem nada além da biblioteca padrão do Go: `net` para o listener, `bufio` para ler a entrada e `log/slog` com `encoding/json` para saída estruturada pronta para SIEM.

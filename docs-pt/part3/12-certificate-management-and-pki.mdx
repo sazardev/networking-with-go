@@ -1,0 +1,178 @@
+---
+id: "[5.12.0]"
+title: "Gerenciamento de Certificados e PKI"
+---
+
+# Gerenciamento de Certificados e PKI
+
+> "TLS promete que a fechadura da porta é de verdade. Um certificado é a papelada com firma reconhecida provando que o chaveiro que a instalou é quem diz ser. PKI é todo o sistema de cartórios que faz essa papelada merecer confiança."
+
+---
+
+**Onde isto se encaixa:** O Capítulo 3.19 cobre o uso de TLS em Go e o Capítulo 5.11 cobre a configuração de TLS. Este capítulo trata da maquinaria de confiança por baixo dos dois: o que um certificado atesta, como uma cadeia se valida, como gerar e rotacionar certificados, e as formas pelas quais a PKI falha.
+
+## Por que o TLS precisa de certificados, afinal
+
+O Capítulo 5.11 mostrou que o TLS criptografa e autentica uma conexão — mas autentica *para quem*? A criptografia sozinha não prova que você está falando com o servidor certo; um atacante realizando um ataque man-in-the-middle (Capítulo 5.3) pode muito bem criptografar o tráfego também, só que com ele mesmo no meio. Um **certificado** é o que fecha essa lacuna: uma declaração assinada que vincula uma chave pública a uma identidade (tipicamente um nome de domínio), emitida por uma parte em que o cliente já confia.
+
+**PKI (Public Key Infrastructure)** é todo o sistema ao redor que torna os certificados significativos: as autoridades certificadoras (CAs) que os emitem e assinam, o modelo de cadeia de confiança que permite a um cliente verificar um certificado que nunca viu antes, e os mecanismos (expiração, revogação) que limitam por quanto tempo um certificado comprometido ou emitido indevidamente continua perigoso.
+
+---
+
+## A cadeia de confiança
+
+Um certificado raramente existe sozinho — ele faz parte de uma **cadeia**:
+
+- **Certificado da CA raiz** — autoassinado, e pré-instalado nos armazenamentos de confiança dos sistemas operacionais e dos navegadores. As CAs raiz são protegidas com extremo cuidado justamente porque comprometer uma delas mina a confiança em todo certificado que ela já emitiu.
+- **Certificado(s) de CA intermediária** — assinados pela raiz (ou por outra intermediária), usados para de fato emitir certificados de entidade final no dia a dia, para que a própria chave da raiz raramente precise ser usada diretamente.
+- **Certificado folha (entidade final)** — o certificado do servidor real, assinado por uma intermediária, apresentado durante o handshake TLS.
+
+Verificar um certificado significa percorrer essa cadeia para cima: o certificado folha foi assinado por uma intermediária que o cliente reconhece, e essa intermediária foi assinada por uma raiz que já está no armazenamento de confiança? Se cada elo se sustenta e nenhum dos certificados expirou ou foi revogado, a cadeia é confiável.
+
+<DeepDive title="Por que as intermediárias existem, afinal">Se todo certificado de servidor fosse assinado diretamente por uma raiz, a chave privada da raiz precisaria estar online e ser usada o tempo todo — uma superfície de ataque enorme para a chave mais sensível de todo o sistema. As intermediárias deixam a raiz offline quase o tempo inteiro, usada raramente só para assinar novas intermediárias, enquanto a emissão do dia a dia acontece por chaves que são mais fáceis de rotacionar ou revogar se algo der errado.</DeepDive>
+
+---
+
+## Trabalhando com certificados em Go: `crypto/x509`
+
+O pacote `crypto/x509` da biblioteca padrão analisa, verifica e constrói certificados. Uma tarefa comum é inspecionar os campos-chave de um certificado — emissor, validade e os nomes de host para os quais ele é válido:
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"log"
+)
+
+func inspect(host string) error {
+	conn, err := tls.Dial("tcp", host+":443", &tls.Config{ServerName: host})
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer conn.Close()
+
+	certs := conn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return fmt.Errorf("no certificate presented")
+	}
+	leaf := certs[0]
+
+	fmt.Printf("Subject:     %s\n", leaf.Subject)
+	fmt.Printf("Issuer:      %s\n", leaf.Issuer)
+	fmt.Printf("Valid from:  %s\n", leaf.NotBefore)
+	fmt.Printf("Valid until: %s\n", leaf.NotAfter)
+	fmt.Printf("DNS names:   %v\n", leaf.DNSNames)
+
+	// Verify explicitly against the system trust store, independent of
+	// whatever tls.Dial already did during the handshake itself. Real
+	// leaf certificates are almost never signed directly by a root (see
+	// the chain-of-trust section above), so the intermediates the server
+	// presented alongside the leaf must be added to the pool — otherwise
+	// Verify fails with "certificate signed by unknown authority" even
+	// for a perfectly valid certificate.
+	intermediates := x509.NewCertPool()
+	for _, cert := range certs[1:] {
+		intermediates.AddCert(cert)
+	}
+	opts := x509.VerifyOptions{DNSName: host, Intermediates: intermediates}
+	if _, err := leaf.Verify(opts); err != nil {
+		return fmt.Errorf("verification failed: %w", err)
+	}
+	return nil
+}
+
+func main() {
+	if err := inspect("example.com"); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("certificate verified successfully")
+}
+```
+
+`leaf.Verify` reconstrói e verifica a cadeia de forma independente, o que é útil sempre que você precisa validar um certificado fora do caminho normal do handshake TLS — por exemplo, auditando um certificado retirado do armazenamento antes de implantá-lo.
+
+---
+
+## Gerando um certificado autoassinado para testes locais
+
+Desenvolvimento local e trabalho de laboratório muitas vezes precisam de um certificado sem envolver uma CA real:
+
+```go
+package main
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"time"
+)
+
+func main() {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature |
+			x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+
+	// Self-signed: the certificate is signed with its own key, so template
+	// is passed as both the certificate to create and the "parent" signer.
+	der, err := x509.CreateCertificate(
+		rand.Reader, &template, &template, &key.PublicKey, key,
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	certOut, _ := os.Create("cert.pem")
+	pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certOut.Close()
+
+	keyOut, _ := os.Create("key.pem")
+	pem.Encode(keyOut, &pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	keyOut.Close()
+}
+```
+
+Isso produz exatamente o par `cert.pem`/`key.pem` que o servidor TLS do Capítulo 5.11 espera. Um certificado autoassinado como este vai falhar na verificação normal de cadeia para qualquer um que não seja você — o que é correto e esperado. Ele é feito para testes locais, não para nada em que um cliente real deva confiar sem adicioná-lo deliberadamente a um pool de raízes personalizado.
+
+---
+
+## Revogação e rotação
+
+Certificados expiram de propósito — `NotAfter` limita por quanto tempo um certificado emitido indevidamente ou comprometido pode causar dano, e é por isso que a renovação automatizada (amplamente disponível por meio do protocolo ACME usado por muitas CAs) se tornou a norma em vez da renovação anual manual e facilmente esquecida. Para certificados que precisam ser invalidados *antes* de sua expiração — uma chave privada comprometida, por exemplo — as CAs publicam **CRLs (Certificate Revocation Lists)** ou dão suporte a consultas **OCSP (Online Certificate Status Protocol)** para que os clientes possam verificar a validade atual além da mera data de expiração.
+
+<Warning title="Um certificado expirado é uma indisponibilidade que você mesmo causou">Diferente da maioria das falhas de segurança, um certificado expirando em silêncio é totalmente previsível e totalmente evitável — acompanhe as datas de expiração de cada certificado que você opera, alerte bem antes da expiração e prefira a renovação automatizada a um lembrete de calendário.</Warning>
+
+## Perguntas frequentes
+
+**Se o TLS já criptografa a conexão, por que ainda preciso de um certificado?**
+Porque a criptografia sozinha não te diz *para quem* você está criptografando — um atacante executando um ataque man-in-the-middle também pode criptografar o tráfego, só que com ele mesmo no meio. Um certificado é o que fecha essa lacuna específica: uma declaração assinada que vincula uma chave pública a uma identidade, e é por isso que o handshake TLS do Capítulo 5.11 é tão confiável quanto a cadeia de certificados que o sustenta.
+
+**Por que se dar ao trabalho de ter CAs intermediárias — por que todo certificado de servidor não pode simplesmente ser assinado diretamente pela raiz?**
+Porque isso significaria que a chave privada da raiz, a chave mais sensível de toda a cadeia de confiança, precisaria estar online e em uso ativo o tempo todo, transformando-a em uma superfície de ataque enorme e tentadora. As intermediárias deixam a raiz offline quase o tempo inteiro, trazida para fora raramente só para assinar novas intermediárias, enquanto o trabalho do dia a dia de emitir certificados acontece por meio de chaves muito mais fáceis de rotacionar ou revogar se alguma for comprometida.
+
+**Meu certificado autoassinado do exemplo de teste local funciona no meu próprio cliente de teste mas é rejeitado por todo mundo — tem algo quebrado?**
+Não, esse é exatamente o comportamento correto, não um bug. Um certificado autoassinado não é respaldado por nenhuma CA em que um cliente normal já confie, então a verificação de cadeia falha para qualquer um, exceto um cliente que tenha sido deliberadamente instruído a confiar nele — tipicamente adicionando-o a um pool `RootCAs` personalizado. Ele é feito para desenvolvimento local e trabalho de laboratório, nunca para algo em que um cliente real deva confiar por padrão.
+
+**Qual é a diferença real entre um certificado expirar e um certificado ser revogado?**
+Expiração é um limite agendado e embutido — `NotAfter` limita antecipadamente por quanto tempo qualquer certificado pode ser confiável, emitido indevidamente ou não. Revogação é uma resposta ativa e não agendada a algo que deu errado antes de essa data chegar, como uma chave privada comprometida, comunicada aos clientes por meio de CRLs ou consultas OCSP para que possam rejeitar um certificado que tecnicamente ainda não expirou, mas que não deveria mais ser confiável.

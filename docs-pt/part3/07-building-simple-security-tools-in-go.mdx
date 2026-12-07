@@ -1,0 +1,167 @@
+---
+id: "[5.7.0]"
+title: "Construindo ferramentas de segurança simples em Go"
+---
+
+# Construindo ferramentas de segurança simples em Go
+
+> "Um carpinteiro não compra um martelo para cada trabalho — às vezes o conserto mais rápido é aquele que você mesmo faz, sob medida exata para o problema à sua frente."
+
+---
+
+## Por que fazer o seu próprio
+
+Suítes de segurança de nível profissional (Nessus, Burp Suite, Nmap) existem por um motivo, e nada aqui pretende substituí-las. Mas uma enorme quantidade do trabalho diário de segurança é pequena, específica e repetitiva — "verifique cada serviço da nossa frota para esta configuração incorreta específica", "confirme se esta lista de hosts ainda tem X aberto", "garanta que nenhum dos nossos endpoints públicos regrediu neste header". Esse é exatamente o tipo de tarefa em que um programa Go de 50 linhas que você entende por completo vence recorrer a uma ferramenta pesada com curva de aprendizado.
+
+Go é particularmente adequado para isso: um único binário estático, uma biblioteca padrão que já cobre HTTP, TLS e sockets TCP/UDP, e goroutines que tornam "verificar mil coisas concorrentemente" quase de graça de escrever.
+
+---
+
+## Objetivos de projeto para uma ferramenta de segurança pequena
+
+Seja o que for que a ferramenta verifique, alguns hábitos a tornam confiável e reutilizável:
+
+- **Somente leitura por padrão.** Uma ferramenta que apenas observa e reporta é segura de rodar amplamente; uma que muda estado exige muito mais cautela e opt-in explícito.
+- **Limitada e educada.** Timeouts em cada chamada de rede, limites de concorrência e respeito ao alvo — a própria ferramenta não deve se tornar uma fonte de negação de serviço (Capítulo 5.3).
+- **Saída estruturada.** Mesmo uma ferramenta simples deve produzir saída que outro programa (ou um humano escaneando um relatório) consiga interpretar de forma confiável.
+- **Falhe alto, não em silêncio.** Uma verificação que dá erro deve dizer isso claramente em vez de ser indistinguível de "passou".
+
+---
+
+## Implementação em Go: um auditor de headers de segurança HTTP
+
+Uma ferramenta pequena e genuinamente útil: verificar se um endpoint web define os headers de resposta HTTP que reduzem de forma significativa a superfície de ataque comum de clientes web (clickjacking, MIME-sniffing, downgrade de protocolo). Isso complementa o scanner do Capítulo 5.4 e o sniffer do Capítulo 5.5 sem duplicar nenhum dos dois — ela funciona inteiramente na camada HTTP.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+)
+
+// headerCheck describes one security-relevant header and how to judge it.
+type headerCheck struct {
+	Name        string
+	Description string
+	Required    bool
+}
+
+var checks = []headerCheck{
+	{
+		Name:        "Strict-Transport-Security",
+		Description: "forces browsers to use HTTPS on future visits",
+		Required:    true,
+	},
+	{
+		Name:        "X-Content-Type-Options",
+		Description: "prevents MIME-type sniffing (expect \"nosniff\")",
+		Required:    true,
+	},
+	{
+		Name:        "X-Frame-Options",
+		Description: "mitigates clickjacking via framing",
+		Required:    false,
+	},
+	{
+		Name:        "Content-Security-Policy",
+		Description: "restricts which sources can execute/load content",
+		Required:    false,
+	},
+}
+
+// audit fetches the target URL and reports which security headers are present.
+func audit(url string) error {
+	client := http.Client{Timeout: 5 * time.Second}
+
+	resp, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	fmt.Printf("Auditing %s (status %d)\n", url, resp.StatusCode)
+	for _, c := range checks {
+		value := resp.Header.Get(c.Name)
+		status := "MISSING"
+		if value != "" {
+			status = "present: " + value
+		}
+		flag := ""
+		if value == "" && c.Required {
+			flag = "  <-- recommended"
+		}
+		fmt.Printf("  %-28s %s%s\n", c.Name, status, flag)
+	}
+	return nil
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: headercheck <https://target-url>")
+		os.Exit(1)
+	}
+	if err := audit(os.Args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+```
+
+Pontos que vale a pena entender:
+
+- **`http.Client{Timeout: ...}`** garante que um endpoint lento ou travado não possa parar a ferramenta indefinidamente — um hábito essencial para qualquer coisa que saia pela rede.
+- **Ler `resp.Header.Get(...)`** é tudo o que é preciso para verificar a presença de um header; a ferramenta nunca precisa tocar no corpo da resposta para fazer este trabalho específico.
+- A ferramenta é **somente leitura** — um único `GET` — então é seguro rodá-la rotineiramente contra os seus próprios serviços, até em CI, sem qualquer risco de efeitos colaterais.
+
+Esse mesmo esqueleto — buscar, inspecionar, reportar — se estende naturalmente: verificar cookies sem os atributos `Secure` ou `HttpOnly`, conferir se uma cadeia de redirecionamento sempre termina em HTTPS, ou confirmar se a data de expiração de um certificado está confortavelmente no futuro (o que se liga diretamente ao material de gerenciamento de certificados do Capítulo 5.12).
+
+---
+
+## Estendendo o padrão: verificações concorrentes de frota
+
+O verdadeiro retorno de escrever isso em Go aparece quando você precisa verificar muitos alvos, não um:
+
+```go
+func auditAll(urls []string) {
+	var wg sync.WaitGroup
+	for _, u := range urls {
+		wg.Add(1)
+		go func(u string) {
+			defer wg.Done()
+			if err := audit(u); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", u, err)
+			}
+		}(u)
+	}
+	wg.Wait()
+}
+```
+
+(Este trecho pressupõe que `"sync"` foi importado junto com os pacotes acima.) Uma frota de cem endpoints que levaria minutos para verificar sequencialmente termina em aproximadamente o tempo da única requisição mais lenta — o mesmo padrão de concorrência usado pelo scanner no Capítulo 5.4.
+
+---
+
+## Perguntas frequentes
+
+**Por que escrever um auditor de headers em vez de simplesmente usar Burp Suite ou Nessus?**
+As duas ferramentas fazem isso e muito mais, mas são pesadas demais para uma pergunta tão estreita — "a nossa frota ainda define HSTS depois da mudança de configuração da semana passada" não precisa de uma suíte completa de varredura sendo levantada, precisa de um programa de cinquenta linhas que você consegue ler de ponta a ponta e confiar por completo. O ponto deste capítulo não é substituir ferramentas profissionais, é reconhecer quando um script pequeno e feito sob medida é genuinamente a escolha mais rápida e mais auditável.
+
+**É seguro apontar esta ferramenta para um site que eu não controlo?**
+Um único `GET` somente leitura contra os headers de um site público é praticamente o menor risco possível em sondagem de rede, mas "baixo risco" não é o mesmo que "sempre ok" — rodá-lo contra os seus próprios serviços, um alvo de laboratório ou qualquer coisa que você tenha autorização explícita para testar é o padrão seguro que este livro mantém do início ao fim. Se você alguma vez não tiver certeza se verificar os headers de um terceiro cruza uma linha, trate essa incerteza como a sua resposta e fique nos sistemas que são seus ou para os quais você tem permissão.
+
+**O que acontece se o alvo estiver lento ou simplesmente nunca responder?**
+É exatamente disso que `http.Client{Timeout: 5 * time.Second}` protege — sem ele, um único endpoint travado poderia parar a auditoria inteira indefinidamente, o que é especialmente perigoso quando você está verificando uma frota de cem alvos concorrentemente. Se você vir a ferramenta travar apesar do timeout, confira se está usando o timeout do cliente em vez de contar com um cancelamento de contexto que você nunca configurou, já que é fácil confundir os dois.
+
+**Um header aparece como MISSING mas eu tenho certeza de que o servidor o envia — o que está acontecendo?**
+Verifique primeiro diferenças de maiúsculas/minúsculas e proxy: `resp.Header.Get` não diferencia maiúsculas de minúsculas, então raramente esse é o culpado, mas um proxy reverso, CDN ou balanceador de carga na frente do servidor real pode remover ou reescrever headers silenciosamente antes que eles cheguem ao seu cliente. Rode a verificação novamente diretamente contra o servidor de origem, se puder, e compare — um header que existe na origem mas falta na borda é, por si só, um achado útil.
+
+---
+
+## Onde uma ferramenta como esta se encaixa
+
+Ferramentas pequenas e feitas sob medida como esta são exatamente o que alimenta a fase de reconhecimento de um teste de penetração (Capítulo 5.8), o que uma equipe de segurança roda em um cronograma para pegar desvio de configuração, e o que um respondedor de incidentes pega quando precisa de uma resposta muito específica *agora* em vez de esperar a próxima execução agendada de um scanner pesado.
+
+<Axiom>A melhor ferramenta de segurança costuma ser a menor que responde exatamente à pergunta que você está fazendo — nada mais, e nada que você não entenda por completo.</Axiom>

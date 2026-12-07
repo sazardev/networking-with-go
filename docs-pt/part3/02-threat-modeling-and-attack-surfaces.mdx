@@ -1,0 +1,137 @@
+---
+id: "[5.2.0]"
+title: "Modelagem de Ameaças e Superfícies de Ataque"
+---
+
+# Modelagem de Ameaças e Superfícies de Ataque
+
+> "Antes de recomendar uma única fechadura, um chaveiro percorre o prédio inteiro: cada porta, cada janela, cada respiradouro grande o suficiente para um gato. Modelagem de ameaças é essa caminhada, feita para software."
+
+---
+
+## Por que chutar quando você pode modelar?
+
+É tentador proteger um sistema por intuição: "vamos adicionar um firewall", "vamos exigir senhas", "vamos ligar o HTTPS". São todas boas ideias, mas, aplicadas sem um modelo do que você está realmente defendendo, são chutes. A modelagem de ameaças substitui o chute por um processo repetível: liste o que você tem, liste como isso pode ser alcançado, liste o que pode dar errado e decida o que vale a pena corrigir primeiro.
+
+Para software de rede especificamente, isso importa porque a superfície de ataque raramente é visível apenas pelo código. Um serviço Go pode ter um handler HTTP óbvio, mas também um endpoint de health check, uma porta de métricas, uma rota de debug pprof deixada ligada por padrão e uma conexão de banco de dados que confia em qualquer coisa na sub-rede interna. Modelagem de ameaças é como você encontra tudo isso antes que outra pessoa encontre.
+
+---
+
+## Vocabulário central
+
+- **Ativo:** qualquer coisa que valha a pena proteger — dados, uma credencial, uma API, o próprio uptime.
+- **Ator (ou agente de ameaça):** qualquer pessoa que possa atacar o ativo — um scanner oportunista, um concorrente, um insider malicioso, uma botnet automatizada.
+- **Ameaça:** uma forma específica pela qual um ator poderia prejudicar um ativo (por exemplo, "um ator não autenticado lê registros de clientes pela API de relatórios").
+- **Vulnerabilidade:** a fraqueza específica que torna uma ameaça possível (por exemplo, "a API de relatórios não verifica tokens de autenticação").
+- **Superfície de ataque:** o conjunto completo de pontos em que um ator poderia interagir com o seu sistema para tentar um ataque.
+- **Risco:** a combinação de quão provável é uma ameaça e quanto dano ela causaria se se concretizasse.
+
+A modelagem de ameaças é o processo de percorrer esses itens em ordem: ativos, depois superfície de ataque, depois ameaças contra essa superfície e, por fim, quais dessas ameaças importam o suficiente para agir.
+
+---
+
+## STRIDE: um framework prático de ameaças
+
+Um dos modelos mais ensinados para enumerar ameaças é o **STRIDE**, que oferece seis categorias para verificar um sistema:
+
+<DeepDive title="As categorias do STRIDE">**Spoofing** (falsificação de identidade) — fingir ser algo ou alguém que você não é (um servidor falso, um IP de origem forjado, um token de sessão roubado). **Tampering** (adulteração) — modificar dados ou código em trânsito ou em repouso sem autorização. **Repudiation** (repúdio) — poder negar ter realizado uma ação, porque nada a registrou. **Information disclosure** (divulgação de informações) — expor dados a alguém não autorizado a vê-los. **Denial of service** (negação de serviço) — degradar ou bloquear o acesso legítimo a um serviço. **Elevation of privilege** (elevação de privilégio) — obter capacidades além das que foram concedidas, como um usuário não autenticado que chega a uma rota exclusiva de administrador.</DeepDive>
+
+Passar cada componente do seu sistema por essas seis lentes é uma forma rápida de revelar ameaças nas quais você não pensaria apenas olhando o diagrama de arquitetura. Um listener TCP, por exemplo: ele pode ser falsificado (forjamento de IP de origem)? Adulterado (nenhuma verificação de integridade no payload)? Usado para negação de serviço (nenhum limite de conexões)?
+
+---
+
+## Mapeando uma superfície de ataque
+
+A superfície de ataque de um serviço de rede é tudo aquilo que um ator externo consegue alcançar, direta ou indiretamente:
+
+- **Portas e protocolos em escuta** — cada chamada `net.Listen` ou `http.ListenAndServe` é uma nova superfície.
+- **Parsers de entrada** — qualquer lugar onde você decodifica JSON, XML ou frames de protocolo binário vindos de uma fonte não confiável.
+- **Autenticação e fronteiras de sessão** — endpoints de login, validação de token, tratamento de cookie.
+- **Dependências** — bibliotecas de terceiros e as chamadas de rede que elas fazem em seu nome.
+- **Interfaces administrativas e de debug** — endpoints de métricas, health checks, `pprof`, qualquer coisa pensada para operadores que um atacante também poderia alcançar se estivesse mal configurada.
+- **Fronteiras de confiança** — os pontos onde os dados cruzam de "menos confiável" para "mais confiável" (da internet pública para a sua API, de um serviço interno para outro).
+
+Um erro comum é contar apenas as superfícies que você projetou de propósito e esquecer as que vieram de brinde — uma porta de debug deixada aberta em produção é uma porta tanto quanto a página de login.
+
+---
+
+## Go na prática: um inventário mínimo de superfície de ataque
+
+A modelagem de ameaças não exige software especial, mas um pequeno inventário estruturado facilita muito acompanhar a exposição conforme um sistema cresce. Aqui está um programa Go autocontido que modela um conjunto de pontos de entrada de rede e sinaliza quais merecem a atenção mais próxima:
+
+```go
+package main
+
+import "fmt"
+
+// EntryPoint represents one way into the system from the network.
+type EntryPoint struct {
+	Name         string
+	Protocol     string
+	RequiresAuth bool
+	// InternalOnly is true when only reachable from the internal
+	// network, not the public internet.
+	InternalOnly bool
+	AcceptsInput bool // parses attacker-controlled data
+}
+
+// riskScore is a deliberately simple heuristic: exposure to the
+// public internet without authentication, while parsing input,
+// is the highest-risk combination worth reviewing first.
+func riskScore(e EntryPoint) int {
+	score := 0
+	if !e.InternalOnly {
+		score += 2
+	}
+	if !e.RequiresAuth {
+		score += 2
+	}
+	if e.AcceptsInput {
+		score += 1
+	}
+	return score
+}
+
+func main() {
+	surface := []EntryPoint{
+		{"public-api", "HTTP", true, false, true},
+		{"admin-panel", "HTTP", false, false, true},
+		{"metrics", "HTTP", false, true, false},
+		{"internal-rpc", "TCP", true, true, true},
+	}
+
+	for _, e := range surface {
+		fmt.Printf("%-14s proto=%-5s auth=%-5v internal=%-5v risk=%d\n",
+			e.Name, e.Protocol, e.RequiresAuth, e.InternalOnly,
+			riskScore(e))
+	}
+}
+```
+
+Executar isso destaca imediatamente o `admin-panel` como a entrada a revisar primeiro: ele é voltado ao público e não tem autenticação neste snapshot — exatamente o tipo de achado que uma sessão real de modelagem de ameaças deve revelar antes que vire um relatório de incidente no Capítulo 5.9.
+
+---
+
+## Das ameaças às prioridades
+
+Depois de listar as ameaças, você ainda precisa decidir o que corrigir primeiro. A maioria das equipes usa alguma variante de **probabilidade x impacto**: uma ameaça fácil de executar e devastadora se funcionar supera uma que é teórica e de baixa consequência. É também aqui que a pontuação formal de vulnerabilidades (CVSS, abordada no Capítulo 5.6) se torna útil quando você passa dos seus próprios designs para avaliar software conhecido.
+
+<Axiom>Você não consegue proteger o que não mapeou. Cada minuto gasto listando pontos de entrada é um minuto que não é gasto adivinhando suas defesas depois.</Axiom>
+
+A modelagem de ameaças não é um diagrama que você desenha uma vez e arquiva — é um hábito que você repete toda vez que o sistema muda: um novo endpoint, uma nova dependência, um novo caminho de rede merecem uma nova passada pelas mesmas perguntas.
+
+---
+
+## Perguntas frequentes
+
+**A modelagem de ameaças não é só um nome chique para "pensar sobre segurança"?**
+É um pouco mais estruturada do que isso — o objetivo de um vocabulário como ativo, ator, ameaça e vulnerabilidade é impedir que "pensar sobre segurança" vire uma preocupação vaga e transformá-lo em uma checklist repetível. O STRIDE em particular força você a verificar um componente contra seis modos de falha específicos, em vez de contra o que quer que venha à cabeça naquele dia.
+
+**Encontrei um endpoint pprof de debug ou uma porta de métricas aberta — isso é realmente um grande problema?**
+Sim, e este capítulo destaca isso especificamente: pontos de entrada que você não projetou de propósito ainda são pontos de entrada. Um painel de administração ou uma rota de debug sem autenticação pontua como alto risco no inventário de exemplo acima justamente porque atacantes não se importam se você pretendia expor aquilo; eles só se importam que seja alcançável.
+
+**Como o STRIDE se relaciona com a pontuação CVSS mencionada perto do final?**
+STRIDE e a priorização por probabilidade vezes impacto são como você encontra e classifica ameaças em algo que você mesmo está projetando; o CVSS é uma versão padronizada desse mesmo julgamento de probabilidade/impacto aplicado a vulnerabilidades já conhecidas em software que você não escreveu, e é por isso que o Capítulo 5.6 assume o assunto quando a conversa muda para procurar problemas conhecidos em vez de modelar a sua própria arquitetura.
+
+**Preciso refazer o modelo de ameaças completo a cada pequena mudança que entrego?**
+Não o diagrama inteiro, mas sim o hábito — um novo endpoint, dependência ou caminho de rede merece uma rápida passada pelas mesmas perguntas (qual é o ativo, quem consegue alcançá-lo, o que pode dar errado). Tratar a modelagem de ameaças como um hábito vivo em vez de um documento único é exatamente o que impede a superfície de ataque de crescer silenciosamente por baixo de você.

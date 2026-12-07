@@ -1,0 +1,123 @@
+---
+id: "[5.19.0]"
+title: "Engenharia Reversa de Protocolos de Rede"
+---
+
+# Engenharia Reversa de Protocolos de Rede
+
+> Imagine chegar numa cidade estrangeira sem dicionário, só com um caderno. Você não consegue ler as placas, mas consegue observar o que as pessoas fazem depois de cada troca - quais palavras fazem o comerciante sorrir, quais deixam o guarda tenso. Com conversas suficientes, os padrões emergem e, eventualmente, você consegue se virar sozinho. Fazer engenharia reversa de um protocolo de rede não documentado funciona do mesmo jeito: sem especificação, apenas conversas capturadas para aprender com elas.
+
+---
+
+## Por que fazer engenharia reversa de um protocolo
+
+Motivos legítimos para fazer engenharia reversa de um protocolo aparecem o tempo todo em engenharia de redes e em trabalho de segurança: interoperar com um sistema legado ou proprietário que não tem documentação pública, auditar o dispositivo de um fabricante para verificar se ele faz o que promete, construir um cliente open-source compatível para um serviço que você já tem o direito de usar, ou investigar tráfego suspeito durante um incidente em que o "protocolo" em questão é, na verdade, comando e controle de malware.
+
+<Warning title="Cuidado com a fronteira jurídica">A engenharia reversa ocupa um território jurídico genuinamente diferente a depender da jurisdição, dos termos de serviço do alvo e de haver ou não proteções do tipo anticircunvenção ou DMCA aplicáveis ao sistema específico. A engenharia reversa motivada por interoperabilidade costuma ser tratada de forma mais permissiva em muitos lugares do que a engenharia reversa para burlar licenciamento ou DRM. Na dúvida, isso é uma questão para um advogado familiarizado com a sua jurisdição e com o alvo específico, não uma questão técnica.</Warning>
+
+---
+
+## Análise passiva primeiro
+
+O primeiro passo de menor risco e maior valor é quase sempre passivo: capture tráfego real com uma ferramenta como o Wireshark ou o `tshark`, e procure estrutura antes de mexer em qualquer coisa ao vivo. Perguntas úteis para fazer a uma captura:
+
+- **É texto ou binário?** Protocolos de texto (HTTP, SMTP, muitos protocolos de controle de IoT) são bem mais fáceis de começar - strings legíveis costumam revelar nomes de campos ou verbos de comando diretamente.
+- **Existe um header de tamanho fixo?** Protocolos binários muito frequentemente começam com um preâmbulo de comprimento fixo: um número mágico, um byte de versão, um campo de comprimento, e então um payload de comprimento variável. Comparar várias mensagens capturadas lado a lado, byte a byte, normalmente revela quais offsets de byte permanecem constantes (estrutura) e quais variam (dados).
+- **O que muda entre uma requisição e a resposta correspondente?** Correlacionar pares requisição/resposta por tempo e conexão diz quais campos são ecoados de volta, quais são calculados e quais são só ruído (padding, checksums, contadores de sequência).
+- **O mesmo tipo de mensagem sempre aparece com o mesmo comprimento, ou o comprimento varia com o conteúdo?** Isso distingue formatos de registro fixo de formatos variáveis com prefixo de comprimento.
+
+---
+
+## Da captura passiva a um modelo funcional
+
+Uma vez que um layout grosseiro de campos é hipotetizado, o próximo passo geralmente é construir um pequeno parser e testá-lo contra cada mensagem capturada: se a hipótese está certa, toda mensagem faz parsing limpo e os campos de "significado" (códigos de status, identificadores) fazem sentido entre as amostras. Se estiver errada, algum subconjunto de mensagens falha no parsing ou produz lixo, o que aponta exatamente qual suposição precisa ser revisada.
+
+**Reconstrução da máquina de estados** é a próxima camada natural depois que os formatos individuais de mensagem são entendidos: quais tipos de mensagem são respostas válidas a quais outros tipos, o que dispara a abertura ou o fechamento de uma sessão, e se o protocolo é estritamente requisição/resposta ou permite que o servidor envie mensagens não solicitadas. Diagramas de sequência construídos a partir de várias sessões capturadas lado a lado tornam esse padrão muito mais fácil de enxergar do que olhar para um único fluxo.
+
+**Fuzzing** - enviar variantes intencionalmente malformadas ou de valor limite de uma mensagem para uma implementação ao vivo e observar a resposta (ou o crash) - é uma técnica mais ativa que preenche lacunas que a captura passiva não consegue: o que o servidor faz com um campo de comprimento que mente sobre o tamanho do payload, ou com um valor de campo fora do intervalo já observado em tráfego real? Isso sai da análise puramente observacional para teste ativo, e precisa das mesmas considerações de autorização que qualquer outra técnica ativa neste livro.
+
+---
+
+## Um parser minimalista de header em Go
+
+Suponha que o tráfego capturado de um protocolo desconhecido comece consistentemente com quatro bytes parecidos com: 1 byte de versão, 1 byte de tipo de mensagem e 2 bytes de comprimento do payload em big-endian. Modelar essa hipótese em Go, e testá-la contra bytes reais, é exatamente como o chute acima vira um parser verificado.
+
+```go
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+// Header models a hypothesized fixed-size preamble: version (1 byte),
+// message type (1 byte), and payload length (2 bytes, big-endian).
+type Header struct {
+	Version     uint8
+	MessageType uint8
+	PayloadLen  uint16
+}
+
+var errShortBuffer = errors.New("buffer too short for header")
+
+func parseHeader(buf []byte) (Header, []byte, error) {
+	if len(buf) < 4 {
+		return Header{}, nil, errShortBuffer
+	}
+	h := Header{
+		Version:     buf[0],
+		MessageType: buf[1],
+		PayloadLen:  binary.BigEndian.Uint16(buf[2:4]),
+	}
+	if len(buf) < 4+int(h.PayloadLen) {
+		return Header{}, nil, fmt.Errorf(
+			"payload shorter than declared length %d", h.PayloadLen,
+		)
+	}
+	return h, buf[4 : 4+int(h.PayloadLen)], nil
+}
+
+func main() {
+	// A sample captured message: version 1, type 0x02, 5-byte payload "hello".
+	sample := []byte{0x01, 0x02, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
+
+	header, payload, err := parseHeader(sample)
+	if err != nil {
+		fmt.Println("parse failed:", err)
+		return
+	}
+	fmt.Printf("version=%d type=%d payload=%q\n",
+		header.Version, header.MessageType, payload)
+}
+```
+
+Rodar essa hipótese contra cada mensagem de uma captura - não só uma - é o passo real de validação. Se o comprimento declarado bate consistentemente com os bytes restantes reais em dezenas de amostras, o formato do header provavelmente está correto. Se só funciona para algumas mensagens, isso é um forte sinal de que o tipo de mensagem muda o formato do header, o que é comum em protocolos com vários tipos de mensagem compartilhando uma conexão.
+
+---
+
+## Perguntas frequentes
+
+**A engenharia reversa de um protocolo sempre tem risco jurídico?**
+Depende muito de por que você está fazendo isso e de onde você está fazendo, e não há uma resposta única que se aplique em todo lugar. Trabalho motivado por interoperabilidade - construir um cliente compatível para um serviço que você já tem o direito de usar, digamos - tende a ser tratado de forma mais permissiva do que engenharia reversa voltada a burlar licenciamento ou DRM, mas a jurisdição e os termos de serviço do alvo importam o suficiente para que isso seja genuinamente uma questão para um advogado, e não algo que uma regra técnica de bolso resolva.
+
+**Por que começar com captura passiva em vez de simplesmente enviar pacotes forjados e ver o que acontece?**
+Porque a observação passiva não custa nada e revela uma quantidade surpreendente antes de você arriscar qualquer coisa - se o protocolo é texto ou binário, quais offsets de byte permanecem constantes entre mensagens e quais campos são ecoados de volta entre uma requisição e sua resposta. Só depois que essa estrutura é hipotetizada é que faz sentido passar para algo mais ativo como fuzzing, que precisa das mesmas considerações de autorização que qualquer outra técnica ativa neste livro.
+
+**Meu parser de header funciona para algumas mensagens capturadas mas falha em outras. Isso significa que toda a minha hipótese está errada?**
+Não necessariamente - normalmente significa que uma suposição específica precisa ser revisada, não que o modelo inteiro está quebrado. Uma causa comum é que o formato do header muda dependendo do tipo de mensagem, o que é comum em protocolos que compartilham uma conexão entre vários tipos de mensagem; as mensagens que falham no parsing são exatamente a pista que aponta qual suposição corrigir em seguida.
+
+**Como reconstruir a máquina de estados de um protocolo é diferente de apenas fazer parsing de formatos individuais de mensagem?**
+Fazer parsing de uma única mensagem diz como é uma peça da conversa isoladamente; a máquina de estados diz a forma da conversa inteira - quais respostas são válidas depois de quais requisições, o que abre ou fecha uma sessão, e se o servidor pode enviar mensagens sem solicitação. Diagramas de sequência construídos a partir de várias sessões capturadas lado a lado tornam esse padrão maior visível de um jeito que olhar para um único fluxo, ou para uma única mensagem parseada, nunca fará.
+
+**Como a abordagem deste capítulo se conecta com os indicadores de rede do capítulo sobre malware?**
+Quando o "protocolo" em investigação acaba sendo comando e controle de malware em vez de um sistema legítimo não documentado, a mesma disciplina de captura passiva primeiro continua valendo - você procura os mesmos headers fixos, campos de comprimento e padrões de requisição/resposta, só que a serviço de entender o canal de um adversário o suficiente para detectá-lo e bloqueá-lo, em vez de interoperar com ele.
+
+---
+
+## Resumo
+
+- Comece passivo: capture tráfego real antes de enviar qualquer coisa forjada, e deixe a estrutura emergir da comparação entre muitas amostras.
+- Headers de tamanho fixo, payloads com prefixo de comprimento e correlação requisição/resposta são os padrões estruturais mais comuns a procurar primeiro.
+- Saia dos chutes sobre formato de mensagem para um parser funcional que você pode testar contra cada amostra capturada, não só uma.
+- Técnicas ativas como fuzzing são poderosas, mas carregam as mesmas considerações de autorização e jurídicas que qualquer outro teste ativo de segurança coberto neste livro.

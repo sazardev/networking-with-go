@@ -1,0 +1,163 @@
+---
+id: "[5.13.0]"
+title: "Práticas de Codificação Segura em Go"
+---
+
+# Práticas de Codificação Segura em Go
+
+> "A maioria das invasões em um prédio acontece por uma porta que foi deixada destrancada, não por uma parede que alguém escavou. A maioria dos bugs de software explorados é igual: um erro comum, não um ataque exótico."
+
+---
+
+## Segurança é, em grande parte, código comum escrito com cuidado
+
+Tudo o que foi abordado antes na Parte 3 — varredura, sniffing, avaliação, testes — trata de encontrar fraquezas do lado de fora. Este capítulo trata de não criá-las em primeiro lugar. A boa notícia para quem desenvolve em Go: o design da linguagem já elimina classes inteiras de bugs de segurança de memória (estouro de buffer, use-after-free) que assombram bases de código em C e C++. O que resta é um conjunto menor e muito aprendível de hábitos em torno de tratamento de entrada, segredos e fronteiras de confiança.
+
+---
+
+## Valide a entrada na fronteira de confiança
+
+O Capítulo 5.2 apresentou as fronteiras de confiança — os pontos onde dados passam de não confiáveis para confiáveis. Cada uma dessas travessias merece validação explícita, e não a suposição de que os dados se parecem com o que você espera:
+
+```go
+func parseAge(input string) (int, error) {
+	age, err := strconv.Atoi(input)
+	if err != nil {
+		return 0, fmt.Errorf("invalid age: %w", err)
+	}
+	if age < 0 || age > 150 {
+		return 0, fmt.Errorf("age out of range: %d", age)
+	}
+	return age, nil
+}
+```
+
+Isso parece quase simples demais para mencionar, mas a grande maioria das vulnerabilidades do tipo injeção existe justamente porque uma fronteira como essa foi pulada em algum lugar mais acima, e dados não validados acabaram chegando a algo que confiava neles.
+
+---
+
+## Evite injeção de SQL: sempre parametrize
+
+Nunca monte uma consulta SQL concatenando entrada não confiável em uma string. O pacote `database/sql` do Go suporta consultas parametrizadas diretamente, e essencialmente não há motivo para fazer diferente:
+
+```go
+// WRONG — string concatenation lets an attacker's input change the
+// meaning of the query itself.
+// query := "SELECT * FROM users WHERE name = '" + name + "'"
+
+// RIGHT — the driver sends the value separately from the query
+// structure, so it can never be interpreted as SQL syntax.
+rows, err := db.Query("SELECT * FROM users WHERE name = ?", name)
+if err != nil {
+	return fmt.Errorf("query: %w", err)
+}
+defer rows.Close()
+```
+
+A sintaxe de placeholder (`?` para a maioria dos drivers, `$1` para `lib/pq`/`pgx`) varia por driver, mas o princípio é universal: a estrutura da consulta e o valor não confiável viajam para o banco de dados separadamente, então o valor nunca pode ser reinterpretado como parte da consulta.
+
+---
+
+## Evite injeção de comando: não monte strings de shell
+
+`os/exec` é seguro por padrão *se* você o usar corretamente — passe argumentos como elementos separados de slice, nunca como uma única string interpolada entregue a um shell:
+
+```go
+// WRONG — if userInput contains ";" or "&&", it can inject arbitrary
+// additional commands when run through a shell.
+// cmd := exec.Command("sh", "-c", "ping "+userInput)
+
+// RIGHT — arguments are passed directly to the program, never
+// through a shell that could reinterpret special characters.
+cmd := exec.Command("ping", "-c", "1", userInput)
+output, err := cmd.Output()
+if err != nil {
+	return fmt.Errorf("ping failed: %w", err)
+}
+```
+
+Mesmo a versão "correta" acima ainda merece que você valide se `userInput` parece um hostname plausível antes de usar — `exec.Command` não deixa ele injetar sintaxe de shell, mas entrega alegremente um valor malformado ou inesperado direto ao binário `ping`.
+
+---
+
+## Previna path traversal
+
+Qualquer código que monte um caminho de arquivo a partir de entrada do usuário precisa se proteger contra sequências `../` que escapam de um diretório pretendido:
+
+```go
+func safeOpen(baseDir, requestedName string) (*os.File, error) {
+	cleaned := filepath.Clean("/" + requestedName) // collapses "../" traversal
+	full := filepath.Join(baseDir, cleaned)
+	base := filepath.Clean(baseDir) + string(os.PathSeparator)
+	if !strings.HasPrefix(full, base) {
+		return nil, fmt.Errorf("invalid path: %s", requestedName)
+	}
+	return os.Open(full)
+}
+```
+
+Prefixar `/` antes de `filepath.Clean` força quaisquer segmentos `../` iniciais a colapsarem contra a raiz em vez de escapar para cima, e a verificação de prefixo depois disso é uma segunda guarda independente contra qualquer coisa que ainda tenha passado.
+
+---
+
+## Use `crypto/rand`, nunca `math/rand`, para valores sensíveis à segurança
+
+`math/rand` é um gerador pseudoaleatório rápido e determinístico destinado a simulações e usos não adversariais — sua saída é previsível se um atacante conseguir observá-la o suficiente ou souber a seed. Qualquer coisa sensível à segurança (tokens, IDs de sessão, chaves) deve usar `crypto/rand`:
+
+```go
+func generateToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil { // crypto/rand.Read
+		return "", fmt.Errorf("generate token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+```
+
+<Warning title="math/rand vs crypto/rand">Usar `math/rand` (ou suas funções de nível superior `rand.Int`/`rand.Intn`) para gerar um token de sessão, código de redefinição de senha ou chave de API é um erro comum e sério — sua saída pode ser prevista por um atacante que observa amostras suficientes. Importe `crypto/rand` em vez disso para qualquer coisa onde a imprevisibilidade seja uma propriedade de segurança, não apenas de usabilidade.</Warning>
+
+---
+
+## Lide com segredos de forma deliberada
+
+- **Nunca embuta credenciais ou chaves no código-fonte** — elas acabam no histórico do controle de versão permanentemente, mesmo que removidas depois.
+- **Carregue segredos do ambiente ou de um gerenciador de segredos dedicado**, não de um arquivo de configuração commitado no repositório.
+- **Não registre segredos em log** — uma linha de log de debug que inclui uma requisição inteira, incluindo um header `Authorization`, é um vazamento acidental muito comum.
+- **Zere slices de bytes sensíveis depois do uso quando for prático** — o garbage collector do Go não garante que a memória seja limpa, mas sobrescrever um slice que guardava uma chave reduz a janela em que ela é recuperável na memória.
+
+---
+
+## Não vaze informações por meio de erros
+
+Uma mensagem de erro retornada a um cliente deve ser útil para o cliente, não para um atacante sondando os internos do sistema:
+
+```go
+if err != nil {
+	log.Printf("db query failed: %v", err) // detail goes to your own logs
+	// generic message to the caller; no internal details leaked
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+	return
+}
+```
+
+Um erro bruto de banco de dados retornado diretamente em uma resposta HTTP pode revelar detalhes de schema, caminhos de arquivo ou versões de bibliotecas — pequenos pedaços de reconhecimento (Capítulo 5.4) que um atacante não precisou suar para conseguir.
+
+---
+
+## Perguntas frequentes
+
+**Go não tem estouro de buffer como C, então ele é basicamente imune às vulnerabilidades abordadas no resto da Parte 3?**
+Não — a segurança de memória do Go remove uma categoria histórica inteira de bugs, mas toda classe de vulnerabilidade neste capítulo (injeção, path traversal, aleatoriedade previsível, segredos vazados) é um erro de lógica, não de segurança de memória, e Go não oferece proteção automática contra nenhuma delas. A linguagem fechar uma porta não fecha as outras; só significa que o conjunto restante de hábitos a aprender é menor e mais aprendível do que em C ou C++.
+
+**Minha chamada `os/exec` passa a entrada do usuário como argumento separado em vez de uma string de shell, então agora está totalmente segura?**
+Mais segura, mas não automaticamente pronta — `exec.Command` com elementos separados de slice impede que metacaracteres de shell como `;` ou `&&` sejam reinterpretados como comandos adicionais, o que fecha a porta da injeção de comando. Ele não valida que a entrada é um valor são em primeiro lugar, então um argumento malformado ou inesperado ainda pode chegar desprotegido ao programa subjacente; o próprio exemplo do capítulo ainda recomenda validar que um hostname parece um hostname antes do uso.
+
+**Por que importa se eu uso `math/rand` ou `crypto/rand` se ambos só produzem números que parecem aleatórios?**
+Porque "parece aleatório" e "imprevisível para um atacante" são propriedades diferentes. `math/rand` é um gerador pseudoaleatório determinístico projetado para simulações, e sua saída futura pode ser prevista por qualquer um que observe amostras suficientes ou conheça sua seed. Qualquer coisa sensível à segurança — um token de sessão, um código de redefinição de senha, uma chave de API — precisa de `crypto/rand`, cuja saída é projetada especificamente para resistir a esse tipo de previsão.
+
+**Uma mensagem bruta de erro de banco de dados parece inofensiva para retornar a um cliente — por que tratá-la como um problema de segurança?**
+Porque "inofensiva" da cadeira do desenvolvedor parece muito diferente da cadeira de um atacante — um erro bruto de banco de dados pode revelar discretamente detalhes de schema, caminhos de arquivo internos ou versões de bibliotecas, que é exatamente o tipo de detalhe de reconhecimento abordado no Capítulo 5.4 que um atacante de outra forma teria de trabalhar para descobrir. Registrar o detalhe para você mesmo enquanto retorna uma mensagem genérica ao chamador mantém essa informação do seu lado da fronteira de confiança.
+
+## Um hábito, não uma checklist
+
+Nada disso é exótico. Cada item é um idioma normal de Go aplicado com uma pergunta extra: *de onde veio este valor, e o que acontece se ele for hostil?* Essa pergunta, feita de forma consistente em cada fronteira de confiança, previne muito mais incidentes do mundo real do que qualquer técnica defensiva engenhosa isolada.

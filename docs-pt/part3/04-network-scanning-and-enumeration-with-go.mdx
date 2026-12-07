@@ -1,0 +1,174 @@
+---
+id: "[5.4.0]"
+title: "Varredura e enumeração de rede com Go"
+---
+
+# Varredura e enumeração de rede com Go
+
+> "Antes de assinar o laudo de uma casa, um inspetor confere cada porta, cada janela e cada tomada. A varredura de rede é essa inspeção, executada contra uma máquina em vez de um prédio."
+
+---
+
+## O que varredura e enumeração realmente significam
+
+**Varredura** responde à pergunta "o que está alcançável?" — quais hosts estão vivos, quais portas estão abertas neles. **Enumeração** vai um nível mais fundo: "o que está de fato rodando ali?" — capturando banners de serviço, versões de protocolo e outros detalhes que transformam um número de porta cru em algo que você pode avaliar em busca de fraquezas conhecidas (Capítulo 5.6).
+
+Ambas são a primeira fase de quase todo trabalho de segurança, ofensivo ou defensivo. Atacantes fazem varredura para achar uma forma de entrar. Defensores varrem suas próprias redes pelo mesmo motivo: achar a forma de entrada antes que um atacante a encontre, e perceber quando algo está escutando que não deveria.
+
+<Warning title="Só faça varredura no que você tem autorização para varrer">Fazer varredura de portas em uma rede que você não é dono ou que você não tem permissão explícita para testar pode violar leis de crimes cibernéticos mesmo que você nunca explore nada do que encontrar — o ato de sondar pode ser, por si só, a infração em algumas jurisdições. Rode tudo deste capítulo contra `localhost`, uma VM que você controla ou um ambiente de laboratório criado para esse propósito.</Warning>
+
+---
+
+## Como funciona uma varredura TCP connect
+
+A técnica de varredura mais simples e mais portável é a **varredura TCP connect**: tentar um handshake completo de três vias contra uma porta. Se ele se completa, a porta está aberta; se a conexão é ativamente recusada, a porta está fechada; se nada volta, é provável que esteja filtrada por um firewall.
+
+A biblioteca padrão do Go torna isso direto com `net.DialTimeout`, já que não exige raw sockets nem privilégios elevados como uma varredura SYN mais furtiva exigiria (ela envia um SYN e inspeciona a resposta sem completar o handshake).
+
+---
+
+## Implementação em Go: um scanner de portas concorrente
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sort"
+	"sync"
+	"time"
+)
+
+// scanPort attempts a TCP connect to host:port and reports whether it's open.
+func scanPort(
+	ctx context.Context, host string, port int, timeout time.Duration,
+) bool {
+	d := net.Dialer{Timeout: timeout}
+	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	conn, err := d.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return false // closed, filtered, or unreachable
+	}
+	conn.Close()
+	return true
+}
+
+// scanRange scans ports [start, end] on host with a bounded pool of workers,
+// so we don't open thousands of goroutines/sockets at once.
+func scanRange(host string, start, end, workers int, timeout time.Duration) []int {
+	ports := make(chan int, workers)
+	results := make(chan int)
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for port := range ports {
+				if scanPort(ctx, host, port, timeout) {
+					results <- port
+				}
+			}
+		}()
+	}
+
+	go func() {
+		for p := start; p <= end; p++ {
+			ports <- p
+		}
+		close(ports)
+		wg.Wait()
+		close(results)
+	}()
+
+	var open []int
+	for p := range results {
+		open = append(open, p)
+	}
+	sort.Ints(open)
+	return open
+}
+
+func main() {
+	host := "127.0.0.1" // only scan hosts you own or are authorized to test
+	open := scanRange(host, 1, 1024, 200, 500*time.Millisecond)
+	fmt.Printf("Open ports on %s: %v\n", host, open)
+}
+```
+
+Alguns pontos de design que vale destacar:
+
+- **Concorrência limitada:** o pool de workers (`workers` goroutines) impede que o scanner abra milhares de conexões simultâneas, o que pareceria — e funcionalmente seria — uma tentativa de negação de serviço contra o alvo.
+- **Timeouts em toda parte:** `DialContext` com um timeout curto impede que uma única porta sem resposta trave a varredura inteira.
+- **Varredura connect, não varredura SYN:** essa abordagem só precisa de sockets padrão, sem privilégios, e é por isso que é a versão que vale ensinar em Go portável — um scanner SYN cru precisa de `net.ListenIP`/raw sockets, root ou `CAP_NET_RAW`, e de tratamento específico por plataforma que fica fora do que a biblioteca padrão oferece diretamente.
+
+---
+
+## Enumeração: transformando "aberto" em "o quê"
+
+Saber que a porta 22 está aberta indica que o SSH está *provavelmente* lá. A enumeração confirma isso e extrai detalhes lendo o que o serviço diz primeiro — seu **banner**:
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"time"
+)
+
+// grabBanner connects to an open port and reads the first line the
+// service sends, which is often enough to identify it (e.g. SSH
+// servers announce "SSH-2.0-..." immediately on connect).
+func grabBanner(host string, port int, timeout time.Duration) (string, error) {
+	address := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	conn, err := net.DialTimeout("tcp", address, timeout)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+
+	conn.SetReadDeadline(time.Now().Add(timeout))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	return line, nil
+}
+```
+
+Nem todo serviço se anuncia na conexão — servidores HTTP esperam por uma requisição primeiro — então uma etapa de enumeração minuciosa envia uma sondagem mínima adequada ao protocolo (um `HEAD /` HTTP, por exemplo) e lê os headers da resposta em vez de assumir que um banner simplesmente aparecerá.
+
+A enumeração de DNS é outra técnica comum, usando `net.LookupHost`, `net.LookupMX` ou `net.LookupTXT` da biblioteca padrão para mapear a infraestrutura associada a um domínio — útil durante o reconhecimento em um teste de penetração autorizado (Capítulo 5.8).
+
+---
+
+## De resultados brutos a achados
+
+Uma varredura produz uma lista de portas abertas e banners. Por si só, isso é apenas dado. O Capítulo 5.6 cobre como transformar "porta 21 aberta, rodando vsftpd 2.3.4" em um achado de fato avaliado — conferindo essa versão contra fraquezas conhecidas e decidindo se ela importa no contexto. A varredura te diz o que está lá; a avaliação te diz se isso é um problema.
+
+<DeepDive title="Por que não usar só o nmap?">`nmap` é o scanner padrão da indústria e você deveria absolutamente usá-lo em trabalhos reais — ele tem varredura SYN, fingerprinting de sistema operacional e uma biblioteca gigante de scripts que levaria anos para reimplementar. Construir um scanner em Go aqui não é sobre competir com ele; é sobre entender exatamente o que um scanner faz por baixo dos panos, para que, quando você ler a saída do `nmap` — ou escrever código Go que precise sondar suas próprias dependências na inicialização — você saiba precisamente o que está acontecendo no fio.</DeepDive>
+
+---
+
+## Perguntas frequentes
+
+**Meu scanner deste capítulo não consegue fazer uma varredura SYN como o nmap — meu código está quebrado?**
+Não, isso é esperado e proposital. Uma varredura TCP connect completa o handshake inteiro usando sockets comuns, sem privilégios, enquanto uma varredura SYN para deliberadamente no meio do caminho e precisa de raw sockets mais root ou `CAP_NET_RAW` — capacidades que a biblioteca padrão não expõe de forma portável. A varredura connect é um pouco mais barulhenta e lenta, mas é a versão que roda em qualquer lugar onde o Go roda, e é exatamente por isso que é a que vale aprender primeiro.
+
+**Por que o scanner de exemplo usa um pool de workers em vez de simplesmente disparar uma goroutine por porta?**
+Porque milhares de tentativas simultâneas de conexão contra um único host não só parecem uma tentativa de negação de serviço — funcionalmente, elas são uma. Limitar a concorrência com um número fixo de workers mantém até uma varredura completa de 1-65535 sem sobrecarregar o alvo ou a tabela de sockets da sua própria máquina, o que importa quer você esteja escaneando uma VM de laboratório ou, um dia, um sistema sob um contrato assinado.
+
+**É realmente ilegal fazer varredura em uma rede que não é minha, mesmo que eu nunca explore o que encontrar?**
+Em muitas jurisdições, sim — o aviso no topo deste capítulo não é texto de preenchimento. Simplesmente sondar portas sem autorização pode ser, por si só, a infração sob leis de crimes cibernéticos, independentemente do que você faça (ou não faça) com os resultados. Mantenha toda varredura apontada para `localhost`, uma VM que você controla ou um ambiente para o qual você tem permissão por escrito para testar.
+
+**Meu banner grab contra um servidor HTTP simplesmente trava ou não retorna nada — o que está acontecendo?**
+Isso é normal, não é bug: diferente do SSH, que se anuncia no momento em que a conexão abre, servidores HTTP ficam quietos esperando o cliente falar primeiro. A correção é enviar você mesmo uma requisição mínima — um `HEAD /` HTTP já basta — e então ler os headers da resposta, em vez de assumir que um banner chegará sem ser pedido.
+
+**Como a varredura de hoje se conecta com a etapa de "avaliação" que o Capítulo 5.6 cobre?**
+Varredura e enumeração respondem "o que está alcançável e o que está rodando ali", o que produz dados brutos como "porta 21 aberta, rodando vsftpd 2.3.4" — mas esses dados não são um achado por si só. O Capítulo 5.6 continua exatamente de onde este capítulo para, mostrando como conferir essa versão contra fraquezas conhecidas e decidir se é de fato um problema que vale a pena tratar.

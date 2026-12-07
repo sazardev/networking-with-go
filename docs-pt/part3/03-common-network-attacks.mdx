@@ -1,0 +1,159 @@
+---
+id: "[5.3.0]"
+title: "Ataques de Rede Comuns (DoS, MITM, Spoofing etc.)"
+---
+
+# Ataques de Rede Comuns (DoS, MITM, Spoofing etc.)
+
+> "Um batedor de carteira, um estelionatário e uma multidão bloqueando a porta querem coisas diferentes, mas todos exploram a mesma rua movimentada. Ataques de rede não são diferentes — o fio é a rua movimentada."
+
+---
+
+## Um Guia de Campo, Não um Manual de Armas
+
+Este capítulo cataloga as categorias de ataque que você vai ouvir constantemente em trabalho de redes e segurança: negação de serviço, man-in-the-middle e spoofing, além de alguns parentes próximos. O objetivo é reconhecimento e defesa — entender como cada ataque funciona mecanicamente para que você identifique as condições que o possibilitam e as feche, e não um guia passo a passo para causar indisponibilidade em infraestrutura que não é sua.
+
+<Warning title="Apenas uso autorizado">Testar qualquer uma das técnicas descritas abaixo — inundar um serviço, interceptar tráfego, forjar pacotes — só é apropriado contra sistemas que são seus ou contra um alvo explicitamente coberto por uma autorização assinada (um laboratório, um CTF, um teste de penetração com escopo definido). Fazer isso contra redes que você não controla é ilegal na maioria das jurisdições e pode causar danos reais e não intencionais.</Warning>
+
+---
+
+## Negação de Serviço (DoS) e Negação de Serviço Distribuída (DDoS)
+
+O objetivo de um ataque DoS é simples: tornar um serviço indisponível para usuários legítimos, seja esgotando um recurso do qual ele depende, seja sobrecarregando sua capacidade.
+
+- **Ataques volumétricos** inundam um alvo com mais tráfego do que seu link ou infraestrutura consegue suportar — o equivalente de rede a ocupar todas as linhas telefônicas de uma vez.
+- **Ataques de protocolo** abusam da mecânica do próprio protocolo. Um exemplo clássico é o **SYN flood**: o atacante envia muitos pacotes TCP SYN e nunca completa o handshake, esgotando a tabela de conexões semiabertas do servidor.
+- **Ataques de camada de aplicação** miram operações caras no nível da aplicação — por exemplo, requisitar repetidamente uma página que dispara uma consulta lenta ao banco de dados — usando comparativamente pouca banda para causar muita carga.
+- Ataques **distribuídos** (DDoS) espalham o tráfego por muitos hosts de origem, muitas vezes uma botnet, tornando a inundação mais difícil de bloquear com uma simples filtragem por IP de origem.
+
+**Defesas:** rate limiting, timeouts de conexão, SYN cookies (tratados pela maioria das pilhas TCP dos sistemas operacionais modernos), serviços de scrubbing upstream e — arquiteturalmente — projetar serviços de modo que uma única dependência lenta não consiga esgotar toda a capacidade de workers disponível (bulkheads, circuit breakers, timeouts sensatos em cada `net.Conn` e `http.Client`).
+
+---
+
+## Man-in-the-Middle (MITM)
+
+Um ataque MITM coloca o atacante no caminho entre duas partes que se comunicam, capaz de ler e, muitas vezes, alterar tráfego que ambos os lados acreditam ser privado e direto.
+
+Viabilizadores comuns:
+
+- **ARP spoofing** em uma rede local: o atacante envia respostas ARP forjadas para que o tráfego destinado ao gateway ou host real seja roteado pela máquina do atacante.
+- **Pontos de acesso Wi-Fi falsos** que imitam o nome de uma rede confiável, para que as vítimas se conectem diretamente através do atacante.
+- **DNS spoofing/envenenamento de cache**, que redireciona a vítima para um servidor controlado pelo atacante que se passa pelo real (veja abaixo).
+- **Tentativas de TLS stripping ou downgrade**, em que o atacante intercepta uma requisição inicial não criptografada e impede a atualização para HTTPS, mantendo a vítima em texto puro.
+
+**Defesas:** TLS com validação adequada de certificados (Capítulos 5.11–5.12) fecha a porta para leitura ou alteração do tráfego mesmo que um atacante esteja no caminho; HSTS impede o downgrade de HTTPS para HTTP; entradas ARP estáticas ou port security nos switches mitigam o ARP spoofing em segmentos sensíveis.
+
+---
+
+## Spoofing
+
+Spoofing significa forjar um campo identificador para que o tráfego pareça vir de onde — ou de quem — não vem.
+
+- **IP spoofing:** forjar o endereço de origem no header de um pacote. Muitas vezes usado para esconder a origem real de um ataque ou como bloco de construção para DDoS de reflexão/amplificação.
+- **ARP spoofing:** coberto acima, forjando o mapeamento entre um IP e um endereço MAC em um segmento local.
+- **DNS spoofing:** retornar uma resposta DNS forjada para que um hostname resolva para um IP controlado pelo atacante em vez do legítimo.
+- **Spoofing no estilo e-mail/identificador de chamadas:** fora do networking puro, mas o mesmo princípio — forjar um campo em que um humano confia.
+
+**Defesas:** filtragem de ingress/egress nas bordas da rede (rejeitando pacotes cujo endereço de origem não poderia legitimamente se originar daquele link — BCP 38), DNSSEC para respostas DNS autenticadas e — de novo — TLS, já que um par falsificado ainda não consegue apresentar um certificado válido para um domínio que não controla.
+
+---
+
+## Sequestro de Sessão e Ataques de Replay
+
+Depois que duas partes estão conversando, um atacante que obtém um token de sessão válido ou captura uma mensagem válida às vezes consegue reutilizá-la:
+
+- **Session hijacking** — roubar ou prever um identificador de sessão (um cookie, um token) para se passar por um usuário já autenticado.
+- **Ataques de replay** — capturar uma mensagem legítima (como um handshake de autenticação) e reenviá-la depois para repetir seu efeito.
+
+**Defesas:** tokens de curta duração, vincular sessões a contexto adicional (IP, canal TLS), nonces ou timestamps que tornem uma mensagem capturada inutilizável na segunda vez e criptografia de transporte para que o token nem possa ser capturado em primeiro lugar.
+
+---
+
+## Um Pequeno Padrão Defensivo em Go
+
+A maioria desses ataques é mitigada arquiteturalmente, e não com um único trecho de código, mas um exemplo simples e concreto é um rate limiter por cliente — uma defesa direta contra DoS de camada de aplicação e abuso no estilo força bruta:
+
+```go
+package main
+
+import (
+	"net"
+	"sync"
+	"time"
+)
+
+// limiter tracks a simple token count per client address, refilled
+// once per interval. It's a minimal illustration, not a production
+// rate limiter (consider golang.org/x/time/rate for real services).
+type limiter struct {
+	mu     sync.Mutex
+	tokens map[string]int
+	max    int
+}
+
+func newLimiter(max int) *limiter {
+	return &limiter{tokens: make(map[string]int), max: max}
+}
+
+func (l *limiter) allow(addr net.Addr) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	host, _, _ := net.SplitHostPort(addr.String())
+	if _, seen := l.tokens[host]; !seen {
+		l.tokens[host] = l.max
+	}
+	if l.tokens[host] <= 0 {
+		return false
+	}
+	l.tokens[host]--
+	return true
+}
+
+func (l *limiter) refill(host string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tokens[host] = l.max
+}
+
+func main() {
+	l := newLimiter(5)
+	go func() {
+		for range time.Tick(time.Second) {
+			l.mu.Lock()
+			hosts := make([]string, 0, len(l.tokens))
+			for host := range l.tokens {
+				hosts = append(hosts, host)
+			}
+			l.mu.Unlock()
+			for _, host := range hosts {
+				l.refill(host)
+			}
+		}
+	}()
+	_ = l // wire l.allow(conn.RemoteAddr()) into your Accept loop
+}
+```
+
+Os números específicos importam menos que o padrão: todo serviço que aceita conexões deve ter uma resposta para "o que acontece se uma única origem enviar muito mais requisições do que um cliente normal enviaria?"
+
+---
+
+## Perguntas Frequentes
+
+**Se eu nunca vejo SYN cookies ou rate limiters no meu próprio código, isso significa que meu serviço é vulnerável a DoS?**
+Não necessariamente — SYN cookies geralmente são tratados de forma transparente pela pilha TCP do sistema operacional, não pela sua aplicação, então você já se beneficia dessa defesa sem escrever uma linha de código. Proteções de camada de aplicação como rate limiting e timeouts sensatos, porém, dependem de você adicioná-las explicitamente; um loop `net.Listen` sem limite de conexões ou throttling por cliente é exatamente a lacuna que o exemplo de rate limiter deste capítulo pretende fechar.
+
+**Por que o TLS continua aparecendo como a defesa para MITM, spoofing e session hijacking?**
+Porque os três ataques dependem, em última análise, de o atacante conseguir ler texto puro ou se passar por uma parte de forma convincente, e uma conexão TLS devidamente validada nega as duas coisas: ela criptografa o canal e exige que o par apresente um certificado que ele não poderia forjar sem a chave privada. Isso não é coincidência — é por isso que os Capítulos 5.11 e 5.12 dedicam dois capítulos inteiros ao TLS e à PKI que faz seu modelo de confiança funcionar.
+
+**O ARP spoofing é algo com que eu deveria me preocupar na internet pública?**
+Não — o ARP só opera em um segmento de rede local, então o ARP spoofing exige que o atacante já esteja na mesma LAN ou rede Wi-Fi que a vítima. É exatamente por isso que ele combina tanto com pontos de acesso falsos na seção MITM acima: o verdadeiro primeiro passo do atacante é entrar no seu segmento local, e o ARP spoofing é o que ele faz depois de estar lá.
+
+**Quero tentar construir um pequeno teste de SYN flood ou de rate limit — onde fica a fronteira do "seguro para experimentar"?**
+Qualquer coisa deste capítulo pode ser construída e executada contra uma máquina de laboratório, uma VM local ou um serviço que você mesmo subiu especificamente para testes — o exemplo de rate limiter acima foi feito para ser conectado ao seu próprio loop `Accept` e martelado com o seu próprio tráfego de teste. A linha é a autorização: no momento em que o alvo é um sistema que não é seu e que você não foi explicitamente liberado a testar, o mesmo código deixa de ser um exercício de aprendizado e se torna o ataque contra o qual este capítulo está te ensinando a se defender.
+
+---
+
+## Reconhecendo o Padrão
+
+Repare que quase toda defesa acima se reduz a um pequeno conjunto de ideias repetidas ao longo deste livro: autenticar e criptografar (TLS), validar o que você confia implicitamente (endereços de origem, respostas DNS) e limitar o que qualquer ator individual pode consumir (timeouts, rate limits, limites de conexão). O Capítulo 5.4 te coloca do outro lado dessa equação — usando Go para descobrir o que está exposto em uma rede antes que um atacante o faça.
