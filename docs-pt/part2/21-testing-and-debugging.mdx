@@ -1,0 +1,274 @@
+---
+id: "[3.21.0]"
+title: "Testando e Depurando Aplicações de Rede em Go: Teoria e Prática"
+---
+
+# Testando e Depurando Aplicações de Rede em Go: Teoria e Prática
+
+> "Pilotos não aprendem a lidar com falha de motor esperando uma acontecer a 30.000 pés — eles treinam em um simulador primeiro. Testar código de rede é a mesma ideia: você quer exercitar timeouts, conexões derrubadas e clientes concorrentes nos seus próprios termos, em um ambiente controlado, muito antes de usuários reais fazerem isso por você em produção."
+
+---
+
+## Por que código de rede é mais difícil de testar
+
+Todo capítulo até agora construiu código que depende de coisas fora do controle do seu programa: a rede, timing, outras máquinas, goroutines concorrentes. Isso torna o código de rede mais difícil de testar do que uma função pura, por alguns motivos concretos:
+
+- **Não determinismo:** A ordem em que as goroutines executam, ou quão rápido uma conexão é aceita, não é garantida.
+- **Dependências externas:** Um teste que disca para um servidor real fora da sua máquina é lento, instável, e quebra sem que seu código mude em nada.
+- **Bugs de concorrência:** Race conditions podem aparecer só sob um timing específico, o que as torna fáceis de perder em uma única execução de teste.
+
+A solução não é evitar testar código de rede — é remover a rede de verdade do teste sempre que possível, e se apoiar nas ferramentas do Go para os riscos específicos de concorrência.
+
+Este capítulo percorre as mesmas camadas em ordem: elimine o socket real onde o teste não precisa de um (`httptest`, `net.Pipe`), apoie-se nas ferramentas feitas para bugs de concorrência (`-race`, `context.WithTimeout`) e, por fim, para tudo que ainda escapar para um sistema em execução, use as ferramentas de depuração ao vivo (`pprof`, dumps de goroutine, `delve`).
+
+<Axiom>Um teste instável não é um teste ruim a ignorar — é um bug real que seu teste teve a sorte de pegar antes dos seus usuários.</Axiom>
+
+---
+
+## Testando handlers HTTP sem um servidor real
+
+`net/http/httptest` permite testar um `http.Handler` diretamente, sem abrir uma porta real — você já viu o modelo de requisição/resposta no capítulo de HTTP; o `httptest` apenas o conduz em processo.
+
+```go
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestHealthHandler(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+
+	healthHandler(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected status 200, got %d", rec.Code)
+	}
+	if rec.Body.String() != "ok" {
+		t.Errorf("expected body %q, got %q", "ok", rec.Body.String())
+	}
+}
+```
+
+Para testes que precisam de um servidor real escutando — por exemplo, testar um cliente HTTP de verdade contra ele — `httptest.NewServer` sobe um em uma porta livre aleatória e o derruba automaticamente:
+
+```go
+func TestUploadEndToEnd(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(uploadHandler))
+	defer server.Close()
+
+	resp, err := http.Post(
+		server.URL+"/upload", "text/plain", strings.NewReader("test data"),
+	)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200, got %d", resp.StatusCode)
+	}
+}
+```
+
+[Exercício: Testando handlers HTTP](../../exercises/part2/21-http-handler-tests/main_test.go)
+
+<Warning title="httptest.NewRecorder não implementa todos os extras de ResponseWriter">`httptest.NewRecorder` entrega um `*httptest.ResponseRecorder`, que satisfaz `http.ResponseWriter`, mas não `http.Hijacker` nem (até você optar por isso) o flush amigável a streaming que uma conexão real de `net/http` faz. Um handler que faz hijack da conexão para falar bytes crus, ou um que depende de `Flush` chegando ao cliente de forma incremental, não pode ser totalmente exercitado assim — para esses casos, use `httptest.NewServer`, que realmente escuta em um socket e dá aos handlers um `http.ResponseWriter` genuíno, apoiado pelo servidor HTTP real.</Warning>
+
+<DeepDive title="Testando handlers HTTPS com httptest.NewTLSServer">`httptest.NewTLSServer` é uma variante drop-in de `httptest.NewServer` que, além disso, gera um certificado autoassinado descartável e serve via TLS. O `*httptest.Server` retornado expõe um método `Client()` pré-configurado que já confia nesse certificado, então um teste pode exercitar lógica de handler específica de TLS (redirecionar requisições inseguras, ler campos de `r.TLS`) sem precisar de um certificado seu em disco.</DeepDive>
+
+---
+
+## Testando código TCP cru com `net.Pipe`
+
+Para código construído diretamente sobre `net.Conn` — um handler de protocolo customizado, por exemplo — `net.Pipe` entrega dois valores `net.Conn` conectados e em memória, sem nenhum socket real nem envolvimento do SO:
+
+```go
+func TestEchoHandler(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	// The same handler you'd use with a real net.Listener.
+	go handleConn(serverConn)
+
+	clientConn.Write([]byte("hello"))
+
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(clientConn, buf); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if string(buf) != "hello" {
+		t.Errorf("expected echo, got %q", buf)
+	}
+}
+```
+
+Como `handleConn` recebe um valor de interface `net.Conn` simples, ele não consegue distinguir o pipe em memória de uma conexão TCP real vinda de `net.Listen` — o mesmo código de handler é exercitado dos dois jeitos, e é exatamente por isso que projetar em torno da interface `net.Conn` (em vez de um tipo concreto) compensa nos testes.
+
+<Warning title="net.Pipe é síncrono">Diferente de um socket real, o `Write` do `net.Pipe` bloqueia até um `Read` correspondente consumir os dados — não existe buffer no nível do SO. Testes que escrevem e leem na mesma goroutine sem um leitor concorrente correspondente vão travar; sempre conduza um dos lados a partir de outra goroutine, como no exemplo acima.</Warning>
+
+<DeepDive title="net.Pipe ainda suporta deadlines">Apesar de não ter um socket real por baixo, ambas as pontas retornadas por `net.Pipe` implementam `SetDeadline`, `SetReadDeadline` e `SetWriteDeadline` exatamente como uma conexão TCP, então código que depende de deadlines para limitar um `Read` bloqueante pode ser exercitado em um teste exatamente como rodaria em produção — você não precisa de um listener real só para testar lógica de tratamento de timeout.</DeepDive>
+
+<Warning title="Uma goroutine vazada pode sobreviver ao teste que a iniciou">O `go handleConn(serverConn)` acima só termina quando `serverConn` retorna um erro ou o handler decide parar. Se `TestEchoHandler` retornasse cedo — uma asserção posterior falhou e pulou o resto — um handler bloqueado em `clientConn.Read` sem escritor correspondente vazaria pela vida inteira do binário de teste. É exatamente para pegar isso que existem `t.Cleanup` (para garantir que as chamadas a `Close` rodem) e `go.uber.org/goleak` (`defer goleak.VerifyNone(t)`) — o `goleak` tira um snapshot das goroutines em execução no fim do teste e o falha se alguma das próprias do teste ainda estiver viva.</Warning>
+
+---
+
+## Testando código concorrente
+
+O capítulo de concorrência apresentou goroutines e channels; testá-los com segurança significa combinar dois hábitos:
+
+- **Rode testes com o race detector:** `go test -race ./...` instrumenta acessos à memória e sinaliza data races que uma execução normal de teste deixaria passar em silêncio.
+- **Use `sync.WaitGroup` para evitar o chute do `time.Sleep`:** Um teste que dorme "o suficiente" para as goroutines terminarem é lento e não confiável. Espere pelo sinal real de conclusão.
+
+```go
+func TestConcurrentHandlers(t *testing.T) {
+	var wg sync.WaitGroup
+	results := make(chan int, 10)
+
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			results <- process(n)
+		}(i)
+	}
+
+	wg.Wait()
+	close(results)
+
+	count := 0
+	for range results {
+		count++
+	}
+	if count != 10 {
+		t.Errorf("expected 10 results, got %d", count)
+	}
+}
+```
+
+<Warning title="-race precisa rodar em algum lugar além da sua própria memória">O race detector só sinaliza races que de fato acontecem durante a execução instrumentada — ele não encontra uma race em um caminho de código que nunca executou. Uma suíte que passa em `go test -race` localmente, em um laptop tranquilo, ainda pode esconder uma race que só aparece sob o padrão de escalonamento de uma máquina de CI mais ocupada ou de um `GOMAXPROCS` configurado diferente. Faça o `-race` parte do CI, não só algo que você lembra de rodar à mão de vez em quando, e não trate uma execução local limpa como prova de que uma função concorrente é segura.</Warning>
+
+Limite com timeout todo teste que fala com um recurso de rede real, usando `context.WithTimeout`, para que uma conexão travada falhe o teste de forma barulhenta em vez de travar a suíte inteira:
+
+```go
+func TestDialTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var d net.Dialer
+	// This address is expected to be unreachable.
+	_, err := d.DialContext(ctx, "tcp", "10.255.255.1:81")
+	if err == nil {
+		t.Fatal("expected dial to fail")
+	}
+}
+```
+
+---
+
+## Testes table-driven
+
+Para lógica de parsing ou validação de protocolo — o tipo de código que aparece no framing (capítulo de transferência de arquivos) ou na verificação de token (capítulo de autenticação) — uma tabela de entradas e saídas esperadas mantém o teste legível conforme os casos crescem:
+
+```go
+func TestParseHeader(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   []byte
+		wantErr bool
+	}{
+		{"valid header", []byte{0, 0, 0, 0, 0, 0, 0, 10}, false},
+		{"truncated header", []byte{0, 0, 0}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseHeader(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("parseHeader(%v): error = %v, wantErr %v",
+					tc.input, err, tc.wantErr)
+			}
+		})
+	}
+}
+```
+
+`t.Run` dá a cada caso seu próprio subteste nomeado, então uma falha aponta direto para o caso problemático em vez de um número de linha opaco em um loop compartilhado.
+
+---
+
+## Fuzzing de parsers
+
+Testes table-driven só cobrem as entradas que você pensou em escrever. Parsers de formato de transmissão como `parseHeader` são exatamente o tipo de código que quebra com entradas que um humano não pensaria em tentar — um campo de tamanho que estoura um `int`, uma slice de bytes um a menos do que o formato do header exige. O fuzzing nativo do Go (`go test -fuzz`, parte do pacote `testing` padrão desde o Go 1.18) gera essas entradas para você:
+
+```go
+func FuzzParseHeader(f *testing.F) {
+	// Seed corpus: known-good and known-bad inputs to start from.
+	f.Add([]byte{0, 0, 0, 0, 0, 0, 0, 10})
+	f.Add([]byte{0, 0, 0})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// parseHeader must never panic, no matter the input —
+		// a malformed length prefix should return an error,
+		// not crash the goroutine reading off the wire.
+		_, _ = parseHeader(data)
+	})
+}
+```
+
+Rodar `go test -fuzz=FuzzParseHeader -fuzztime=30s` muta as entradas semente por 30 segundos, procurando especificamente por entradas que façam a função sob teste entrar em panic ou falhar uma asserção dentro de `f.Fuzz`. Qualquer entrada que falhe é salva em `testdata/fuzz/` e reproduzida automaticamente por execuções futuras de `go test`, então um bug descoberto pelo fuzz se torna um teste de regressão permanente sem nenhum esforço extra.
+
+<Axiom>Qualquer código que faz parsing de bytes vindos de um socket que você não controla deve assumir que os bytes são hostis até que se prove o contrário — fuzzing é como você descobre onde essa suposição falha.</Axiom>
+
+---
+
+## Depurando problemas de rede ao vivo
+
+- **`net/http/pprof`:** Importá-lo por seus efeitos colaterais (`import _ "net/http/pprof"`) expõe dumps de goroutine, perfis de CPU e snapshots de heap via HTTP — valiosíssimo para diagnosticar um servidor travado ou vazando sem anexar um debugger.
+- **Vazamentos de goroutine:** Um servidor que cria uma goroutine por conexão, mas nunca a deixa sair (bloqueada para sempre em um channel ou em um read sem deadline), vaza memória devagar. O endpoint `/debug/pprof/goroutine` mostra exatamente quantas goroutines estão vivas e onde estão travadas.
+- **Ferramentas de nível de wire:** Para qualquer coisa que seus próprios logs não explicam, ferramentas de captura de pacotes como `tcpdump` ou Wireshark mostram o que está de fato passando pela rede — útil para pegar casos em que seu código Go acredita ter enviado algo que a rede nunca entregou.
+- **`delve`:** O debugger padrão do Go (`dlv`) suporta breakpoints, stepping e inspeção de goroutines ao vivo, incluindo anexar a um processo em execução para depurar incidentes em produção.
+
+**Usando delve em um servidor travado:** `dlv attach <pid>` conecta a um processo já em execução sem reiniciá-lo — essencial quando um bug só se reproduz depois de horas de uptime. Uma vez anexado, `goroutines` lista cada goroutine com seu estado atual, e `goroutine <n> bt` imprime seu stack trace, mostrando exatamente em qual linha cada goroutine bloqueada está travada.
+
+<Warning title="Anexar um debugger pausa o processo inteiro">`dlv attach` para todas as goroutines no momento em que conecta, não só a que você está inspecionando — o runtime do Go não tem como pausar uma única goroutine isoladamente. Em um servidor atendendo tráfego ativamente, isso significa que toda requisição em andamento fica parada enquanto a sessão mantiver o processo pausado. Prefira o dump de goroutines do `net/http/pprof` (`/debug/pprof/goroutine?debug=2`), que captura stacks sem parar a execução; guarde `dlv attach` para os casos que esse snapshot não consegue explicar.</Warning>
+
+<DeepDive title="Detectando vazamentos de goroutine antes que eles te acordem">Um vazamento de goroutine é invisível em um dashboard até ter se acumulado o suficiente para importar. `runtime.NumGoroutine()` retorna a contagem atual e pode ser exposta como métrica — uma contagem subindo de forma constante sob tráfego constante é a assinatura de um vazamento. O pacote `go.uber.org/goleak` automatiza essa mesma checagem dentro dos testes, falhando um teste que deixa para trás goroutines que ele iniciou. Pegar o vazamento em um teste é muito mais barato do que diagnosticá-lo a partir de um gráfico subindo semanas depois em produção.</DeepDive>
+
+---
+
+### Tente você mesmo
+
+Pegue `parseHeader` deste capítulo e escreva `FuzzParseHeader` como mostrado acima. Rode `go test -fuzz=FuzzParseHeader -fuzztime=30s` e veja se ele encontra uma entrada que causa panic — se `parseHeader` confia no seu campo de tamanho sem verificá-lo contra o tamanho real da slice, provavelmente vai. Depois adicione `defer goleak.VerifyNone(t)` a `TestEchoHandler` e retorne deliberadamente cedo, antes de `clientConn.Close()` rodar, para ver o `goleak` pegar a goroutine que `go handleConn(serverConn)` deixou para trás.
+
+---
+
+## Perguntas frequentes
+
+**Se `go test -race` passa, isso significa que meu código concorrente está livre de races?**
+Não, e essa é uma das leituras erradas mais comuns da ferramenta em todo o capítulo. O race detector só sinaliza races que de fato ocorrem durante a execução instrumentada — ele não enxerga uma data race escondida em um caminho de código que seu teste nunca exercitou, nem uma que só aparece sob um timing de escalonador diferente do que seu laptop produziu por acaso. Trate uma execução limpa do `-race` como evidência, não prova, e mantenha-o rodando continuamente no CI em vez de como um checkbox único.
+
+**Por que se dar ao trabalho de usar `net.Pipe` quando eu poderia simplesmente abrir uma porta real em `localhost` para os testes?**
+Um listener real funciona, mas é mais lento de montar e desmontar, e abre a porta para colisões de porta e instabilidade no nível do SO que não têm nada a ver com a lógica do seu handler. `net.Pipe` entrega dois valores `net.Conn` conectados sem nenhum envolvimento de socket ou kernel, e como seu handler só enxerga a interface `net.Conn`, ele genuinamente não consegue notar a diferença — o mesmo teste serve como um exercício rápido e determinístico do código exato que vai rodar contra uma conexão TCP real em produção.
+
+**Meu teste usando `net.Pipe` simplesmente trava para sempre — o que eu fiz de errado?**
+Quase certamente uma escrita síncrona sem leitor do outro lado. Diferente de um socket real, `net.Pipe` não tem buffer no SO, então `Write` bloqueia até um `Read` correspondente consumir os bytes. Se você escreve e lê na mesma goroutine sem primeiro disparar o outro lado da conversa, você vai travar o teste em vez de falhá-lo — sempre conduza uma ponta com `go handleConn(serverConn)` ou similar, como mostrado antes neste capítulo.
+
+**Testes table-driven já cobrem meu parser — ainda preciso fazer fuzz dele?**
+Sim, porque uma tabela só contém as entradas que um humano pensou em escrever. Parsers de formato de transmissão como `parseHeader` são exatamente o código que quebra com entradas que ninguém imaginou tentar, como um prefixo de tamanho que estoura um `int` ou uma slice um byte menor do que o header afirma. O fuzzer nativo do Go muta seu corpus semente procurando especificamente por esses pontos cegos, e qualquer panic que ele encontre é salvo em `testdata/fuzz/` como um teste de regressão permanente — seguro barato por alguns minutos de `go test -fuzz`.
+
+**Por que não simplesmente recorrer sempre ao `delve` quando algo está errado em um servidor ao vivo?**
+Porque `dlv attach` pausa todas as goroutines do processo inteiro no instante em que conecta — não há como o runtime do Go congelar só a goroutine que te interessa. Em um servidor lidando com tráfego real, isso significa que toda requisição em andamento fica parada enquanto sua sessão de depuração mantém o processo. O dump de goroutines do `net/http/pprof` captura as mesmas informações de stack sem parar a execução, então vale a pena recorrer a ele primeiro; guarde `delve` para os casos que um snapshot genuinamente não consegue explicar.
+
+## Principais aprendizados
+
+- Prefira `httptest` e `net.Pipe` a sockets reais nos testes — eles são mais rápidos, determinísticos e exercitam exatamente o mesmo código de handler.
+- Sempre rode código concorrente com `go test -race`, tanto no CI quanto localmente; bugs dependentes de timing raramente aparecem de outro jeito.
+- Limite testes que tocam a rede com `context.WithTimeout` para que um travamento falhe rápido em vez de parar a suíte.
+- `net/http/pprof` e dumps de goroutine são o jeito mais rápido de responder "por que este servidor está travado" em um sistema ao vivo, e eles não pausam o processo como anexar um debugger faz.
+- Faça fuzz de parsers que leem bytes não confiáveis da rede; casos table-driven escritos à mão só cobrem entradas que você já pensou.
+- Pegue vazamentos de goroutine nos testes (`goleak.VerifyNone`) em vez de como uma contagem subindo lentamente em um dashboard de produção.

@@ -1,0 +1,235 @@
+---
+id: "[3.23.0]"
+title: "Implantando aplicações de rede em Go: boas práticas"
+---
+
+# Implantando aplicações de rede em Go: boas práticas
+
+> "Construir um barco na oficina e navegá-lo em mar aberto são dois desafios muito diferentes. Tudo o que você construiu nesta parte do livro — servidores, proxies, clientes — foi testado no cais. Implantação é o que acontece quando ele precisa continuar rodando sem supervisão, sobreviver a reinícios e lidar com tráfego sem você ao lado."
+
+---
+
+## Por que Go se sai bem na implantação
+
+Boa parte da complexidade de implantação em outros ecossistemas vem de enviar um runtime da linguagem e uma pilha de dependências dinâmicas junto com a aplicação. Go contorna a maior parte disso: `go build` produz um único binário linkado estaticamente (por padrão, sem dependências de `cgo`) contendo seu código compilado e o runtime do Go juntos. Não há um interpretador ou VM separado para instalar na máquina de destino, nem etapa de resolução de dependências na hora da implantação — copie o binário e execute.
+
+A compilação cruzada é embutida no toolchain: compilar um binário Linux a partir de uma máquina de desenvolvimento Windows ou macOS é só uma questão de definir duas variáveis de ambiente:
+
+```
+GOOS=linux GOARCH=amd64 go build -o server ./cmd/server
+```
+
+<DeepDive title="Quando 'estático' não é totalmente estático">A afirmação de "sem dependências de cgo" tem um asterisco: assim que um pacote usa cgo — comumente o resolvedor de hostname de `net` em algumas plataformas — `go build` linka dinamicamente contra a biblioteca C do host (glibc), a menos que `CGO_ENABLED=0` seja definido explicitamente. Um binário compilado com cgo habilitado no Ubuntu pode falhar até ao iniciar em um contêiner Alpine mínimo, porque o Alpine traz `musl` em vez de `glibc`. Forçar `CGO_ENABLED=0` muda para o resolvedor DNS puro em Go, trocando um pouco de nuance do resolvedor por um binário que realmente roda em qualquer lugar.</DeepDive>
+
+<Axiom>Um binário que "simplesmente roda" em qualquer lugar não é acidente — é o `CGO_ENABLED=0` fazendo seu trabalho.</Axiom>
+
+---
+
+## Encerramento gracioso
+
+Todo servidor neste livro até agora rodou em um loop `for` infinito sem uma forma limpa de parar. Em produção, um processo é solicitado a parar constantemente — implantações, autoscaling, reinícios de contêiner — e um servidor que simplesmente morre no meio de uma requisição descarta o que quer que estivesse fazendo. A correção combina duas coisas já apresentadas nos capítulos de contexto e de proxy: `signal.NotifyContext` para observar o sinal de encerramento, e `http.Server.Shutdown` para parar de aceitar novo trabalho enquanto deixa as requisições em andamento terminarem.
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	srv := &http.Server{Addr: ":8080", Handler: buildHandler()}
+
+	ctx, stop := signal.NotifyContext(
+		context.Background(), syscall.SIGINT, syscall.SIGTERM,
+	)
+	defer stop()
+
+	go func() {
+		err := srv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+	log.Println("server started on :8080")
+
+	<-ctx.Done() // blocks until SIGINT or SIGTERM arrives
+	log.Println("shutdown signal received, draining connections...")
+
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(), 15*time.Second,
+	)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("forced shutdown: %v", err)
+	}
+	log.Println("server stopped cleanly")
+}
+```
+
+[Exercício: Encerramento gracioso](../../exercises/part2/23-graceful-shutdown/main.go)
+
+`srv.Shutdown` para o listener imediatamente, depois espera (até o deadline em `shutdownCtx`) que os handlers ativos terminem antes de retornar — exatamente o comportamento de "termine o que está em andamento, recuse qualquer coisa nova" que um load balancer espera quando para de rotear tráfego para uma instância e espera que ela drene.
+
+<Warning title="Orquestradores esperam um período de carência">Agendadores de contêiner como o Kubernetes enviam `SIGTERM` e então esperam um período de carência configurável (comumente 30 segundos) antes de enviar `SIGKILL`, que não pode ser capturado nem adiado. Seu timeout de encerramento deve ser confortavelmente menor que esse período de carência, ou as requisições em andamento serão mortas de qualquer forma.</Warning>
+
+<Warning title="O encerramento só cobre o que você indicar a ele">`srv.Shutdown` só conhece o listener e as conexões do próprio servidor HTTP. Um pool de banco de dados pertencente a um handler, um worker em segundo plano drenando uma fila ou um arquivo de log aberto precisam cada um do seu próprio `Close` explícito ou cancelamento depois que `srv.Shutdown` retorna — caso contrário o processo pode sair no meio de uma escrita em um worker, ou deixar um pool limpo apenas quando o SO recupera o processo. Inclua a limpeza no mesmo caminho de encerramento em vez de assumir que drenar o servidor HTTP drena todo o resto também.</Warning>
+
+<DeepDive title="Como signal.NotifyContext funciona por baixo dos panos">`SIGINT`/`SIGTERM` são assíncronos: o kernel pode entregá-los em qualquer momento, interrompendo qualquer goroutine que esteja rodando. Go nunca executa seu código de tratamento diretamente nesse contexto de interrupção — `os/signal.Notify` (que `NotifyContext` encapsula) registra interesse nos sinais, e o runtime os encaminha para um channel comum com buffer que seu código lê como qualquer outro. O `ctx` retornado é cancelado exatamente uma vez, no primeiro sinal correspondente; `stop` restaura o comportamento padrão do SO depois disso, então um encerramento travado ainda pode ser morto à força com um segundo sinal.</DeepDive>
+
+Um load balancer normalmente só para de rotear para uma instância quando sua
+sonda de readiness falha, e essa sonda tem seu próprio intervalo de polling — então
+tráfego novo ainda pode chegar depois que o sinal de encerramento dispara, mas antes de
+`srv.Shutdown` começar a drenar. Falhar a readiness no instante em que o sinal é
+observado dá ao load balancer uma vantagem para redirecionar o tráfego primeiro:
+
+```go
+var ready atomic.Bool // read by the /ready handler
+
+// during startup, once the server is accepting connections:
+ready.Store(true)
+
+// as the very first line after <-ctx.Done():
+ready.Store(false) // fail /ready immediately, then drain in-flight work
+```
+
+O próprio handler `/ready` apenas verifica `ready.Load()` e retorna 200 ou
+503 — a mesma distinção de liveness/readiness que a seção de health checks
+cobre abaixo, ligada diretamente ao caminho de encerramento em vez de apenas
+refletir se o processo está vivo.
+
+---
+
+## Configuração para ambientes diferentes
+
+Portas e endereços fixos no código (usados ao longo deste livro por clareza) não sobrevivem ao contato com ambientes reais de implantação, onde a porta, as URLs de backend e os segredos diferem entre local, staging e produção. Variáveis de ambiente são a forma mais portável de injetar configuração em um contêiner ou processo sem recompilá-lo:
+
+```go
+func getEnvOrDefault(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+addr := getEnvOrDefault("SERVER_ADDR", ":8080")
+```
+
+Para qualquer coisa além de alguns valores, o pacote `flag` da biblioteca padrão ou uma pequena struct de configuração tipada preenchida a partir de variáveis de ambiente mantém a configuração centralizada e autodocumentada, em vez de chamadas `os.Getenv` espalhadas pelo código.
+
+<Warning title="Variáveis de ambiente não são um cofre de segredos">Variáveis de ambiente servem para configurações não sensíveis (portas, feature flags, URLs de backend), mas são visíveis para qualquer coisa que consiga ler `/proc/<pid>/environ` no host, e acabam varridas para crash dumps ou registradas por acidente por uma biblioteca que imprime sua própria configuração de inicialização. Para senhas, chaves de API e chaves privadas TLS, prefira um gerenciador de segredos dedicado (Kubernetes Secrets montados como arquivos, Vault, o serviço de segredos de um provedor de nuvem) ou um arquivo lido uma vez na inicialização com permissões restritivas.</Warning>
+
+<DeepDive title="Camadas de fontes de configuração">Implantações reais frequentemente precisam de mais de uma fonte de configuração, em camadas por precedência: padrões compilados no código, depois um arquivo de configuração, depois variáveis de ambiente, depois flags, cada uma sobrescrevendo a anterior. Isso espelha o princípio de configuração da metodologia twelve-factor app — mantenha a configuração no ambiente, estritamente separada do código, para que o mesmo binário se mova inalterado entre staging e produção. Preencher uma única struct `Config` nessa ordem na inicialização, em vez de ler `os.Getenv` em pontos arbitrários, também torna possível validar cada configuração uma vez antes que o servidor comece a aceitar conexões e falhar rápido com um erro claro.</DeepDive>
+
+---
+
+## Containerizando um servidor Go
+
+Um Dockerfile multi-stage mantém a imagem final pequena compilando em um estágio e copiando apenas o binário resultante para uma imagem de runtime mínima:
+
+```
+FROM golang:1.22 AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /server ./cmd/server
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=builder /server /server
+EXPOSE 8080
+ENTRYPOINT ["/server"]
+```
+
+`CGO_ENABLED=0` garante um binário totalmente estático sem dependência das bibliotecas C do sistema de destino, o que é o que torna possível rodar em uma imagem base distroless contendo nada além do próprio binário — sem shell, sem gerenciador de pacotes, uma superfície de ataque drasticamente reduzida em comparação com uma imagem completa de SO.
+
+<Warning title="Contêineres rodam como root por padrão">A menos que um Dockerfile troque de usuário, o processo dentro de um contêiner roda como root por padrão — e um contêiner não é uma fronteira de segurança completa contra um processo comprometido tentando escapar para o host. Distroless traz uma variante de tag `:nonroot`; adicionar `USER nonroot` (ou um UID numérico explícito) significa que uma vulnerabilidade no código de um handler não pode tentar casualmente escalada de privilégios dentro do contêiner, mesmo que por si só não elimine todo risco de escape de contêiner.</Warning>
+
+<DeepDive title="Escolhendo uma imagem base: scratch, distroless ou alpine">`FROM scratch` produz a menor imagem possível — nada além do binário — mas não traz certificados CA, então TLS de saída falha com um erro de verificação de certificado a menos que `/etc/ssl/certs` seja copiado separadamente. `distroless/static` (usado acima) empacota certificados CA e dados de fuso horário enquanto ainda não traz shell nem gerenciador de pacotes. Imagens baseadas em `alpine` são mais amigáveis para depuração — `docker exec` oferece um shell funcional e `apk` — ao custo de uma imagem maior e, se cgo for reabilitado por acidente, um descasamento entre `musl` e `glibc`. Para um binário linkado estaticamente sem necessidades de depuração, distroless costuma ser o melhor padrão.</DeepDive>
+
+---
+
+## Health checks para orquestradores
+
+Plataformas de implantação precisam de uma forma de saber que uma instância está realmente pronta para servir tráfego — não apenas que o processo iniciou. O endpoint `/health` esboçado no capítulo de logging e monitoramento é exatamente o que as sondas de liveness e readiness de um orquestrador de contêineres consultam:
+
+- **Sonda de liveness:** "O processo ainda responde?" Uma sonda falhando dispara um reinício.
+- **Sonda de readiness:** "O tráfego deve ser roteado para esta instância agora?" Útil para tirar uma instância temporariamente de rotação (por exemplo, enquanto ela ainda está aquecendo um cache) sem reiniciá-la.
+
+As duas sondas não devem compartilhar um mesmo handler. Uma verificação de liveness que também
+verifica um banco de dados a jusante é uma forma comum de disparar um loop de reinício
+que nunca conserta nada de fato:
+
+```go
+mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK) // process is up; nothing more to prove
+})
+
+mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+<Warning title="Não falhe a liveness por uma dependência que você não controla">Se `/health` (liveness) faz ping no banco de dados e o banco tem uma breve indisponibilidade, todas as réplicas falham a liveness de uma vez e o orquestrador reinicia todas elas — sem consertar nada e adicionando um efeito manada de reconexões em cima de uma dependência que já está sofrendo. Liveness deve responder apenas "o processo em si está travado?", independente de outros serviços. Readiness é o lugar certo para verificar dependências, já que uma sonda de readiness falhando apenas remove a instância de rotação — não reinicia nada.</Warning>
+
+---
+
+## Logs e métricas em produção
+
+Uma vez implantado, normalmente não dá para se anexar a um processo interativamente. Logs estruturados escritos em `stdout`/`stderr` (como coberto no capítulo de logging) são coletados pelo runtime do contêiner ou pelo orquestrador e enviados a um armazenamento central de logs — escreva nos fluxos padrão em vez de arquivos locais que podem não sobreviver a um reinício do contêiner ou não estar acessíveis de jeito nenhum.
+
+<DeepDive title="Por que campos estruturados importam mais depois da implantação">Um humano lendo logs em um terminal consegue interpretar uma frase de formato livre sem problemas; um pipeline de agregação de logs ingerindo milhões de linhas por dia não consegue. Os campos chave-valor de `log/slog` (`slog.String("remote_addr", addr)`, `slog.Duration("latency", d)`) permitem que o coletor indexe e consulte esses campos diretamente — "toda requisição acima de 500ms deste backend" se torna uma consulta estruturada, não uma expressão regular contra prosa. Registrar os mesmos nomes de campo de forma consistente é o que torna essa consulta possível quando dezenas de serviços compartilham um único armazenamento de logs.</DeepDive>
+
+<Warning title="Logging estruturado também facilita vazar dados">Os mesmos campos que tornam os logs consultáveis também tornam trivial indexar por acidente uma senha, um token de autenticação ou dados pessoais diretamente em um armazenamento pesquisável, retidos por muito mais tempo e lidos por muito mais gente do que a requisição que os produziu. Trate os campos que um handler registra como parte da superfície da API dele, revise-os como você revisaria o corpo de uma resposta, e limpe qualquer coisa sensível antes de chegar ao `slog`, não depois.</Warning>
+
+---
+
+## Experimente você mesmo: recarga sem downtime
+
+Pegue o exemplo de encerramento gracioso, adicione o handler `/ready` da
+seção de health checks e ligue a flag de readiness para virar false no
+instante em que `ctx.Done()` disparar. Envie `SIGTERM` de outro terminal e
+confirme a ordem: `/ready` retorna 503 imediatamente, enquanto uma requisição lenta em andamento
+(adicione `time.Sleep(5 * time.Second)` a um handler para simular uma)
+ainda termina antes de o processo sair. Falhe a readiness primeiro, drene
+depois — essa ordenação é a diferença entre uma implantação que serve erros
+brevemente e uma que não serve.
+
+---
+
+## Perguntas frequentes
+
+**Meu binário roda bem na minha máquina de desenvolvimento mas quebra na inicialização em um contêiner Alpine mínimo — por quê?**
+Isso é quase sempre o asterisco do cgo na afirmação de "binário estático" do Go. Assim que qualquer pacote no build — comumente o resolvedor de hostname de `net` — puxa cgo, `go build` linka dinamicamente contra a glibc do host a menos que `CGO_ENABLED=0` seja definido explicitamente. Um binário compilado contra glibc no Ubuntu simplesmente não tem contra o que linkar no Alpine, que traz `musl` em vez disso. Definir `CGO_ENABLED=0` força o resolvedor DNS puro em Go e produz um binário que genuinamente roda em qualquer lugar, o que também é o motivo pelo qual o Dockerfile neste capítulo o define explicitamente em vez de confiar no padrão.
+
+**Eu chamo `srv.Shutdown` e o processo ainda é morto pelo Kubernetes — o que está acontecendo?**
+Confira seu timeout de encerramento contra o período de carência do orquestrador. O Kubernetes envia `SIGTERM` e então espera um período de carência configurável, comumente 30 segundos, antes de enviar um `SIGKILL` imparável. Se o timeout de `shutdownCtx` estiver igual ou maior que esse período de carência, o `SIGKILL` chega antes que suas requisições em andamento terminem de drenar, matando-as de qualquer forma. Mantenha seu timeout de encerramento confortavelmente menor que o período de carência do orquestrador, não igual a ele.
+
+**Chamar `srv.Shutdown` é suficiente para garantir uma saída limpa?**
+Não — `srv.Shutdown` só conhece o listener e as conexões do próprio servidor HTTP. Um pool de banco de dados, um worker em segundo plano drenando uma fila ou um arquivo de log aberto precisam cada um da sua própria limpeza explícita depois que `srv.Shutdown` retorna, ou o processo pode sair no meio de uma escrita em um worker mesmo que a camada HTTP tenha drenado perfeitamente. Trate o encerramento gracioso como um caminho que precisa incluir todos os recursos que seus handlers possuem, não uma única chamada de função que resolve tudo para você.
+
+**Por que liveness e readiness precisam de handlers separados em vez de um único endpoint `/health` compartilhado?**
+Porque elas respondem perguntas diferentes com consequências diferentes quando falham. Liveness pergunta "este processo está travado?", e uma falha o reinicia; readiness pergunta "o tráfego deve ir para cá agora?", e uma falha apenas tira a instância de rotação. Se um handler compartilhado faz ping em um banco de dados e esse banco tem uma breve indisponibilidade, todas as réplicas falham a liveness simultaneamente e o orquestrador reinicia todas de uma vez — um efeito manada de reconexões que não conserta nada, já que o processo em si nunca esteve realmente travado.
+
+**Agora que este é o último capítulo técnico da Parte 2, a implantação em produção é realmente o fim da história para um serviço de rede em Go?**
+Não exatamente — a implantação é onde um serviço começa a rodar sem supervisão, mas tudo antes dela nesta parte (os próprios servidores, proxies e clientes) é o que de fato determina se essa operação sem supervisão vai bem. Health checks, encerramento gracioso e configuração externalizada são as costuras que permitem a um orquestrador gerenciar um processo cujo interior ele não consegue ver; o próximo capítulo olha o que acontece quando várias dessas peças implantadas precisam trabalhar juntas como sistemas reais.
+
+## Principais lições
+
+- Os binários estáticos do Go e a compilação cruzada embutida removem a maior parte da complexidade de instalação de runtime que outras linguagens enfrentam na hora da implantação.
+- Implemente encerramento gracioso com `signal.NotifyContext` e `http.Server.Shutdown` para que implantações e reinícios não descartem requisições em andamento.
+- Externalize a configuração por meio de variáveis de ambiente em vez de fixar endereços e segredos no código.
+- Um build Docker multi-stage pequeno com `CGO_ENABLED=0` produz uma imagem de runtime mínima e mais segura.
+- Endpoints de health check e logging baseado em stdout são o que permite a orquestradores e pipelines de log gerenciar seu serviço sem intervenção manual.

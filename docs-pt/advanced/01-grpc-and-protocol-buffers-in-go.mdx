@@ -1,0 +1,178 @@
+---
+id: "[4.1.0]"
+title: "gRPC e Protocol Buffers em Go"
+---
+
+# gRPC e Protocol Buffers em Go
+
+> "Imagine dois restaurantes trocando pedidos. Um rabisca notas livres em guardanapos e torce para a cozinha adivinhar o que significa "o de sempre, mas apimentado". O outro usa um formulário de pedido impresso com campos numerados: ID do prato, quantidade, nível de picância, número da mesa. Todo cozinheiro, em toda filial, em todo país, lê esse formulário da mesma forma. gRPC é o formulário impresso. Protocol Buffers é a impressora que o produz."
+
+Tudo o que você construiu até agora neste livro conversa em JSON sobre HTTP. Isso funciona bem quando uma pessoa pode ler o payload, ou quando o cliente é um navegador. Mas quando você começa a conectar dezenas de serviços internos que só falam entre si, a flexibilidade do JSON vira um imposto: você paga pelo parsing de texto, pela adivinhação de tipos e pela esperança de que ninguém erre o nome de um campo. gRPC e Protocol Buffers foram criados no Google especificamente para eliminar esse imposto da comunicação entre serviços.
+
+## O que Protocol Buffers realmente são
+
+Protocol Buffers (protobuf) é um formato de serialização schema-first. Em vez de escrever uma struct Go e torcer para o JSON na rede corresponder a ela, você escreve um arquivo `.proto` que descreve suas mensagens e serviços, e um gerador de código produz os tipos Go correspondentes e os stubs de cliente/servidor para você. O schema é a fonte da verdade, não o código.
+
+Um schema mínimo para um serviço de saudação fica assim:
+
+```proto
+syntax = "proto3";
+
+package greeter;
+option go_package = "example.com/greeter/pb";
+
+service Greeter {
+  rpc SayHello (HelloRequest) returns (HelloReply);
+}
+
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloReply {
+  string message = 1;
+}
+```
+
+Esses números no final (`= 1`) não são valores padrão nem índices de um array -- eles são tags de campo, gravadas permanentemente no formato binário de transmissão. Protobuf codifica cada campo como um par tag/tipo seguido de um valor, usando inteiros de tamanho variável (varints) para tudo o que couber, de modo que números pequenos custam um único byte. É por isso que payloads protobuf são consistentemente menores e mais rápidos de interpretar que o JSON equivalente: não há nomes de campo na transmissão, nem aspas, nem espaços em branco.
+
+<DeepDive title="Por que os números de campo importam para sempre">Depois que uma mensagem chega à produção, seus números de campo são um contrato. Renomear um campo de struct Go é gratuito; renumerar um campo protobuf é uma mudança que quebra compatibilidade, porque o receptor decodifica pelo número da tag, não pelo nome. Remover um campo com segurança significa marcar seu número como `reserved`, nunca reutilizá-lo para outra coisa.</DeepDive>
+
+## Gerando código Go
+
+Você compila arquivos `.proto` com `protoc` mais dois plugins:
+
+```sh
+go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+
+protoc --go_out=. --go-grpc_out=. greeter.proto
+```
+
+Isso produz `greeter.pb.go` (os tipos das mensagens, com métodos `Marshal`/`Unmarshal` gerados para você) e `greeter_grpc.pb.go` (uma interface `GreeterServer` que você implementa, e um `GreeterClient` que você pode chamar diretamente). Você nunca escreve código de serialização à mão -- esse é justamente o ponto da abordagem schema-first.
+
+## As quatro formas de uma RPC
+
+gRPC roda em cima de HTTP/2, e usa os streams multiplexados desse transporte para suportar quatro convenções de chamada, não apenas uma:
+
+- **Unary**: uma requisição, uma resposta -- o equivalente RPC de uma chamada de função normal.
+- **Server streaming**: uma requisição, um stream de respostas -- bom para uma consulta que retorna resultados à medida que os encontra.
+- **Client streaming**: um stream de requisições, uma resposta final -- bom para enviar pedaços e receber uma única confirmação.
+- **Bidirectional streaming**: os dois lados fazem streaming de forma independente sobre a mesma conexão -- bom para chat, telemetria ao vivo, ou qualquer coisa em que qualquer uma das partes possa enviar a qualquer momento.
+
+As quatro formas reutilizam o mesmo código gerado de cliente e servidor; só a assinatura do método muda, de uma chamada de função comum para uma que entrega um objeto de stream com `Send`/`Recv`.
+
+## Implementação em Go
+
+Aqui está um servidor unary completo. A interface `GreeterServer` e os tipos `HelloRequest`/`HelloReply` vêm do pacote `pb` gerado:
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"net"
+
+	pb "example.com/greeter/pb"
+	"google.golang.org/grpc"
+)
+
+type server struct {
+	pb.UnimplementedGreeterServer
+}
+
+func (s *server) SayHello(
+	ctx context.Context, req *pb.HelloRequest,
+) (*pb.HelloReply, error) {
+	return &pb.HelloReply{Message: "Hello, " + req.GetName()}, nil
+}
+
+func main() {
+	lis, err := net.Listen("tcp", ":50051")
+	if err != nil {
+		log.Fatalf("failed to listen: %v", err)
+	}
+
+	grpcServer := grpc.NewServer()
+	pb.RegisterGreeterServer(grpcServer, &server{})
+
+	log.Println("gRPC server listening on :50051")
+	if err := grpcServer.Serve(lis); err != nil {
+		log.Fatalf("failed to serve: %v", err)
+	}
+}
+```
+
+Repare que `net.Listen` é exatamente a mesma chamada que você usa desde o capítulo de TCP -- gRPC é uma camada em cima da pilha de rede padrão, não um substituto para ela. Embutir `pb.UnimplementedGreeterServer` protege seu servidor para o futuro: se o schema ganhar uma nova RPC depois, seu código ainda compila, apenas retorna "unimplemented" para o novo método até você adicioná-lo.
+
+O cliente é igualmente direto:
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"time"
+
+	pb "example.com/greeter/pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+func main() {
+	conn, err := grpc.NewClient("localhost:50051",
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("failed to connect: %v", err)
+	}
+	defer conn.Close()
+
+	client := pb.NewGreeterClient(conn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	reply, err := client.SayHello(ctx, &pb.HelloRequest{Name: "Gopher"})
+	if err != nil {
+		log.Fatalf("call failed: %v", err)
+	}
+	log.Println(reply.GetMessage())
+}
+```
+
+O `context.Context` que você passa não é enfeite -- gRPC o usa para propagar deadlines e cancelamento pela chamada de rede, exatamente o mesmo pacote `context` que você já usa para requisições `net/http`. Se o contexto do chamador expirar, a RPC em andamento é cancelada nas duas pontas.
+
+<Warning title="insecure.NewCredentials() é só para desenvolvimento">Essa chamada desabilita completamente a criptografia do transporte. Qualquer serviço gRPC em produção deve ser configurado com credenciais TLS de verdade (`credentials.NewTLS`), e a maioria das implantações internas coloca mutual TLS por cima para que os dois lados se autentiquem, não apenas o servidor.</Warning>
+
+## Por que usar gRPC em vez de REST
+
+gRPC justifica sua complexidade quando você controla as duas pontas de uma chamada, tipicamente microsserviços internos: contratos fortemente tipados capturam incompatibilidades em tempo de compilação em vez de nos logs de produção, a multiplexação do HTTP/2 permite que muitas chamadas compartilhem uma conexão sem bloqueio head-of-line, e streaming é um conceito de primeira classe em vez de algo que você improvisa com Server-Sent Events. Ele perde sua vantagem no momento em que um navegador ou um terceiro não confiável é o cliente -- para esse público, JSON puro sobre HTTP (coberto na seção Fundamentos de API) continua sendo a escolha mais acessível, mais cacheável e com maior suporte universal.
+
+## Perguntas frequentes
+
+**Posso simplesmente mudar o nome de um campo no meu arquivo `.proto` sem quebrar nada?**
+Sim, e isso é uma das coisas mais libertadoras do protobuf quando você entende. O formato de transmissão só se importa com a tag do campo -- aquele `= 1` no final de `string name = 1;` -- então renomear `name` para `full_name` no schema não muda nada para um serviço já rodando em produção. O que você nunca deve mexer sem cuidado é o número em si; ele é o contrato de verdade, não o rótulo que um humano lê.
+
+**Preciso rodar um servidor gRPC em uma porta crua e gerenciar isso sozinho?**
+Você ainda chama `net.Listen("tcp", ":50051")` exatamente como no capítulo de TCP, então nada muda em relação a sockets. O que o gRPC adiciona por cima é o enquadramento HTTP/2, a interface `GreeterServer` gerada e `grpcServer.Serve(lis)` cuidando do loop de accept para você -- você não escreve um loop de parsing de bytes à mão como faria para um protocolo TCP cru.
+
+**Por que meu cliente travou ou falhou com um erro de deadline que eu nunca defini?**
+Verifique se você passou um `context.Background()` puro, sem timeout anexado -- uma RPC sem deadline pode esperar para sempre se o servidor nunca responder, o que parece um travamento em vez de um erro. A correção é o mesmo padrão mostrado no cliente deste capítulo: envolva a chamada em `context.WithTimeout`, exatamente como você já faz para requisições `net/http`, para que o gRPC possa cancelar a chamada em andamento nas duas pontas quando o tempo acabar.
+
+**`insecure.NewCredentials()` é algo que posso deixar no código quando fizer deploy?**
+Não -- essa chamada é destacada neste capítulo justamente porque é fácil copiá-la para uma implantação real por acidente. Ela desabilita completamente a criptografia do transporte, então tudo o que você enviar, incluindo credenciais ou dados de negócio, viaja em texto claro. Troque-a por `credentials.NewTLS` antes que o serviço fale com qualquer coisa fora do seu laptop, e considere mutual TLS se os dois lados precisarem se autenticar.
+
+**Qual das quatro formas de RPC devo usar primeiro?**
+Comece com unary -- é o equivalente RPC de uma chamada de função normal e cobre a grande maioria dos casos de uso de requisição/resposta, incluindo o exemplo `SayHello` construído neste capítulo. Use server streaming quando uma única requisição produz resultados incrementalmente, client streaming para uploads em pedaços que terminam em uma única confirmação, e bidirectional streaming só quando os dois lados realmente precisarem enviar de forma independente, como chat ou telemetria ao vivo -- é a forma mais poderosa, mas também a que tem mais peças móveis para raciocinar.
+
+<Axiom>Um schema que você consegue compilar é um contrato que você não pode quebrar em silêncio.</Axiom>
+
+## Principais conclusões
+
+- Protocol Buffers é um formato schema-first: o arquivo `.proto`, não uma struct Go, é a fonte da verdade, e os números de campo são um contrato permanente do formato de transmissão.
+- gRPC gera clientes e servidores Go tipados a partir desse schema, rodando em cima da mesma maquinaria `net.Listen`/HTTP-2 coberta anteriormente neste livro.
+- Quatro formas de RPC -- unary, server streaming, client streaming, bidirectional streaming -- todas reutilizam o mesmo código gerado; só a assinatura do método muda.
+- `context.Context` propaga deadlines e cancelamento por uma RPC exatamente como faz para requisições `net/http`.
+- `insecure.NewCredentials()` é só para desenvolvimento; gRPC em produção precisa de TLS real (frequentemente mutual).

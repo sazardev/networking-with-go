@@ -1,0 +1,405 @@
+---
+id: "[3.9.0]"
+title: "Contexto e Cancelamento: Conceitos e Implementação em Go"
+---
+
+# Contexto e Cancelamento: Conceitos e Implementação em Go
+
+> "Imagine que você está em um aeroporto movimentado. Você espera pelo seu voo, mas precisa estar pronto para sair a qualquer momento se o portão mudar, se o voo for cancelado ou se você receber uma ligação de casa. Em Go, `context.Context` é o seu cartão de embarque: ele carrega deadlines, sinais de cancelamento e informações extras para onde quer que você vá!"
+
+---
+
+## Por que contexto importa em redes
+
+- **Redes são imprevisíveis:** clientes desconectam, timeouts acontecem e requisições podem precisar ser canceladas.
+- **A solução do Go:** o pacote `context` permite controlar cancelamento e timeouts, e passar dados no escopo da requisição através de fronteiras de API e goroutines.
+- **Analogia:** contexto é como um walkie-talkie para suas goroutines — quando o chefe diz "pare!", todo mundo ouve e pode encerrar o que estava fazendo.
+
+<Axiom>Contexto não faz o trabalho — ele diz ao trabalho quando parar.</Axiom>
+
+---
+
+## O que é `context.Context`?
+
+- **Um transportador de sinais:** permite sinalizar cancelamento, definir deadlines e passar valores por uma cadeia de chamadas.
+- **Propagação:** contextos são passados explicitamente como primeiro argumento para funções que fazem trabalho em nome de uma requisição.
+- **Imutável:** quando você adiciona um deadline, um valor ou um cancelamento, recebe um novo contexto derivado.
+
+**Provérbio do Go:** "Não armazene Contexts dentro de um tipo struct; em vez disso, passe um Context explicitamente para cada função que precisar dele."
+
+**Por que o primeiro parâmetro, e por que chamá-lo de `ctx`?** Qualquer função que
+toca a rede ou outra goroutine pode bloquear, e quem chama
+precisa de uma forma uniforme de dizer "pare de esperar". Colocar `ctx
+context.Context` em primeiro lugar deixa esse contrato visível de relance em
+cada assinatura, e `go vet`/linters esperam isso ali. Chame-o de `ctx`,
+nunca de `context` (isso sombreia o import do pacote).
+
+<Warning title="Armazenar contexto em uma struct">É tentador adicionar um campo `ctx context.Context` a uma struct para não precisar passá-lo por cada método. Não faça isso — um contexto armazenado é uma foto do momento em que a struct foi criada, então ele fica obsoleto no instante em que o contexto de uma *outra* requisição deveria valer, e esconde o contrato de cancelamento de quem lê a assinatura de um método. Passe-o explicitamente como primeiro parâmetro de cada método que precisar dele.</Warning>
+
+<Warning title="Recorrer a context.Background() por preguiça">`context.Background()` pertence a exatamente dois lugares: o topo de `main()` e os testes. Se uma função no fundo de um handler de requisição o chama em vez de usar o `ctx` que recebeu, esse trabalho silenciosamente abre mão do timeout e do cancelamento de quem chamou — uma consulta ao banco iniciada assim continua rodando mesmo depois de o cliente ter desconectado há muito tempo. Sempre propague o contexto real pela cadeia de chamadas.</Warning>
+
+---
+
+## Contexto na prática: cancelamento básico
+
+Vamos ver como cancelar uma goroutine usando contexto.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				fmt.Println("Goroutine canceled!")
+				return
+			default:
+				fmt.Println("Working...")
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+	}()
+	time.Sleep(2 * time.Second)
+	cancel() // Signal cancellation
+	time.Sleep(1 * time.Second)
+}
+```
+
+[Exercício: Context Cancel Basic](../../exercises/part2/09-context-cancel-basic/main.go)
+
+`cancel()` é chamado explicitamente no final de `main`, acima, só para
+você poder ver a goroutine reagir. Em código real, agende-o com
+`defer cancel()` logo ao lado de onde você criou o contexto, e não
+"eventualmente, em algum lugar mais tarde".
+
+<Warning title="Esquecer de chamar cancel() vaza recursos">`WithCancel`, `WithTimeout` e `WithDeadline` todos iniciam controle em segundo plano — um timer para as variantes com timeout, mais uma entrada na lista de filhos do pai. Nunca chamar o `cancel` retornado deixa esse timer rodando e o pai segurando uma referência ao filho até o deadline finalmente disparar (ou para sempre, no caso de `WithCancel`). Em um servidor movimentado, milhares de chamadas de `cancel` esquecidas significam milhares de timers vivos que nunca são limpos. A correção: `ctx, cancel := context.WithTimeout(...)` seguido imediatamente de `defer cancel()` — chamar `cancel()` duas vezes é sempre um no-op seguro.</Warning>
+
+---
+
+## Contexto com deadlines e timeouts
+
+- **Deadlines:** param o trabalho depois de um momento específico.
+- **Timeouts:** como deadlines, mas relativos a agora.
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+select {
+case <-ctx.Done():
+    fmt.Println("Timed out or canceled!")
+}
+```
+
+**Por que isso importa mais para código de rede do que para código
+limitado por CPU?** Um loop limitado por CPU pode checar `ctx.Done()` a cada iteração e
+sair quase imediatamente. Uma chamada de rede, por outro lado, entrega o controle ao
+sistema operacional: depois que você chama `conn.Read` ou `http.Client.Do`, sua goroutine fica
+bloqueada até o kernel retornar *algo*. Um deadline de contexto é
+o que permite que APIs cientes de contexto como `net.Dialer.DialContext` ou
+`http.NewRequestWithContext` interrompam essa chamada bloqueada, em vez de
+deixar você preso até o timeout de socket do sistema operacional (que pode levar minutos, ou
+não existir).
+
+Vamos colocar isso em prática contra uma chamada de rede real, e usar
+`ctx.Err()` para distinguir um timeout de um cancelamento manual:
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"time"
+)
+
+func dialWithContext(ctx context.Context, addr string) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		// ctx.Err() tells us *why* the dial gave up.
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return fmt.Errorf("dial %s timed out: %w", addr, err)
+		case errors.Is(ctx.Err(), context.Canceled):
+			return fmt.Errorf("dial %s canceled: %w", addr, err)
+		default:
+			return fmt.Errorf("dial %s failed: %w", addr, err)
+		}
+	}
+	defer conn.Close()
+	return nil
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := dialWithContext(ctx, "localhost:9999"); err != nil {
+		fmt.Println(err)
+	}
+}
+```
+
+- **O que cada parte faz?**
+  - `net.Dialer.DialContext`: abandona a tentativa de conexão no
+    momento em que `ctx` termina, em vez de esperar pelo
+    timeout de conexão do próprio sistema operacional (muitas vezes bem maior).
+  - `ctx.Err()`: só faz sentido depois que `Done()` dispara. É exatamente
+    um entre `context.DeadlineExceeded` ou `context.Canceled` — nunca um
+    erro genérico — então ramificar sobre ele com `errors.Is` permite a
+    quem chamou decidir se uma nova tentativa faz sentido.
+
+[Exercício: Context Deadline](../../exercises/part2/09-context-deadline/main.go)
+
+---
+
+## Passando valores com contexto
+
+- **Use com moderação:** apenas para dados no escopo da requisição (por exemplo, tokens de autenticação, trace IDs).
+- **Não para tudo:** não use contexto para passar parâmetros opcionais ou configurações.
+
+```go
+ctx := context.WithValue(context.Background(), "userID", 42)
+userID := ctx.Value("userID")
+fmt.Println("UserID:", userID)
+```
+
+<Warning title="Chaves de string simples colidem">O trecho acima usa a string pura `"userID"` como chave. Funciona isoladamente, mas `context.Value` é procurado por *toda* a árvore de dependências — se qualquer outro pacote também usar a string `"userID"`, as duas colidem silenciosamente e uma sobrescreve a outra. O `staticcheck` sinaliza esse padrão (SA1029) porque ele já causou bugs reais em produção. A correção é um tipo de chave não exportado, do qual nenhum outro pacote jamais conseguirá construir um valor que colida: ```go package main import ( "context" "fmt" ) type ctxKey int const userIDKey ctxKey = iota func main() { ctx := context.WithValue(context.Background(), userIDKey, 42) userID := ctx.Value(userIDKey) fmt.Println("UserID:", userID) } ``` Como `ctxKey` não é exportado, nenhum outro pacote consegue construir um valor desse tipo — então a chave de nenhum outro pacote pode colidir com `userIDKey`, nem mesmo uma que use a mesma string ou o mesmo int por baixo.</Warning>
+
+[Exercício: Context Values](../../exercises/part2/09-context-values/main.go)
+
+---
+
+## Go na prática: contexto em um servidor TCP
+
+Vamos construir um servidor TCP que consegue cancelar handlers de clientes usando contexto.
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"time"
+)
+
+func handleConn(ctx context.Context, c net.Conn) {
+	defer c.Close()
+	buf := make([]byte, 1024)
+	for {
+		select {
+		case <-ctx.Done():
+			// ctx.Err() tells us exactly why we stopped: a 10s
+			// timeout elapsed, or the caller canceled explicitly.
+			fmt.Fprintf(c, "Server: connection ended: %v\n", ctx.Err())
+			return
+		default:
+			c.SetReadDeadline(time.Now().Add(1 * time.Second))
+			n, err := c.Read(buf)
+			if err != nil {
+				var netErr net.Error
+				if errors.As(err, &netErr) && netErr.Timeout() {
+					// Just the per-Read deadline; loop
+					// back and let select re-check ctx.
+					continue
+				}
+				return
+			}
+			c.Write(buf[:n])
+		}
+	}
+}
+
+func main() {
+	ln, err := net.Listen("tcp", ":9001")
+	if err != nil {
+		fmt.Println("Could not start listener:", err)
+		return
+	}
+	fmt.Println("Listening on :9001...")
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			fmt.Println("Accept error:", err)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(
+			context.Background(), 10*time.Second)
+		go func() {
+			defer cancel()
+			handleConn(ctx, conn)
+		}()
+	}
+}
+```
+
+- **O que mudou em relação à primeira versão, e por quê?**
+  - O erro de `ln.Accept()` agora é verificado em vez de descartado com
+    `_` — um erro transitório de accept (arquivos abertos demais) deve registrar log
+    e continuar servindo, não quebrar silenciosamente na linha seguinte.
+  - `defer cancel()` substitui uma chamada solta de `cancel()` depois que `handleConn`
+    retorna, então ele ainda roda se `handleConn` entrar em pânico.
+  - O timeout do deadline de cada `Read` é distinguido do deadline
+    do contexto externo: um timeout de `net.Error` no `Read` significa "nenhum dado
+    no último segundo, continue no loop", enquanto `ctx.Done()` significa "o
+    orçamento total de tempo desta conexão acabou — pare de vez".
+
+[Exercício: Context TCP Server](../../exercises/part2/09-context-tcp-server/main.go)
+
+<Warning title="Uma goroutine que ignora ctx.Done() vaza para sempre">O padrão `select`/`default` acima é o que torna este handler cancelável. Se `handleConn` em vez disso fizesse um `c.Read(buf)` bloqueante simples, sem deadline e sem `select` sobre `ctx.Done()`, cancelar o contexto não faria nada — a goroutine fica bloqueada na syscall de leitura do kernel até o *par* fechar a conexão, o que pode nunca acontecer. Toda goroutine cancelável precisa ou consultar `ctx.Done()` em um loop ou receber algo ciente de contexto, como `DialContext` ou uma requisição construída com `http.NewRequestWithContext`.</Warning>
+
+---
+
+## Como o contexto se propaga: fluxo visual
+
+```mermaid
+flowchart TD
+    Root["context.Background()"] --> C1["WithCancel"]
+    C1 --> C2["WithTimeout"]
+    C2 --> C3["WithValue"]
+    C3 --> Handler["Handler Goroutine"]
+    C1 -.-> OtherGoroutine["Other Goroutine"]
+```
+
+**Explicação:**
+- Cada novo contexto deriva de seu pai, carregando cancelamento e valores pela cadeia.
+- Quando um pai é cancelado, todos os filhos também são cancelados.
+
+<DeepDive title="Por que não apenas passar um channel ou uma flag bool?">Antes de `context` existir, o código Go cancelava trabalho com um `done chan struct{}` feito à mão, fechado por quem chamou, ou com um `*bool` verificado em um loop. Nenhum dos dois se compõe: não há forma padrão de anexar um deadline, carregar um request ID, ou deixar o cancelamento de um filho seguir automaticamente o do pai. `context` padroniza os três atrás de uma única interface que toda função de rede da biblioteca padrão já entende — um timeout definido no topo de um handler governa automaticamente a resolução DNS, o dial TCP e a ida e volta HTTP várias camadas abaixo, sem nenhuma fiação extra.</DeepDive>
+
+---
+
+## Sequência: cancelamento de contexto na prática
+
+```mermaid
+sequenceDiagram
+    participant Main as Main Goroutine
+    participant Context as Context
+    participant Handler as Handler Goroutine
+
+    Main->>Context: Create WithCancel/WithTimeout
+    Main->>Handler: Start with context
+    Handler->>Context: Wait for Done()
+    Main->>Context: Call cancel()
+    Context->>Handler: Done() is closed
+    Handler->>Handler: Cleanup and exit
+```
+
+Esse diagrama só se desenrola se o `Handler` estiver de fato esperando em um
+`select` sobre `Done()` — o mesmo requisito apontado no Warning
+acima. Um handler preso em uma chamada bloqueante sem o caso `ctx.Done()`
+nunca recebe o passo 5; `cancel()` ainda roda, `Done()` ainda
+fecha, mas o handler simplesmente nunca olha.
+
+---
+
+## Mergulho profundo: como o contexto do Go funciona por dentro
+
+- **Contexto é uma interface:**
+  - `Deadline()`, `Done()`, `Err()`, `Value(key)`
+- **Cancelamento é um broadcast:**
+  - Quando você chama `cancel()`, todas as goroutines esperando em `Done()` são notificadas instantaneamente (via um channel fechado).
+- **Deadlines/Timeouts:**
+  - O runtime usa timers para fechar `Done()` quando o tempo acaba.
+- **Valores:**
+  - Armazenados em uma estrutura de árvore, acessíveis por chave.
+- **Propagação:**
+  - Cancelar um contexto pai cancela todos os filhos — ótimo para árvores de requisição!
+
+<DeepDive title="Por dentro da implementação da biblioteca padrão">Os tipos concretos por trás de `context.Context` não são exportados, mas sua forma explica o comportamento acima. `Background()` retorna um `emptyCtx`, nunca cancelado, sem valores. `WithCancel` o envolve em um `cancelCtx` (um mutex, um channel `done` criado sob demanda e uma lista de filhos a também cancelar). `WithTimeout`/`WithDeadline` adicionam um `*time.Timer` que chama `cancel(DeadlineExceeded)` quando dispara — o recurso que um `cancel()` esquecido deixa rodando. `WithValue` envolve seu pai em um `valueCtx` contendo um par chave/valor, então uma cadeia de chamadas de `WithValue` é uma lista encadeada percorrida a cada busca, não um map.</DeepDive>
+
+---
+
+## Exemplo: árvore de contextos em um servidor web
+
+```mermaid
+flowchart TD
+    Root["Request Root Context"] --> Auth["Auth Middleware"]
+    Auth --> Handler1["Handler 1"]
+    Auth --> Handler2["Handler 2"]
+    Handler1 --> DB["DB Query"]
+    Handler2 --> Cache["Cache Lookup"]
+```
+
+**Explicação:**
+- Cada requisição recebe um contexto raiz.
+- Middleware e handlers derivam novos contextos (adicionam valores, deadlines).
+- Cancelar a raiz cancela todo o trabalho da requisição.
+
+---
+
+## Principais aprendizados
+- Use contexto para controlar cancelamento e timeouts, e para passar dados no escopo da requisição.
+- Sempre passe o contexto como primeiro argumento (`ctx context.Context`).
+- Cancele contextos para limpar goroutines e recursos.
+- Contextos propagam sinais pela cadeia de chamadas — ótimo para sistemas complexos!
+- Não use contexto para tudo — só para dados que precisam viajar junto com uma requisição.
+- Combine toda chamada `With*` com um `defer cancel()` na linha imediatamente seguinte.
+- Verifique `ctx.Err()` (`context.Canceled` vs `context.DeadlineExceeded`)
+  para saber *por que* o trabalho parou, não só *que* parou.
+- Use tipos de chave não exportados com `context.Value`, nunca strings puras.
+- Qualquer goroutine que ignora `ctx.Done()` é uma goroutine que vaza.
+
+<Axiom>Um contexto sem função de cancelamento é um timer sem botão de desligar.</Axiom>
+
+---
+
+## Tente você mesmo: um cliente fan-out cancelável
+
+Combine cancelamento, timeouts e valores em um único programinha:
+
+1. Escreva `fetchAll(ctx context.Context, addrs []string) []error` que
+   disca cada endereço em `addrs` concorrentemente com
+   `net.Dialer.DialContext`, usando um único `ctx` compartilhado.
+2. Construa esse `ctx` compartilhado com `context.WithTimeout(parent, 3*time.
+   Second)` em `main`, e `defer cancel()` imediatamente. Anexe um
+   request ID com `context.WithValue` usando um tipo de chave não exportado
+   (veja o Warning acima), e registre-o em log a partir de cada goroutine de dial.
+3. Rode uma vez deixando dar timeout naturalmente, e outra cancelando o
+   pai antes (`cancel()`), confirmando que cada goroutine reporta o
+   `ctx.Err()` *correto* para seu caso, e verifique com `go run -race`
+   que nenhuma goroutine escreve o slice de resultado compartilhado sem sincronização.
+
+Se toda goroutine sai prontamente no instante em que você cancela — em vez de
+ficar por aí até o timeout de sistema operacional de cada dial individual — você
+construiu um fan-out corretamente cancelável.
+
+---
+
+## Perguntas frequentes
+
+**Chamei `cancel()` mas minha goroutine de handler continuou rodando — o `context` está quebrado?**
+Não, o contexto em si está funcionando bem; o handler simplesmente nunca percebeu. Cancelamento só fecha um channel que `Done()` expõe — nada força uma chamada bloqueante a verificá-lo. Um handler preso em um `c.Read(buf)` simples, sem `select` sobre `ctx.Done()` (e sem uma API ciente de contexto como `DialContext` por baixo), fica bloqueado no kernel até o par desconectar, com ou sem contexto cancelado, exatamente como o Warning sobre goroutines que ignoram `ctx.Done()` descreve.
+
+**Por que o livro insiste em `defer cancel()` imediatamente após toda chamada `With*`, mesmo quando eu pretendo chamar `cancel()` manualmente depois?**
+Porque `WithCancel`, `WithTimeout` e `WithDeadline` iniciam controle real no momento em que você os chama — um timer para as variantes com timeout, mais uma entrada na lista de filhos do pai — e esse controle só é limpo quando `cancel` roda. Colocar `defer cancel()` na linha imediatamente seguinte garante que ele rode não importa qual caminho de retorno a função tome, incluindo os que você não planejou, como um pânico; chamá-lo duas vezes é sempre um no-op seguro, então não há custo em ser defensivo aqui.
+
+**Posso simplesmente usar uma string pura como `"userID"` como chave de contexto se eu tomar cuidado para nomeá-la de forma única?**
+É tentador, mas buscas em `context.Value` acontecem por toda a árvore de dependências, não só no seu pacote, então "única o suficiente" é uma promessa que você não consegue de fato cumprir — algum outro pacote em algum lugar pode escolher exatamente a mesma string. A correção mostrada neste capítulo é barata: defina um tipo de chave não exportado (`type ctxKey int`), do qual nenhum outro pacote consegue construir um valor que colida, e use isso em vez de uma string ou int puro.
+
+**Como sei se o trabalho parou por causa de um timeout ou porque alguém o cancelou explicitamente?**
+Verifique `ctx.Err()` depois que `Done()` dispara — ele é sempre exatamente um de dois valores sentinela, `context.DeadlineExceeded` ou `context.Canceled`, comparados com `errors.Is`. O exemplo `dialWithContext` no início deste capítulo ramifica exatamente sobre isso para decidir se vale a pena tentar de novo: um deadline que expirou pode valer uma nova tentativa com mais tempo, enquanto um cancelamento explícito quase nunca vale.
+
+**Este capítulo se apoia no padrão de encerramento de goroutines do Capítulo 8 — o que é realmente novo aqui em relação a lá?**
+O Capítulo 8 usou só o suficiente de `context.Context` para fazer o caminho de encerramento de um servidor funcionar: cancelar um contexto, observar `ctx.Done()` em um `select`, fechar o listener para desbloquear `Accept`. Este capítulo é onde essa mesma primitiva recebe tratamento completo — timeouts e deadlines, propagação segura de valores no escopo da requisição, distinguir *por que* o cancelamento aconteceu, e enfiar um único contexto por toda uma cadeia de chamadas em vez de apenas um sinal de encerramento.
+
+---
+
+## Exercícios
+- [Context Cancel Basic](../../exercises/part2/09-context-cancel-basic/main.go)
+- [Context Deadline](../../exercises/part2/09-context-deadline/main.go)
+- [Context TCP Server](../../exercises/part2/09-context-tcp-server/main.go)
+- [Context Values](../../exercises/part2/09-context-values/main.go)

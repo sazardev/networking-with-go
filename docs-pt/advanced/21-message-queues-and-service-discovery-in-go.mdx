@@ -1,0 +1,199 @@
+---
+id: "[4.21.0]"
+title: "Filas de Mensagens e Descoberta de Serviços em Go"
+---
+
+# Filas de Mensagens e Descoberta de Serviços em Go
+
+> "O estudo de caso do servidor de chat mencionou um barramento de mensagens ocupando o lugar de um channel em processo quando um único processo já não consegue segurar todas as conexões. Este capítulo é esse barramento de mensagens, concretizado — mais a outra metade de rodar muitos serviços pequenos: como qualquer um deles encontra os outros em primeiro lugar, quando 'o endereço' não é mais uma linha fixa em um arquivo de configuração."
+
+## Por que filas de mensagens existem
+
+Todo exemplo cliente/servidor até aqui neste livro tem um programa falando diretamente com outro: um dial, uma requisição, uma resposta. Isso funciona bem quando os dois lados estão no ar ao mesmo tempo e o chamador pode se dar ao luxo de esperar. Desmorona quando um sistema cresce além de um punhado de processos:
+
+- **Desacoplamento no tempo.** Um produtor que publica um evento não deveria precisar saber nem se importar se todo consumidor está rodando no momento — um consumidor em meio a um deploy deveria conseguir se atualizar quando voltar, em vez de perder o que aconteceu enquanto estava fora.
+- **Absorver picos.** Um pico súbito de trabalho chegando (uma enxurrada de pedidos, um job em lote) pode ser escrito imediatamente em uma fila e drenado pelos consumidores na velocidade que conseguirem sustentar, em vez de todo produtor bloquear ou todo consumidor cair.
+- **Fan-out.** O mesmo evento — "pedido feito" — muitas vezes precisa disparar várias reações independentes (enviar um email, atualizar o estoque, notificar o analytics) sem o produtor conhecer nenhuma delas individualmente.
+
+Uma fila de mensagens é a infraestrutura que torna isso possível: produtores publicam mensagens nela, consumidores leem dela, e a própria fila cuida do buffering, da entrega e (dependendo do sistema) da ordenação e da durabilidade.
+
+<Axiom>Uma requisição direta é uma promessa de que o outro lado está escutando agora. Uma fila transforma essa promessa em "escutando eventualmente" — e eventualmente costuma ser bom o bastante.</Axiom>
+
+### As três grandes, e por que este capítulo escolhe uma
+
+- **Kafka** é um log distribuído construído para vazão altíssima e replay de longo prazo — consumidores acompanham sua própria posição (um offset) em um log append-only, então vários grupos de consumidores podem reproduzir os mesmos dados de forma independente. Comum em event-sourcing e pipelines de analytics.
+- **RabbitMQ** implementa AMQP: um broker com lógica de roteamento (exchanges, filas, bindings), confirmações e garantias de entrega por mensagem — uma boa escolha quando as regras de roteamento de mensagens importam mais do que a vazão bruta.
+- **NATS** é um sistema de mensagens leve e de alto desempenho escrito no próprio Go, com uma biblioteca cliente (`nats.go`) que parece uma extensão natural dos idiomas do pacote `net` que este livro usou o tempo todo. Este capítulo constrói código funcional especificamente contra o NATS, porque a superfície da API mapeia diretamente conceitos já cobertos — publicar, assinar, requisição/resposta — sem um modelo pesado de configuração de broker atrapalhando os próprios conceitos de rede. A mesma forma de publicação/assinatura se aplica conceitualmente a Kafka e RabbitMQ; só a biblioteca cliente e as garantias de entrega mudam.
+
+## Implementação em Go: publicação/assinatura com NATS
+
+Rodar um servidor NATS local para estes exemplos é um comando só: `docker run -p 4222:4222 nats:latest`, ou `go install github.com/nats-io/nats-server/v2@latest && nats-server`.
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/nats-io/nats.go"
+)
+
+func main() {
+	nc, err := nats.Connect(nats.DefaultURL) // "nats://127.0.0.1:4222"
+	if err != nil {
+		panic(err)
+	}
+	defer nc.Close()
+
+	// Subscribe first: a subscription only sees messages published
+	// after it exists, the same "start listening before events can
+	// arrive" ordering that matters for any pub/sub system.
+	sub, err := nc.Subscribe("orders.created", func(msg *nats.Msg) {
+		fmt.Printf("received: %s\n", string(msg.Data))
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer sub.Unsubscribe()
+
+	if err := nc.Publish("orders.created", []byte(`{"id": 42}`)); err != nil {
+		panic(err)
+	}
+
+	// Flush blocks until every buffered message has actually been
+	// written to the connection — without it, main can return and
+	// close nc before the publish and the async subscription
+	// callback both had a chance to run.
+	nc.Flush()
+}
+```
+
+<DeepDive title="Subjects em vez de nomes de fila">O NATS roteia mensagens por **subject** — uma string separada por pontos como `orders.created` — em vez de uma fila que você cria explicitamente antes. Assinantes também podem usar curingas: `orders.*` casa com `orders.created` e `orders.cancelled`, mas não com `orders.created.eu`, enquanto `orders.>` casa com qualquer quantidade de tokens finais. Isso está mais perto do roteamento baseado em tópicos que um sistema pub/sub oferece do que de uma fila ponto a ponto.</DeepDive>
+
+<Warning title="O NATS puro entrega no máximo uma vez">A publicação/assinatura básica mostrada acima não tem persistência: se nenhum assinante estiver conectado quando uma mensagem é publicada, essa mensagem se perde, e um assinante que quebra no meio do processamento perde o que ainda não tinha terminado. Para entrega pelo menos uma vez com armazenamento durável e replay, o NATS oferece o **JetStream**, uma camada de persistência construída sobre o mesmo protocolo central — a escolha certa quando perder uma mensagem durante uma breve queda de consumidor é inaceitável.</Warning>
+
+## Implementação em Go: requisição/resposta
+
+Além da publicação fire-and-forget, o NATS suporta um padrão de requisição/resposta construído com as mesmas primitivas — útil para chamadas estilo RPC sem levantar um servidor dedicado para cada destinatário:
+
+```go
+// Responder: answers any request on "time.now" with the current time.
+sub, _ := nc.Subscribe("time.now", func(msg *nats.Msg) {
+	nc.Publish(msg.Reply, []byte(time.Now().Format(time.RFC3339)))
+})
+defer sub.Unsubscribe()
+
+// Caller: publishes a request and blocks for a reply, bounded by
+// a timeout — the same "don't wait forever" discipline the context
+// chapter applied to every other blocking network call in this book.
+resp, err := nc.Request("time.now", nil, 2*time.Second)
+if err != nil {
+	fmt.Println("no reply:", err)
+} else {
+	fmt.Println("server time:", string(resp.Data))
+}
+```
+
+Por baixo dos panos, `Request` gera um subject de resposta único e temporário, assina ele, publica a requisição com esse subject anexado como `msg.Reply`, e espera — o respondedor acima nunca precisa saber que requisição/resposta está acontecendo; ele só publica no subject de resposta que recebeu.
+
+## Por que a descoberta de serviços é um problema separado
+
+Uma fila de mensagens resolve "como estes processos trocam dados sem os dois estarem no ar ao mesmo tempo". Ela não resolve um problema relacionado, mas distinto: quando um serviço precisa chamar *outro serviço específico* diretamente — uma API HTTP, um endpoint gRPC — como ele encontra o endereço atual desse serviço? Nos capítulos anteriores deste livro, todo endereço era uma string literal: `"localhost:8080"`, `"example.com:443"`. Isso funciona em uma máquina só. Desmorona no momento em que serviços rodam por muitas máquinas que sobem e descem, são reagendados por um orquestrador e mudam de endereço IP o tempo todo — exatamente o ambiente de implantação que os containers do capítulo de implantação e os próximos capítulos de Docker/Kubernetes descrevem.
+
+**Descoberta de serviços** é o mecanismo que responde "onde está o `orders-service` agora" sem hardcodar uma resposta que fica velha.
+
+### Duas abordagens comuns
+
+- **Descoberta baseada em DNS.** A forma mais simples: um nome como `orders-service.default.svc.cluster.local` resolve, pelo DNS da própria plataforma, para a(s) instância(s) atualmente saudável(is) — é exatamente assim que a descoberta de serviços interna do Kubernetes funciona, reaproveitando a maquinaria de `net.LookupHost`/`net.Resolver` do capítulo de DNS sem precisar de nenhuma biblioteca cliente extra.
+- **Um registro de serviços dedicado**, como Consul ou etcd, onde os serviços se registram ativamente na inicialização e se desregistram (ou são removidos) no desligamento ou em health checks falhos, e os chamadores consultam o registro diretamente em vez de confiar só no DNS. Isso compra metadados mais ricos (versões, tags, status de saúde) do que um registro DNS puro consegue carregar.
+
+## Implementação em Go: registrando no Consul
+
+A API HTTP do Consul tem um cliente Go oficial, `github.com/hashicorp/consul/api`. Um serviço se registra uma vez na inicialização:
+
+```go
+package main
+
+import (
+	"fmt"
+
+	consul "github.com/hashicorp/consul/api"
+)
+
+func registerService(name string, port int) error {
+	client, err := consul.NewClient(consul.DefaultConfig())
+	if err != nil {
+		return err
+	}
+
+	healthURL := fmt.Sprintf("http://localhost:%d/health", port)
+	registration := &consul.AgentServiceRegistration{
+		ID:   fmt.Sprintf("%s-%d", name, port),
+		Name: name,
+		Port: port,
+		Check: &consul.AgentServiceCheck{
+			HTTP:                           healthURL,
+			Interval:                       "10s",
+			DeregisterCriticalServiceAfter: "1m",
+		},
+	}
+	return client.Agent().ServiceRegister(registration)
+}
+```
+
+O `Check` embutido reaproveita exatamente o padrão de endpoint de health check do estudo de caso do balanceador de carga — o Consul consulta `/health` a cada 10 segundos e para de anunciar esta instância no momento em que ela falha, o mesmo comportamento de "backends não saudáveis param de receber tráfego", só que implementado pelo registro em vez de um `healthCheckLoop` feito à mão.
+
+## Implementação em Go: descobrindo um serviço
+
+Um chamador consulta instâncias saudáveis de um serviço pelo nome em vez de hardcodar um endereço:
+
+```go
+func discoverService(name string) ([]string, error) {
+	client, err := consul.NewClient(consul.DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+
+	// The `true` argument filters to only instances currently passing
+	// their health check — the discovery-side mirror of the
+	// registration-side Check configured above.
+	entries, _, err := client.Health().Service(name, "", true, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var addrs []string
+	for _, entry := range entries {
+		addrs = append(addrs, fmt.Sprintf(
+			"%s:%d", entry.Service.Address, entry.Service.Port,
+		))
+	}
+	return addrs, nil
+}
+```
+
+<DeepDive title="Isso se parece muito com a lista de backends do balanceador de carga, de propósito">O `discoverService` retornando uma slice de endereços é deliberadamente a mesma forma do campo `[]*backend` no tipo `loadBalancer` do capítulo de estudos de caso. Um balanceador de carga de produção costuma chamar algo como `discoverService` em um timer em vez de receber uma lista estática e hardcoded de backends na inicialização — descoberta de serviços e balanceamento de carga resolvem problemas adjacentes, e combiná-los (descobrir o conjunto atual e então fazer round-robin ou health check dentro dele) é a forma usual de um de verdade.</DeepDive>
+
+<Warning title="Uma queda do registro não deveria derrubar todos os chamadores de uma vez">Se um chamador consulta o Consul (ou etcd) em cada requisição e o registro fica brevemente inalcançável, essa falha agora derruba todo serviço que depende dele — transformando um sopro de problema no registro em uma queda do sistema inteiro. Clientes de produção cacheiam o último conjunto de endereços bom conhecido e só atualizam periodicamente ou em um watch/stream de eventos, para que uma falha transitória do registro degrade graciosamente (endereços velhos, ainda em boa parte corretos) em vez de catastroficamente (nenhum endereço).</Warning>
+
+## Perguntas frequentes
+
+**Por que este capítulo constrói código funcional contra o NATS em vez de Kafka ou RabbitMQ, já que os três são amplamente usados?**
+A API cliente do NATS mapeia diretamente conceitos de publicação/assinatura e requisição/resposta que este livro já usa em outros lugares, sem exigir um modelo de configuração do lado do broker (as partições e grupos de consumidores do Kafka, os exchanges e bindings do RabbitMQ) para explicar antes de qualquer código rodar. O problema de desacoplamento por baixo — e as razões pelas quais uma fila o resolve — são os mesmos independentemente de qual broker está embaixo.
+
+**Se o NATS pode perder uma mensagem quando nenhum assinante está escutando, por que usá-lo em vez de algo durável por padrão?**
+Muitos casos de uso reais genuinamente não precisam de durabilidade — um feed de métricas ao vivo ou uma notificação de invalidação de cache só são úteis no momento, e perder uma durante uma breve queda é inofensivo. Para os casos que precisam de entrega pelo menos uma vez e replay, a própria camada JetStream do NATS adiciona exatamente isso sobre o mesmo protocolo central, em vez de exigir a troca para outro sistema por completo.
+
+**A descoberta de serviços baseada em DNS não é basicamente a mesma coisa que o Kubernetes já faz?**
+Sim — é precisamente por isso que ela está listada como a opção mais simples. O Kubernetes resolve um nome de serviço para os IPs atuais dos pods saudáveis usando DNS comum, reaproveitando a mesma maquinaria de `net.LookupHost` do capítulo de DNS, sem precisar de nenhuma biblioteca cliente dedicada. Um registro como o Consul ganha sua complexidade extra quando você precisa de mais do que um IP de volta — tags, versões ou lógica customizada de health check que um registro A puro não consegue carregar.
+
+**Por que cachear endereços descobertos em vez de simplesmente consultar o Consul a cada requisição?**
+Porque consultar o registro no caminho quente faz cada requisição depender de o registro estar alcançável — um breve sopro de rede até o Consul, de outra forma, derrubaria todo serviço que o chama, transformando uma pequena queda em uma cascata. Cachear a última lista de endereços boa conhecida e atualizar em um intervalo (ou em um watch) faz um soluço do registro degradar para "endereços um pouco velhos" em vez de "nenhum endereço".
+
+## Principais aprendizados
+
+- Filas de mensagens desacoplam produtores de consumidores no tempo, absorvem carga em picos e suportam fan-out para vários consumidores independentes.
+- As primitivas de publicação/assinatura e requisição/resposta do NATS mapeiam diretamente conceitos já usados por este livro — Kafka e RabbitMQ resolvem o mesmo problema central com garantias de entrega e modelos de roteamento diferentes.
+- A descoberta de serviços responde "onde está este serviço agora" em ambientes onde endereços mudam o tempo todo — seja via DNS (o mais simples, o que o Kubernetes usa internamente) ou um registro dedicado como o Consul.
+- Um health check baseado em registro é o mesmo mecanismo da consulta a `/health` do estudo de caso do balanceador de carga, só que rodado pelo registro em vez de feito à mão.
+- Cacheie os endereços descobertos e atualize periodicamente em vez de consultar o registro por requisição, para que uma queda do registro degrade graciosamente em vez de em cascata.

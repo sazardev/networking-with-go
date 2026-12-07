@@ -1,0 +1,235 @@
+---
+id: "[4.14.0]"
+title: "Redes em Malha e Roteamento Dinâmico"
+---
+
+# Redes em Malha e Roteamento Dinâmico
+
+> "Um aeroporto hub-and-spoke é elegante até o hub fechar por causa do tempo — aí todos os voos ficam em solo. Uma malha é mais como uma corrente de baldes num incêndio: ninguém carrega a água o caminho inteiro, mas todo mundo a passa adiante, e a linha se redireciona em volta de quem sai. Redes em malha trocam um único ponto de falha por uma responsabilidade compartilhada e adaptativa."
+
+## O que faz de uma rede uma malha
+
+Em uma rede tradicional em estrela ou hierárquica, o tráfego flui por pontos centrais — um roteador, uma estação-base, um ponto de acesso. Em uma **rede em malha**, cada nó pode tanto originar tráfego quanto retransmitir tráfego em nome dos outros, e não existe um único nó cuja falha particione a rede. Duas propriedades decorrem diretamente disso:
+
+- **Caminhos redundantes.** Se um link ou nó desaparece, o tráfego é redirecionado pelos vizinhos que ainda estiverem alcançáveis.
+- **Roteamento dinâmico.** Como a topologia pode mudar — um nó se move, um link degrada, um dispositivo entra ou sai — a rede não pode depender de uma tabela de roteamento fixa. Os nós precisam descobrir continuamente seus vizinhos e recalcular rotas.
+
+É o mesmo problema que os roteadores centrais da internet resolvem com protocolos como OSPF e BGP, só que em escala menor e muitas vezes com links bem menos estáveis (pense em redes móveis ad-hoc, malhas de sensores IoT ou Wi-Fi em malha municipal).
+
+## Vetor de distância vs. estado de enlace, rapidamente
+
+Protocolos reais de roteamento em malha (AODV, OLSR, B.A.T.M.A.N.) são variações de duas estratégias clássicas:
+
+- **Vetor de distância (distance-vector)**: cada nó diz a seus vizinhos "aqui está o meu melhor custo conhecido para alcançar cada destino que eu conheço". Os vizinhos usam isso para atualizar suas próprias tabelas (uma relaxação no estilo Bellman-Ford). Simples de implementar, pode demorar a convergir depois de uma mudança de topologia.
+- **Estado de enlace (link-state)**: cada nó inunda a rede inteira com "aqui estão os meus vizinhos diretos e os custos dos links", e cada nó calcula de forma independente os caminhos mais curtos a partir do quadro completo (Dijkstra). Converge mais rápido, mas custa mais banda e memória por nó.
+
+Para uma malha de tamanho modesto, um esquema simplificado de vetor de distância é direto de construir e uma ótima forma de internalizar como esses protocolos se comportam — então é isso que vamos implementar.
+
+## Implementação em Go: um nó de malha mínimo com vetor de distância
+
+Cada nó anuncia periodicamente sua tabela de roteamento por UDP para os vizinhos e mescla os anúncios recebidos usando a regra padrão de vetor de distância: adote uma rota se ela for mais barata do que a que você já tem, ou se ela vier do vizinho pelo qual você já está roteando (assim os aumentos de custo também se propagam, não só as reduções).
+
+### A tabela de roteamento
+
+```go
+package main
+
+import (
+	"sync"
+	"time"
+)
+
+type Route struct {
+	NextHop string
+	Cost    int
+	Updated time.Time
+}
+
+type RoutingTable struct {
+	mu     sync.Mutex
+	routes map[string]Route // destination -> best known route
+}
+
+func NewRoutingTable() *RoutingTable {
+	return &RoutingTable{routes: make(map[string]Route)}
+}
+
+// Update applies one advertised route and reports whether it changed anything.
+func (rt *RoutingTable) Update(dest, viaNeighbor string, advertisedCost int) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	newCost := advertisedCost + 1 // one more hop to reach the neighbor itself
+	current, exists := rt.routes[dest]
+
+	// Adopt the route if it's better, new, or a refresh from our current
+	// next hop (so a neighbor's own cost increases propagate to us too).
+	if !exists || newCost < current.Cost || current.NextHop == viaNeighbor {
+		sameNextHop := exists && current.NextHop == viaNeighbor
+		if sameNextHop && newCost == current.Cost {
+			rt.routes[dest] = Route{
+				NextHop: viaNeighbor,
+				Cost:    newCost,
+				Updated: time.Now(),
+			}
+			return false // refreshed, but no meaningful change
+		}
+		rt.routes[dest] = Route{
+			NextHop: viaNeighbor,
+			Cost:    newCost,
+			Updated: time.Now(),
+		}
+		return true
+	}
+	return false
+}
+
+func (rt *RoutingTable) Snapshot() map[string]Route {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make(map[string]Route, len(rt.routes))
+	for k, v := range rt.routes {
+		out[k] = v
+	}
+	return out
+}
+```
+
+### Anunciando por UDP
+
+Cada nó transmite sua tabela atual para os vizinhos conhecidos em um intervalo fixo. Usar UDP é deliberado: links de malha costumam ser lossy, e um anúncio perdido é corrigido pelo próximo alguns segundos depois — pagar o overhead de retransmissão e ordenação do TCP por uma mensagem que será substituída em breve não compra nada.
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"time"
+)
+
+type Advertisement struct {
+	From   string
+	Routes map[string]int // destination -> this node's cost to reach it
+}
+
+func advertiseLoop(
+	nodeName string,
+	rt *RoutingTable,
+	neighbors []string,
+	interval time.Duration,
+) {
+	conn, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		fmt.Println("advertise listen error:", err)
+		return
+	}
+	defer conn.Close()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		snap := rt.Snapshot()
+		ad := Advertisement{
+			From:   nodeName,
+			Routes: map[string]int{nodeName: 0},
+		}
+		for dest, r := range snap {
+			ad.Routes[dest] = r.Cost
+		}
+
+		payload, err := json.Marshal(ad)
+		if err != nil {
+			continue
+		}
+		for _, neighbor := range neighbors {
+			addr, err := net.ResolveUDPAddr("udp", neighbor)
+			if err != nil {
+				continue
+			}
+			conn.WriteTo(payload, addr)
+		}
+	}
+}
+```
+
+### Recebendo e encaminhando
+
+O laço de recepção mescla os anúncios recebidos na tabela local. Um caminho de encaminhamento de verdade (retransmitindo um pacote de dados real, não um anúncio de roteamento) também precisa de uma verificação de contagem de saltos ou TTL para evitar laços durante as janelas breves em que a tabela ainda não convergiu:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net"
+)
+
+func listenLoop(nodeName string, rt *RoutingTable, listenAddr string) error {
+	conn, err := net.ListenPacket("udp", listenAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 4096)
+	for {
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			continue
+		}
+
+		var ad Advertisement
+		if err := json.Unmarshal(buf[:n], &ad); err != nil {
+			continue
+		}
+		if ad.From == nodeName {
+			continue // ignore our own advertisement bounced back
+		}
+
+		for dest, cost := range ad.Routes {
+			if dest == nodeName {
+				continue // no need to route to ourselves
+			}
+			rt.Update(dest, from.String(), cost)
+		}
+	}
+}
+```
+
+<Warning title="A prevenção de laços precisa de mais do que este esboço">Este exemplo simplificado omite o tratamento de split-horizon e de limite de saltos, ambos necessários em protocolos reais de vetor de distância para evitar laços de roteamento e problemas de "contagem até o infinito" quando uma rota desaparece. Implementações de produção (como o split-horizon com poison-reverse do RIP) adicionam essas coisas explicitamente; não implante o esboço acima sem modificações.</Warning>
+
+## Redes em malha reais em Go
+
+Você não precisa construir roteamento em malha do zero para usá-lo em produção — dois projetos reais em Go, amplamente implantados, valem a pena conhecer:
+
+- **Tailscale**, escrito em grande parte em Go, constrói uma VPN em malha sobre o WireGuard, cuidando da descoberta de pares e do NAT traversal para que cada dispositivo tenha um caminho criptografado direto (ou retransmitido, quando necessário) até cada outro dispositivo.
+- **Yggdrasil Network**, também escrito em Go, implementa uma malha independente de nomes e globalmente roteável usando um esquema de roteamento distribuído baseado em árvore geradora (spanning tree), projetado para escalar para números de nós do tamanho da internet sem coordenação central.
+
+Ambos valem a leitura como código-fonte quando os fundamentos acima estiverem sólidos — eles resolvem os mesmos problemas no estilo vetor de distância que este capítulo cobre, em uma escala e um nível de robustez que valem a pena almejar.
+
+## Perguntas frequentes
+
+**Por que `RoutingTable.Update` adota uma rota "do vizinho pelo qual já estamos roteando" mesmo quando o novo custo é pior?**
+Esta é a parte que confunde as pessoas: parece que ele só deveria aceitar rotas melhores, mas protocolos de vetor de distância também precisam que más notícias se propaguem, não só boas. Se um link degrada e o seu próximo salto atual reporta um custo maior, você tem que atualizar para esse custo maior também — caso contrário, sua tabela continua acreditando que uma rota que não existe mais ainda é a barata, que é exatamente como o clássico problema de "contagem até o infinito" começa.
+
+**Por que UDP em vez de TCP para o laço de anúncios, dado que o TCP garante a entrega?**
+Porque essa garantia é esforço desperdiçado aqui. Um anúncio de roteamento descreve um snapshot de "meus custos agora", e ele é substituído pelo próximo anúncio alguns segundos depois de qualquer jeito — pagar pela maquinaria de retransmissão e ordenação do TCP para entregar de forma confiável uma mensagem que já vai estar desatualizada não compra nada. A natureza lossy mas barata do UDP na verdade combina com o design autocorretivo do protocolo: um pacote perdido simplesmente é corrigido no próximo intervalo.
+
+**O esboço de vetor de distância deste capítulo é seguro para rodar em produção como está?**
+Não, e o callout de Warning diz isso diretamente: ele omite o tratamento de split-horizon e de limite de saltos, que protocolos reais como o RIP precisam para evitar laços de roteamento quando uma rota desaparece. Esta implementação é deliberadamente um veículo de aprendizado para internalizar como a convergência de vetor de distância se comporta, não um roteador de malha implantável — código de produção precisa da maquinaria de prevenção de laços por cima.
+
+**Por que este capítulo escolhe vetor de distância em vez de estado de enlace para o exemplo prático?**
+Principalmente porque é mais simples de construir e de raciocinar na escala de um exercício de aprendizado — cada nó só precisa saber "custo até o destino via este vizinho", não a topologia completa da rede. Protocolos de estado de enlace convergem mais rápido e são o que malhas reais em escala de internet costumam preferir, mas exigem inundar a topologia inteira para cada nó e rodar Dijkstra localmente, o que é mais maquinaria do que uma primeira implementação de roteamento em malha precisa.
+
+**Como isso se relaciona com o Tailscale ou o Yggdrasil — eles são só versões maiores deste código?**
+Conceitualmente, sim, na medida em que resolvem o mesmo problema central de descobrir vizinhos e calcular rotas sobre uma topologia em mudança. Mas eles adicionam camadas inteiras que este capítulo não toca: o Tailscale coloca uma malha sobre o WireGuard com NAT traversal e descoberta de pares, e o Yggdrasil usa um esquema independente de nomes baseado em árvore geradora, feito para escalar a redes do tamanho da internet sem coordenação central. Ler o código-fonte deles quando os fundamentos de vetor de distância estiverem sólidos é o próximo passo natural para onde este capítulo aponta.
+
+## Principais aprendizados
+
+- Redes em malha trocam um ponto central de falha por caminhos redundantes e rotas continuamente recalculadas.
+- Roteamento por vetor de distância — cada nó dizendo aos vizinhos seus melhores custos conhecidos — é simples de implementar e um bom veículo de aprendizado, embora precise de maquinaria de prevenção de laços para uso em produção.
+- UDP é o transporte certo para anúncios periódicos de roteamento: perde pacotes por design, mas se autocorrige no próximo intervalo.
+- Tailscale e Yggdrasil são bases de código Go reais e de produção resolvendo exatamente este problema em escala.

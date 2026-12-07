@@ -1,0 +1,289 @@
+---
+id: "[3.17.0]"
+title: "Travessia de NAT e redes P2P: conceitos e implementação em Go"
+---
+
+# Travessia de NAT e redes P2P: conceitos e implementação em Go
+
+> "Imagine dois prédios de apartamentos, cada um com uma única portaria que recebe toda a correspondência do prédio. Se você quer enviar um pacote direto para o apartamento 4B do outro prédio, não consegue — a correspondência só entra pela portaria, e só se a portaria estiver esperando por ela. A travessia de NAT é o truque de fazer as duas portarias esperarem o pacote uma da outra ao mesmo tempo, para que os pacotes se encontrem no meio do caminho."
+
+---
+
+## O que é NAT e por que ele quebra conexões diretas
+
+Todo servidor que você construiu até agora assumia que o cliente conseguiria alcançá-lo diretamente num IP e numa porta conhecidos. Essa suposição desmorona no momento em que os dois peers estão atrás de **NAT (Network Address Translation)** — o padrão em roteadores domésticos e na maioria das conexões de internet residenciais, onde muitos IPs privados (como `192.168.1.x`) compartilham um único IP público.
+
+O NAT funciona bem para conexões de saída: seu laptop abre uma conexão para fora, o roteador lembra do mapeamento, e o tráfego de retorno encontra o caminho de volta. O problema é o *tráfego de entrada*: nada chega ao seu roteador a menos que o roteador já tenha um mapeamento para isso. Dois peers, cada um atrás do próprio NAT, não conseguem simplesmente `net.Dial` um no outro diretamente — não há listener público de nenhum dos lados.
+
+### Tipos de comportamento de NAT
+
+- **Full cone:** Depois que um endereço interno é mapeado para uma porta externa, qualquer host externo consegue alcançá-lo por essa porta. O mais favorável à travessia.
+- **Restricted cone:** Só hosts externos para os quais o host interno já enviou tráfego conseguem responder através do mapeamento.
+- **Simétrico:** Uma nova porta externa é atribuída para cada destino distinto, tornando o mapeamento externo imprevisível de antemão. O mais difícil de atravessar.
+
+<DeepDive title="Como o sistema operacional realmente rastreia um mapeamento NAT">Todo roteador doméstico mantém uma tabela de rastreamento de conexões (o Linux a chama de `conntrack`) com uma linha por fluxo ativo: endereço interno:porta, endereço externo:porta, protocolo e um temporizador de ociosidade. O TCP pode usar o handshake e os pacotes `FIN`/`RST` para saber quando um fluxo termina, mas o UDP não tem nenhum dos dois — o único sinal do kernel é o silêncio. Quando nenhum pacote corresponde a uma linha UDP por um período ocioso (comumente uns 30 segundos, embora os roteadores variem), a linha é removida e o buraco desaparece, mesmo que nada tenha falhado no fio. É por isso que sessões UDP com hole punching enviam tráfego periódico mesmo depois que a conexão dá certo: para impedir que a linha do conntrack expire, não para manter a aplicação viva.</DeepDive>
+
+<Axiom>Um mapeamento NAT não é uma conexão, é uma memória que se apaga — pare de enviar, e o roteador esquece que você existe.</Axiom>
+
+---
+
+## Hole punching
+
+A técnica clássica para conectar dois peers atrás de NAT é o **hole punching**: os dois peers enviam tráfego simultaneamente na direção do endereço público um do outro, o que faz cada roteador abrir um mapeamento ("perfurar um buraco") para as respostas do outro, bem no momento em que essas respostas chegam. Nenhum dos lados é um listener passivo esperando um estranho; os dois estão iniciando tráfego ativamente, e é isso que faz a técnica funcionar com NATs do tipo cone.
+
+O UDP é muito mais amigável a isso do que o TCP, já que não tem conexão — você não precisa de um handshake de três vias antes de começar a perfurar, é só começar a enviar datagramas. É o mesmo modelo sem conexão de "envie agora, pergunte depois" do capítulo sobre UDP.
+
+Para perfurar um buraco, os dois peers primeiro precisam *descobrir* o próprio endereço público e *trocá-lo* com o outro peer — nenhum dos dois consegue enxergar o próprio mapeamento NAT de dentro. Isso exige um terceiro que os dois peers já consigam alcançar: um **servidor de rendezvous**.
+
+<DeepDive title="STUN, TURN e ICE">Sistemas P2P de produção (WebRTC, muitas ferramentas de VoIP) usam protocolos padronizados para isso: servidores **STUN** dizem a um peer qual é o seu próprio IP/porta públicos; servidores **TURN** fazem relay do tráfego quando a perfuração direta falha (tipicamente contra NAT simétrico); **ICE** é o framework que tenta conexões diretas primeiro e recorre a um relay TURN. O servidor de rendezvous que construímos abaixo é um substituto simplificado e artesanal do que um servidor STUN oferece. O WebRTC embute tudo isso num framework completo com bindings em Go — coberto de ponta a ponta na seção avançada.</DeepDive>
+
+---
+
+## Implementação em Go: um servidor de rendezvous
+
+O servidor de rendezvous tem um único trabalho: quando um peer se conecta, registrar o endereço público de onde a conexão *parece* vir (o endereço mapeado pelo NAT, não o IP privado que o peer acha que tem), e entregar esse endereço ao outro peer que se registra na mesma sessão.
+
+<Warning title="Uma sessão sem par é um vazamento de memória">Se um peer se registra com um ID de sessão e a contraparte nunca aparece — um erro de digitação, um peer que travou, um cliente que desistiu —, a versão ingênua deste servidor mantém essa entrada no map `peers` para sempre. Num servidor de rendezvous de longa duração que lida com muitas sessões por dia, isso é um map sem limite, que só cresce. Qualquer estado do lado do servidor indexado por entrada fornecida pelo cliente precisa de uma política de remoção, não apenas de um caminho de inserção.</Warning>
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+	"sync"
+	"time"
+)
+
+type pendingPeer struct {
+	addr   *net.UDPAddr
+	joined time.Time
+}
+
+type rendezvous struct {
+	mu    sync.Mutex
+	peers map[string]pendingPeer // session ID -> first peer's address
+}
+
+func (r *rendezvous) handle(conn *net.UDPConn, addr *net.UDPAddr, session string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	other, ok := r.peers[session]
+	if !ok {
+		// First peer for this session: remember its address and wait.
+		r.peers[session] = pendingPeer{addr: addr, joined: time.Now()}
+		return
+	}
+
+	// Second peer arrived: tell each peer the other's public address.
+	// Checking the error matters here — a silently dropped reply means
+	// one peer waits forever for an address that was actually sent.
+	if _, err := conn.WriteToUDP([]byte(other.addr.String()), addr); err != nil {
+		fmt.Println("notify second peer failed:", err)
+	}
+	if _, err := conn.WriteToUDP([]byte(addr.String()), other.addr); err != nil {
+		fmt.Println("notify first peer failed:", err)
+	}
+	delete(r.peers, session)
+}
+
+// sweep evicts sessions whose first peer never got a match within
+// maxAge, so an abandoned or mistyped session ID doesn't sit in
+// memory for the life of the server.
+func (r *rendezvous) sweep(maxAge time.Duration) {
+	for range time.Tick(30 * time.Second) {
+		r.mu.Lock()
+		for session, p := range r.peers {
+			if time.Since(p.joined) > maxAge {
+				delete(r.peers, session)
+			}
+		}
+		r.mu.Unlock()
+	}
+}
+
+func main() {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 9400})
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	fmt.Println("rendezvous server listening on :9400")
+
+	r := &rendezvous{peers: make(map[string]pendingPeer)}
+	go r.sweep(2 * time.Minute)
+
+	buf := make([]byte, 256)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		session := string(buf[:n])
+		r.handle(conn, addr, session)
+	}
+}
+```
+
+[Exercício: servidor de rendezvous](../../exercises/part2/17-rendezvous-server/main.go)
+
+Como o servidor lê ele mesmo o endereço de origem do pacote (`addr` vindo de `ReadFromUDP`) em vez de confiar em qualquer coisa que o cliente afirme, ele naturalmente descobre o IP público real de cada peer e a porta atribuída pelo NAT — exatamente a informação que nenhum dos peers consegue enxergar sozinho.
+
+<DeepDive title="Por que o endereço de origem não pode ser falsificado aqui (mas a sessão pode)">O `addr` em `ReadFromUDP` é preenchido pelo kernel a partir do header IP real do pacote — um peer não consegue mentir sobre ele escrevendo outra coisa no payload UDP. É isso que torna o servidor de rendezvous uma testemunha confiável do endereço público de cada peer. A string de sessão é diferente: ela viaja dentro do payload, totalmente sob o controle de quem envia. Qualquer um que adivinhe um ID de sessão antes de o segundo peer pretendido chegar pode se registrar no lugar dele. Para qualquer coisa além de um exercício de sala de aula, gere IDs de sessão como tokens longos e aleatórios (`crypto/rand`), não um contador numérico curto.</DeepDive>
+
+---
+
+## Implementação em Go: o peer
+
+Cada peer se registra no servidor de rendezvous com um nome de sessão compartilhado, recebe o endereço público do outro peer e começa a enviar pacotes UDP diretamente para ele — perfurando o buraco no próprio NAT no processo.
+
+<DeepDive title="Por que um socket só, e não dois">O peer abre exatamente um `net.UDPConn` e o usa tanto para conversar com o servidor de rendezvous quanto, depois, para perfurar na direção do outro peer — uma escolha deliberada, não um atalho. O mapeamento NAT que um roteador cria é indexado pela porta de origem do socket local. Um segundo socket numa porta local diferente receberia um mapeamento externo próprio e diferente — um que a troca de rendezvous nunca descobriu e o outro peer nunca recebeu. Reutilizar o mesmo socket garante que o endereço observado pelo servidor de rendezvous é aquele de onde o tráfego de perfuração realmente se origina.</DeepDive>
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"time"
+)
+
+func main() {
+	session := os.Args[1] // both peers must use the same session ID
+
+	rendezvousAddr, err := net.ResolveUDPAddr(
+		"udp", "rendezvous.example.com:9400")
+	if err != nil {
+		panic(err)
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	// Register with the rendezvous server.
+	if _, err := conn.WriteToUDP([]byte(session), rendezvousAddr); err != nil {
+		panic(err)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 64)
+	n, _, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		panic(fmt.Errorf("no reply from rendezvous server: %w", err))
+	}
+	peerAddr, err := net.ResolveUDPAddr("udp", string(buf[:n]))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("peer public address:", peerAddr)
+
+	// connected signals the punch goroutine to stop once we've heard
+	// back from the peer at least once — the hole is open, and from
+	// here on application traffic itself keeps the NAT mapping alive.
+	connected := make(chan struct{})
+
+	// Punch: send directly to the peer's public address. The first few
+	// packets may be dropped by the peer's NAT before its own outbound
+	// packets have opened a matching hole — that's expected and why
+	// both sides keep sending on a short interval.
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-connected:
+				return
+			case <-ticker.C:
+				_, err := conn.WriteToUDP([]byte("ping"), peerAddr)
+				if err != nil {
+					fmt.Println("punch send failed:", err)
+				}
+			}
+		}
+	}()
+
+	announced := false
+	for {
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, from, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				fmt.Println("shutting down")
+				return
+			default:
+				continue // still waiting for the hole to open
+			}
+		}
+		if !announced {
+			close(connected)
+			announced = true
+		}
+		fmt.Printf("received %q from %s\n", buf[:n], from)
+	}
+}
+```
+
+[Exercício: hole punching em UDP](../../exercises/part2/17-udp-hole-punching/main.go)
+
+<Warning title="Uma goroutine de retry precisa de um jeito de parar">Uma versão anterior e mais simples do loop de perfuração acima rodava `for { ... time.Sleep(...) }` sem nenhuma condição de saída — ela continuaria disparando um pacote UDP a cada 500ms durante toda a vida do processo, mesmo muito depois de a conexão ter dado certo. Isso desperdiça largura de banda e torna a goroutine impossível de parar de forma limpa no shutdown. Qualquer loop de retry em background deve ter um sinal de parada explícito, seja um cancelamento de `context.Context`, um channel `done` dedicado como o `connected` acima, ou os dois.</Warning>
+
+Assim que cada roteador vê tráfego de saída do seu peer na direção do endereço do outro, ele abre um mapeamento que deixa as respostas do outro peer passarem — o "buraco" está perfurado e, a partir daí, os dois peers conversam diretamente, sem nenhum tráfego passando pelo servidor de rendezvous.
+
+---
+
+## Limitações
+
+O hole punching funciona de forma confiável contra NATs full-cone e restricted-cone. Contra o **NAT simétrico**, a porta externa atribuída a um peer muda a cada destino, então o endereço aprendido via servidor de rendezvous (que o peer contactou a partir de um destino diferente do alvo peer-to-peer final) pode já estar desatualizado quando o outro peer tentar usá-lo. Nesse caso, um relay — um servidor que os dois peers *conseguem* alcançar e que simplesmente encaminha tráfego entre eles, o mesmo padrão de proxy que embaralha bytes do capítulo anterior — se torna a única alternativa confiável, que é exatamente o papel dos servidores TURN nas implementações de ICE em produção.
+
+<Warning title="Um relay não é uma alternativa gratuita">Recorrer a um relay no estilo TURN não é só uma flag de configuração — muda o custo e o perfil de desempenho do sistema inteiro. Cada byte de cada mensagem agora passa por um servidor que você opera e pelo qual paga largura de banda, e cada round trip ganha a latência do próprio relay em cima do caminho direto. Stacks ICE de produção tratam o relay estritamente como último recurso exatamente por isso: tentam candidatos diretos primeiro (incluindo os perfurados via hole punching) e só se comprometem com o relay quando a negociação prova que nada melhor é alcançável.</Warning>
+
+---
+
+## Tente Você Mesmo: tornando a perfuração observável
+
+Os programas de rendezvous e de peer acima são suficientes para perfurar um buraco, mas não mostram o que está acontecendo na camada de rede. Estenda o código do exercício:
+
+- **Conte os pacotes de perfuração descartados.** Incremente um contador cada vez que a goroutine de perfuração envia um ping, e imprima-o assim que a primeira resposta chegar — um jeito rápido de comparar quão "agressivos" diferentes modelos de roteador são ao abrir um mapeamento.
+- **Adicione um keepalive depois que o buraco abrir.** Assim que o `connected` fechar, inicie um ticker mais lento (a cada 15 segundos) enviando um keepalive minúsculo — é isso que impede a linha do conntrack de expirar, remetendo ao aprofundamento no nível do sistema operacional no início deste capítulo.
+- **Simule uma resposta de rendezvous perdida.** Comente uma chamada `conn.WriteToUDP` em `handle` e veja se o peer que nunca recebe resposta trava, ou se o `SetReadDeadline` que você adicionou realmente o salva.
+- **Troque o transporte.** Tente um `net.Dial("tcp", ...)` direto para o endereço informado em vez de UDP — falha muito mais vezes, uma demonstração concreta de por que o hole punching é, antes de tudo, uma técnica de UDP.
+
+---
+
+## Perguntas frequentes
+
+**Por que dois peers atrás de NAT não podem simplesmente `net.Dial` um no outro diretamente?**
+Porque o NAT só lembra dos mapeamentos que criou para tráfego de saída — nada chega ao seu roteador a menos que o roteador já espere por isso. Sem uma etapa de rendezvous, nenhum dos peers sequer conhece o endereço público do outro, muito menos tem um mapeamento aberto para receber tráfego nele, então um `net.Dial` simples de qualquer um dos lados não tem um destino real onde chegar.
+
+**Por que o hole punching usa UDP em vez de TCP?**
+Porque o UDP não tem conexão: um peer pode começar a disparar pacotes na direção do endereço público do outro imediatamente, sem precisar de um handshake de três vias antes de o roteador abrir um mapeamento. O handshake do TCP espera um listener aceitando ativamente um `SYN`, que é exatamente o que nenhum peer atrás de NAT tem, então o exercício "Troque o transporte" deste capítulo faz os dois peers tentarem um dial TCP cru justamente para ver isso falhar mais vezes.
+
+**Se o hole punching dá certo, por que os peers continuam enviando pings a cada poucos segundos?**
+Porque um mapeamento NAT não é uma conexão, é uma memória que se apaga, como diz o axioma de abertura do capítulo — os roteadores removem uma linha UDP do conntrack depois de mais ou menos 30 segundos de silêncio. O tráfego de keepalive no exercício "Tente Você Mesmo" existe puramente para manter essa linha viva, não porque a aplicação tenha algo a dizer.
+
+**Por que o programa peer reutiliza um único socket tanto para a troca de rendezvous quanto para o tráfego de perfuração?**
+Porque o mapeamento NAT que um roteador cria é indexado a uma porta de origem local específica. Abrir um segundo `net.UDPConn` numa porta diferente receberia um mapeamento externo novíssimo que o servidor de rendezvous nunca observou e o outro peer nunca aprendeu, então reutilizar o mesmo socket é o que garante que o endereço trocado durante o rendezvous é aquele de onde o tráfego de perfuração realmente vem.
+
+**O que acontece quando um peer está atrás de um NAT simétrico?**
+O hole punching geralmente falha, porque o NAT simétrico atribui uma porta externa nova a cada destino — o endereço que o servidor de rendezvous observou foi aprendido a partir de um destino diferente (o próprio servidor de rendezvous) do que o alvo peer-to-peer final, então pode já estar desatualizado. É para esse cenário que a seção Limitações recorre a um relay no estilo TURN, o mesmo papel que implementações ICE de produção reservam estritamente como último recurso.
+
+---
+
+## Principais Aprendizados
+
+- O NAT quebra conexões de entrada não solicitadas; o hole punching contorna isso fazendo os dois peers perfurarem para fora ao mesmo tempo.
+- O valor central de um servidor de rendezvous é observar o endereço público real de cada peer — algo que nenhum peer consegue determinar de dentro.
+- O modelo sem conexão do UDP o torna muito mais tolerante ao hole punching do que o TCP.
+- O NAT simétrico muitas vezes derrota o hole punching de vez, e é por isso que sistemas de produção mantêm um relay (no estilo TURN) como alternativa.

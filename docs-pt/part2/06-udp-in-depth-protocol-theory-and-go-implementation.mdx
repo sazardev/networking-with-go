@@ -1,0 +1,295 @@
+---
+id: "[3.6.0]"
+title: "UDP a fundo: teoria do protocolo e implementação em Go"
+---
+
+# UDP a fundo: teoria do protocolo e implementação em Go
+
+> "Imagine enviar cartões-postais — rápido, simples e direto. Às vezes eles se perdem, às vezes chegam fora de ordem, mas são perfeitos para mensagens rápidas! O UDP é o protocolo dos cartões-postais, e o Go permite enviá-los e recebê-los com facilidade."
+
+---
+
+## O que é UDP?
+
+**UDP (User Datagram Protocol)** é o velocista do mundo das redes. É como lançar aviões de papel — sem garantia de que cheguem, mas são rápidos e não esperam resposta.
+
+- **Sem conexão:** Nenhum handshake, apenas envie e torça para o melhor.
+- **Não confiável:** Nenhuma confirmação de entrega — pacotes podem se perder ou ser duplicados.
+- **Sem ordenação:** Pacotes podem chegar em qualquer ordem.
+- **Leve:** Overhead mínimo, perfeito para aplicações em tempo real.
+
+**Analogia:**
+- O UDP é como gritar em uma sala cheia — alguns ouvem, outros não, mas é rápido!
+
+<Axiom>O UDP entrega datagramas, nunca um fluxo — cada leitura bem-sucedida retorna exatamente um pacote, ou nenhum.</Axiom>
+
+---
+
+## Como o UDP funciona (teoria)
+
+1. **Sem handshake:**
+   - Apenas envie dados — nenhuma configuração necessária.
+2. **Datagramas:**
+   - Cada mensagem é um pacote autocontido (datagrama).
+3. **Sem garantias:**
+   - Entrega, ordem e duplicação não são gerenciadas pelo UDP.
+
+**Diagrama:**
+
+```
+[Sender] --UDP Packet--> [Receiver]
+[Sender] --UDP Packet--> [Receiver]
+(No ACKs, no order, just speed)
+```
+
+<DeepDive title="Datagramas vs. fluxos, no nível do socket">Um socket TCP entrega a você um fluxo indiferenciado de bytes: o kernel é livre para entregar o que tiver em buffer em qualquer `Read`, independentemente de quantas chamadas `Write` o produziram. Um socket UDP funciona de outra forma — o kernel mantém os limites dos datagramas intactos desde a única chamada `Write`/`WriteTo` do emissor até a única chamada `Read`/`ReadFrom` do receptor. É por isso que sockets UDP não conectados no Go usam `ReadFrom`/`WriteTo` em vez do `Read`/`Write` orientado a fluxo: cada chamada corresponde a exatamente um datagrama, e se esse datagrama não couber no seu buffer, o excesso é descartado silenciosamente em vez de guardado para a próxima chamada. Um socket UDP **conectado** — criado com `net.Dial`/`net.DialUDP` — também implementa `Read`/`Write` simples, porque já conhece seu único par.</DeepDive>
+
+<Warning title="Um buffer curto trunca, ele não enfileira o restante">Se um datagrama for maior que o buffer que você passa para `ReadFrom`, os bytes extras são descartados — não existe "leia o restante na próxima vez" como acontece com um fluxo TCP. Sempre dimensione seu buffer de recepção para o maior datagrama que seu protocolo pode produzir, e trate `n == len(buf)` como um sinal de que pode ter havido truncamento.</Warning>
+
+### MTU, fragmentação e perda de pacotes
+
+A MTU típica do Ethernet (maximum transmission unit, unidade máxima de transmissão) é de 1500 bytes, o que, depois dos headers IPv4 e UDP, deixa cerca de 1472 bytes de payload utilizável (1452 sobre IPv6, cujo header é maior). Além disso, a camada de rede precisa entrar em ação. Um datagrama UDP pode legalmente ser maior que isso — até cerca de 65507 bytes de payload sobre IPv4 —, mas qualquer coisa acima da MTU do caminho força o IP a fragmentá-lo em vários pacotes IP que são remontados no destino.
+
+<DeepDive title="Por que a fragmentação aumenta a perda silenciosamente">A fragmentação é transparente para o seu código Go — `net.ListenUDP` e `net.DialUDP` nunca expõem os fragmentos IP individuais, apenas o datagrama remontado (ou nada, se a remontagem falhar). Essa transparência esconde um custo real: o UDP não tem retransmissão, então se até um fragmento entre, digamos, cinco for descartado em qualquer ponto do caminho, o datagrama inteiro se perde, não apenas um quinto dele. Protocolos que se importam com confiabilidade sobre UDP — DNS, QUIC, protocolos de jogo personalizados — normalmente mantêm cada datagrama abaixo de cerca de 1200-1400 bytes justamente para evitar a fragmentação e a perda amplificada que ela causa.</DeepDive>
+
+---
+
+## Go na prática: cliente UDP simples (passo a passo)
+
+Este exemplo mostra como enviar uma mensagem UDP a um servidor e ler a resposta, sem bloquear para sempre se nada voltar.
+
+```go
+package main
+
+import (
+	"fmt" // Print to the console
+	"net" // Networking primitives
+	"os"
+	"time"
+)
+
+func main() {
+	// 1. net.Dial creates a UDP "connection": no handshake happens,
+	//    it just remembers the remote address for Read/Write.
+	conn, err := net.Dial("udp", "localhost:9001")
+	if err != nil {
+		fmt.Println("Error connecting:", err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	// 2. Send a message
+	if _, err := fmt.Fprintf(conn, "Hello UDP server!\n"); err != nil {
+		fmt.Println("Error sending:", err)
+		os.Exit(1)
+	}
+
+	// 3. UDP gives no delivery guarantee: a lost request, or a lost
+	//    reply, would block Read forever without a deadline.
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			fmt.Println("No reply within 3s: request or reply was lost")
+			return
+		}
+		fmt.Println("Error reading:", err)
+		return
+	}
+	fmt.Println("Response:", string(buf[:n]))
+}
+```
+
+- **O que cada parte faz?**
+  - `net.Dial`: prepara o canal UDP (sem handshake).
+  - `fmt.Fprintf`: envia uma mensagem ao servidor.
+  - `SetReadDeadline`: limita quanto tempo esperamos por uma resposta que pode nunca chegar.
+  - `conn.Read`: espera pela resposta (se ela chegar).
+  - `conn.Close` (adiado): fecha o canal.
+
+[Exercício: cliente UDP simples](../../exercises/part2/06-udp-client/main.go)
+
+<Warning title="net.Dial sobre UDP não prova que o servidor existe">Chamar `net.Dial("udp", ...)` quase nunca falha, mesmo que nada esteja escutando do outro lado — o UDP não tem handshake que possa falhar. Tudo o que `Dial` faz aqui é registrar a rota local e o endereço remoto de um socket sem conexão. O primeiro sinal real de que algo está errado é ou um timeout esperando uma resposta (como tratado acima) ou, no mesmo host, uma mensagem ICMP "port unreachable" que pode aparecer como erro em uma chamada `Write` ou `Read` *posterior*, não no próprio `Dial`.</Warning>
+
+---
+
+## Go na prática: servidor UDP simples (explicado)
+
+Este servidor UDP escuta na porta 9001 e responde a cada mensagem que recebe.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	// 1. net.ListenPacket creates a UDP listener
+	conn, err := net.ListenPacket("udp", ":9001")
+	if err != nil {
+		fmt.Println("Error:", err)
+		return
+	}
+	defer conn.Close() // Release the socket when main returns
+	fmt.Println("UDP server listening on :9001")
+
+	buf := make([]byte, 1024)
+	for {
+		// 2. Read one datagram and the client's address
+		n, addr, err := conn.ReadFrom(buf)
+		if err != nil {
+			fmt.Println("Error reading:", err)
+			continue
+		}
+		// If n equals len(buf), the datagram may have been larger
+		// than our buffer and silently truncated.
+		if n == len(buf) {
+			fmt.Println("Warning: datagram may be truncated")
+		}
+		fmt.Printf("Received from %s: %s", addr, string(buf[:n]))
+		// 3. Reply to the client
+		conn.WriteTo([]byte("Hello from the Go UDP server!\n"), addr)
+	}
+}
+```
+
+- **O que cada parte faz?**
+  - `net.ListenPacket`: abre a porta UDP.
+  - `conn.ReadFrom`: lê os dados e o endereço do cliente.
+  - `conn.WriteTo`: envia a resposta ao cliente.
+  - O laço permite que uma única goroutine atenda todos os clientes, um datagrama por vez.
+
+[Exercício: servidor UDP simples](../../exercises/part2/06-udp-server/main.go)
+
+<DeepDive title="Por que um único laço de leitura, em vez de uma goroutine por pacote">Um servidor TCP cria uma goroutine por *conexão* porque uma conexão é duradoura e tem estado — há um fluxo a ser lido continuamente. Um servidor UDP não tem conexões para repassar, apenas um socket compartilhado e um fluxo de datagramas independentes, então o padrão natural é uma única goroutine que itera sobre `ReadFrom` e trata cada datagrama ali mesmo, em ordem, antes de ler o próximo. Isso mantém as coisas simples e evita reordenar respostas sem necessidade. Só parta para uma goroutine por datagrama quando tratar um pacote for de fato lento (uma consulta ao banco, um cálculo pesado) e você estiver disposto a processar datagramas fora de ordem — e, mesmo assim, o buffer de leitura compartilhado exige cuidado, como mostra a próxima seção.</DeepDive>
+
+### Escalando: uma goroutine por datagrama
+
+Se tratar um datagrama envolve trabalho de verdade — uma chamada ao banco, uma consulta, criptografia —, fazê-lo ali mesmo bloqueia o laço de leitura, e o buffer de recepção do kernel enche enquanto você espera, fazendo novos datagramas serem descartados. Entregar cada datagrama à sua própria goroutine resolve isso, mas a slice `buf` compartilhada torna fácil errar:
+
+```go
+buf := make([]byte, 1024)
+for {
+    n, addr, err := conn.ReadFrom(buf)
+    if err != nil {
+        fmt.Println("Error reading:", err)
+        continue
+    }
+
+    // Copy before handing off: the next call to ReadFrom will
+    // overwrite buf before this goroutine is scheduled to run.
+    payload := make([]byte, n)
+    copy(payload, buf[:n])
+
+    go func(data []byte, from net.Addr) {
+        fmt.Printf("Received from %s: %s", from, string(data))
+        if _, err := conn.WriteTo(
+            []byte("Hello from the Go UDP server!\n"), from,
+        ); err != nil {
+            fmt.Println("Error replying:", err)
+        }
+    }(payload, addr)
+}
+```
+
+<Warning title="Reutilizar um buffer entre goroutines é uma corrida de dados">Passar `buf[:n]` diretamente para uma nova goroutine sem copiá-lo antes é um bug clássico: o laço principal chama `ReadFrom` de novo quase imediatamente, sobrescrevendo o mesmo array subjacente enquanto a goroutine que você acabou de criar talvez ainda esteja lendo dele. O resultado não é um crash que você consegue reproduzir de forma confiável — são dados corrompidos ou misturados pela metade que só aparecem sob carga. `go run -race` vai pegar isso se você testar, mas a correção é mais simples: sempre copie o payload para a sua própria slice antes que ele cruze a fronteira de uma goroutine.</Warning>
+
+<DeepDive title="Goroutines ilimitadas são uma superfície de negação de serviço">Uma goroutine por datagrama escala lindamente até que um atacante (ou um cliente com mau comportamento) envie pacotes mais rápido do que você consegue processá-los. Como o UDP não tem conexão para limitar taxa ou recusar, nada impede o laço de leitura de criar milhões de goroutines sob um flood, esgotando a memória muito antes de qualquer "conexão" individual poder ser culpada. Servidores UDP de produção que seguem esse caminho o combinam com um pool de workers de tamanho fixo (um channel com buffer de tarefas consumido por um número fixo de workers) para que a vazão tenha um teto rígido, e com limitação de taxa por origem para que um remetente barulhento não deixe todos os outros sem recursos.</DeepDive>
+
+---
+
+## Exemplo do mundo real: broadcast UDP (explicado)
+
+O UDP permite enviar uma mensagem a todos os dispositivos de uma rede local usando um endereço de broadcast.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	conn, _ := net.Dial("udp", "255.255.255.255:9002")
+	fmt.Fprintf(conn, "UDP broadcast message!\n")
+	conn.Close()
+}
+```
+
+- **O que cada parte faz?**
+  - `net.Dial` com um endereço de broadcast tem como alvo todos os dispositivos da rede local.
+  - `fmt.Fprintf` envia a mensagem.
+  - O Go já habilita `SO_BROADCAST` para sockets UDP, então a escrita é permitida sem opções de socket extras.
+
+[Exercício: broadcast UDP](../../exercises/part2/06-udp-broadcast/main.go)
+
+<Warning title="O broadcast ainda depende da rede">O broadcast é permitido de fábrica aqui porque o Go habilita `SO_BROADCAST` para sockets UDP; o kernel recusa escritas de broadcast apenas quando essa opção está desligada, o que é o padrão em um socket C cru. O que ainda pode bloquear o exemplo é a própria rede: um firewall, uma fronteira de VLAN ou um ponto de acesso Wi-Fi que descarta tráfego de broadcast. Se a escrita falhar, verifique esses pontos antes de recorrer a `net.ListenConfig.Control` para definir opções de socket manualmente.</Warning>
+
+---
+
+## O header UDP
+
+Um datagrama UDP começa com um header fixo de 8 bytes: porta de origem, porta de destino, comprimento e checksum. Esse é o protocolo inteiro. O checksum é opcional no IPv4 e obrigatório no IPv6; um checksum zero no IPv4 significa "não calculado". Todo o resto — confiabilidade, ordenação, controle de congestionamento, enquadramento de mensagens acima do datagrama — fica a cargo da aplicação.
+
+## O que o Go faz nos bastidores
+
+- O UDP não exige handshake e não mantém estado de conexão: o Go simplesmente envia e recebe datagramas.
+- `net.ListenPacket` e `net.Dial` fazem chamadas ao sistema operacional para abrir sockets UDP, assim como suas contrapartes TCP.
+- O Go gerencia buffers e concorrência, mas não garante entrega nem ordenação — essa responsabilidade continua com a sua aplicação.
+- O pacote `net` é multiplataforma: seu código UDP se comporta igual em qualquer sistema operacional.
+
+<DeepDive title="Buffers de recepção do kernel descartam, não enfileiram para sempre">Todo socket UDP tem um buffer de recepção do kernel de tamanho fixo (ajustável via `SO_RCVBUF`). Os datagramas que chegam ficam ali até o seu programa chamar `ReadFrom`; se o buffer encher porque o seu programa está ficando para trás, os novos datagramas simplesmente são descartados pelo kernel sem nenhuma notificação para nenhum dos lados — não há sinal de controle de fluxo para o emissor como a janela anunciada do TCP. Essa é a razão real pela qual um servidor UDP movimentado com um laço de leitura lento começa a perder pacotes silenciosamente sob carga, mesmo em uma rede perfeitamente saudável.</DeepDive>
+
+<DeepDive title="Quando o UDP supera o TCP">Aplicações em tempo real — chamadas de voz e vídeo, estado de jogos ao vivo, consultas DNS — muitas vezes preferem um pacote perdido ou atrasado a um pacote adiado. A retransmissão e a entrega em ordem do TCP são exatamente a troca errada para um quadro de vídeo que já está desatualizado quando um segmento perdido é reenviado; melhor pulá-lo e exibir o próximo quadro. É também por isso que protocolos como o QUIC constroem sua própria confiabilidade, ordenação e controle de congestionamento *em cima do* UDP, no espaço do usuário, em vez de usar TCP: eles escolhem quais garantias manter e quais descartar, em vez de aceitar a semântica de fluxo tudo-ou-nada do TCP.</DeepDive>
+
+---
+
+## Resumo visual
+
+```
+[Client] --UDP--> [Server]
+   |                |
+[Send]           [Receive]
+   |                |
+(No ACK, no order, just speed)
+```
+
+---
+
+## Experimente você mesmo: construa uma camada mínima de confiabilidade
+
+O UDP oferece velocidade, mas nenhuma garantia. Construa a menor camada de confiabilidade possível em cima dele, usando o cliente e o servidor acima como ponto de partida:
+
+1. Adicione um número de sequência de 4 bytes em big-endian no início de cada mensagem que o cliente envia (`encoding/binary.BigEndian.PutUint32`).
+2. No servidor, devolva o mesmo número de sequência dentro da resposta para que o cliente consiga associar respostas a requisições.
+3. No cliente, reenvie a mesma mensagem (mesmo número de sequência) se nenhuma resposta correspondente chegar dentro de, digamos, 500ms, até um limite pequeno de tentativas — é a mesma ideia por trás do temporizador de retransmissão do TCP, só que implementada à mão no espaço do usuário.
+4. Para ver a diferença, adicione ao servidor uma linha que descarta aleatoriamente 1 em cada 5 datagramas recebidos antes de responder (`if rand.Intn(5) == 0 { continue }`) e confirme que a lógica de retentativa do seu cliente se recupera.
+
+Esta é uma versão em pequena escala do que QUIC, TFTP e pilhas de rede de jogos personalizadas fazem de verdade: usar o UDP pelo seu baixo overhead e então recolocar apenas as garantias de confiabilidade de que a aplicação realmente precisa.
+
+<Axiom>O que o UDP abre mão em confiabilidade, ele devolve em latência.</Axiom>
+
+---
+
+## Perguntas frequentes
+
+**Se `net.Dial("udp", ...)` nunca falha de verdade, como sei que meu servidor está lá?**
+Na maioria das vezes, você não sabe, pelo menos não de imediato — essa é justamente a graça de um protocolo sem conexão. O sinal honesto é um timeout na primeira `Read`, exatamente como o exemplo de cliente acima usa `SetReadDeadline` para não travar para sempre. No mesmo host, você pode até ter sorte de ver um ICMP "port unreachable" aparecer como erro em uma `Write` ou `Read` posterior, mas pela internet aberta, o silêncio costuma ser a única resposta que você vai receber.
+
+**Meu servidor UDP está perdendo pacotes mesmo com a rede aparentemente saudável. O que está acontecendo?**
+Provavelmente seu laço de leitura está ficando para trás e o buffer de recepção do kernel para aquele socket está transbordando silenciosamente — o UDP não tem sinal de controle de fluxo como a janela anunciada do TCP, então o kernel simplesmente descarta novos datagramas quando o buffer enche. Se tratar cada datagrama for lento, tire o trabalho do laço de leitura com um pool de workers (veja a seção sobre uma goroutine por datagrama) em vez de fazê-lo ali mesmo entre chamadas a `ReadFrom`.
+
+**Por que o Go me obriga a copiar `buf[:n]` antes de entregá-lo a uma goroutine, em vez de simplesmente passar a slice?**
+Porque `ReadFrom` reutiliza o mesmo array subjacente a cada chamada, e nada impede o laço de chamá-lo de novo no instante em que uma goroutine é criada — a nova goroutine e a próxima leitura estariam então disputando os mesmos bytes. Copiar o payload para a sua própria slice primeiro, como mostrado no exemplo de escalabilidade, é a correção barata; `go run -race` vai te pegar se você esquecer.
+
+**Tentei o exemplo de broadcast e recebi um erro de permissão — o código está errado?**
+O código está certo, e o Go de fato define `SO_BROADCAST` para sockets UDP. Um erro de permissão geralmente significa que o caminho de rede está descartando ou rejeitando tráfego de broadcast — um firewall, uma fronteira de VLAN ou um ponto de acesso Wi-Fi — e não que o socket esteja sem uma opção. Verifique o caminho primeiro; só recorra a opções de socket cruas se estiver usando um tipo de socket que o Go não criou para você.
+
+**Se o UDP é tão pouco confiável, por que algo sério o usa?**
+Porque, para algumas cargas de trabalho, um pacote atrasado é pior que um pacote perdido — um quadro de vídeo desatualizado ou uma amostra de voz atrasada não vale a espera. Essa troca é exatamente o que a camada de confiabilidade do "Experimente você mesmo" acima pretende ensinar: protocolos como QUIC e TFTP partem da velocidade do UDP e parafusam apenas as garantias de que realmente precisam, em vez de aceitar o pacote tudo-ou-nada do TCP.
+
+---

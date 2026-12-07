@@ -1,0 +1,276 @@
+---
+id: "[3.18.0]"
+title: "Autenticação e Autorização: Teoria de Segurança e Implementação em Go"
+---
+
+# Autenticação e Autorização: Teoria de Segurança e Implementação em Go
+
+> "A portaria de uma boate faz dois trabalhos separados: confere seu documento para confirmar que você é quem diz ser (autenticação), e confere a lista de convidados para decidir se *aquela pessoa* pode entrar na área VIP (autorização). Misturar os dois trabalhos é como os bugs de segurança acontecem — verificar quem alguém é não te diz nada sobre o que ele pode fazer."
+
+---
+
+## Autenticação vs. Autorização
+
+Todo handler HTTP que você escreveu desde o capítulo de HTTP confiou implicitamente em toda requisição. Quando uma aplicação passa a importar — contas de usuário, dados privados, recursos pagos — ela precisa responder duas perguntas distintas em cada requisição:
+
+- **Autenticação (authn):** Quem está fazendo esta requisição? Provar identidade — uma senha, um token, um certificado de cliente.
+- **Autorização (authz):** Esta identidade pode fazer *esta coisa específica*? Verificação de permissões, papéis ou propriedade.
+
+Uma requisição pode estar autenticada (sabemos que é a Alice) e ainda assim não autorizada (Alice não é admin). Manter essas duas verificações separadas, em dois lugares separados do seu código, torna as duas mais fáceis de raciocinar e de testar.
+
+### Esquemas Comuns de Autenticação
+
+- **Basic Auth:** Nome de usuário e senha enviados (codificados em base64, não criptografados) em cada requisição. Simples, mas seguro apenas sobre TLS.
+- **API keys:** Um token secreto de longa duração que identifica um chamador, geralmente enviado como header.
+- **Bearer tokens:** Um token — frequentemente um JWT ou um token de sessão opaco — enviado em um header `Authorization: Bearer <token>`, tipicamente emitido após uma etapa de login.
+- **mTLS (TLS mútuo):** Cliente e servidor apresentam certificados durante o handshake TLS, autenticando um ao outro na camada de transporte, antes de qualquer dado de aplicação ser trocado. Coberto em profundidade no próximo capítulo.
+
+<DeepDive title="OAuth 2.0 e OpenID Connect">Os bearer tokens acima assumem que seu próprio servidor emite e verifica seus próprios tokens. **OAuth 2.0** resolve um problema relacionado mas diferente: permitir que um usuário conceda a uma aplicação *terceira* acesso limitado aos seus dados em *outro* serviço, sem entregar a essa aplicação a sua senha. O usuário se autentica com o serviço dono dos dados, que emite à aplicação terceira um token de acesso com escopo. **OpenID Connect** adiciona identidade por cima: ele padroniza um ID token, quase sempre um JWT, que diz ao cliente quem é o usuário. "Entrar com o Google" no site de outra pessoa é as duas coisas ao mesmo tempo.</DeepDive>
+
+<Axiom>A autenticação responde "quem é você"; a autorização responde "o que você pode fazer"; um token é uma resposta portátil e à prova de adulteração para a primeira pergunta, que um servidor pode conferir sem perguntar de novo.</Axiom>
+
+---
+
+## Implementação em Go: HTTP Basic Auth
+
+O tipo `Request` do `net/http` faz o parse do header `Authorization` para você:
+
+```go
+func basicAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || !validCredentials(user, pass) {
+			w.Header().Set(
+				"WWW-Authenticate", `Basic realm="restricted"`,
+			)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Este é o mesmo padrão de embrulho de middleware usado para logging e outras preocupações transversais: uma função que recebe um `http.Handler` e retorna um novo, permitindo que você coloque a autenticação na frente de qualquer handler sem tocar na sua lógica.
+
+<Warning title="Nunca compare segredos com ==">Comparar senhas ou tokens com `==` vaza informação de timing que um atacante pode usar para adivinhar o valor byte a byte. Use `crypto/subtle.ConstantTimeCompare` para qualquer comparação de segredo.</Warning>
+
+```go
+import "crypto/subtle"
+
+func validCredentials(user, pass string) bool {
+	expectedUser := []byte("admin")
+	expectedPass := []byte(storedPasswordHash) // never store plaintext
+	return subtle.ConstantTimeCompare([]byte(user), expectedUser) == 1 &&
+		subtle.ConstantTimeCompare([]byte(pass), expectedPass) == 1
+}
+```
+
+<Warning title="Basic Auth não tem logout de verdade">Navegadores fazem cache das credenciais de Basic Auth pela sessão e as reenviam automaticamente para o mesmo realm, então não há uma maneira limpa de "sair" a não ser fechar o navegador ou mudar a senha — não existe sessão no lado do servidor para invalidar. Combinado com credenciais trafegando em cada requisição (base64 é codificação, não criptografia), trate Basic Auth como somente-TLS e reserve-o para chamadas máquina-a-máquina, não para fluxos de login voltados ao usuário.</Warning>
+
+---
+
+## Fazendo Hash de Senhas Corretamente
+
+Nunca armazene senhas em texto puro, e nunca faça hash delas com um hash rápido de propósito geral como o SHA-256 sozinho — ele é *projetado* para ser rápido, que é exatamente o que torna barato o brute-force de um banco de senhas roubado. Senhas precisam de um hash lento, salgado e adaptativo. A biblioteca padrão não traz um, então a resposta aceita do ecossistema Go é `golang.org/x/crypto/bcrypt`, mantido pelo time do Go como extensão da biblioteca padrão:
+
+```go
+import "golang.org/x/crypto/bcrypt"
+
+func hashPassword(plain string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	return string(hash), err
+}
+
+func checkPassword(hash, plain string) bool {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+```
+
+`bcrypt` embute um salt aleatório na sua saída automaticamente e deliberadamente leva milissegundos para computar — esse custo é o ponto inteiro.
+
+<Warning title="bcrypt trunca silenciosamente após 72 bytes">`bcrypt.GenerateFromPassword` só olha os primeiros 72 bytes da entrada; qualquer coisa além disso é silenciosamente ignorada em vez de rejeitada. Isso raramente importa para senhas típicas, mas um recurso de "cole sua passphrase inteira" pode acabar validando apenas um prefixo do que o usuário digitou, enfraquecendo a senha efetiva sem retornar erro. Se você precisa suportar entrada arbitrariamente longa com segurança, faça o hash dela com SHA-256 primeiro e alimente esse digest de tamanho fixo ao bcrypt, ou mude para `golang.org/x/crypto/argon2`, que não tem esse limite.</Warning>
+
+<DeepDive title="Escolhendo um Fator de Custo, e Alternativas ao bcrypt">`bcrypt.DefaultCost` (10) aproximadamente dobra o tempo de hash por incremento — cada `+1` dobra tanto o custo de brute-force do atacante quanto o tempo de CPU do seu servidor por login. A recomendação atual da OWASP tende ao `argon2id` (`golang.org/x/crypto/argon2`) para sistemas novos, já que ele é ajustável para custo de memória além do custo de tempo, resistindo melhor a cracking por GPU e ASIC do que o design só-CPU do bcrypt. O bcrypt continua razoável de qualquer forma — testado em batalha, sem quebra prática conhecida, e sem ajuste extra além do fator de custo.</DeepDive>
+
+---
+
+## Autenticação Baseada em Token
+
+Para APIs, um padrão comum emite um token assinado após o login, que o cliente então envia em cada requisição subsequente em vez de reenviar credenciais. Você não precisa de uma biblioteca JWT de terceiros para entender ou construir o mecanismo central — um token assinado é apenas um payload mais uma assinatura HMAC provando que ele não foi adulterado:
+
+<Warning title="Nunca deixe o segredo de assinatura fixo no código">`secretKey` abaixo é uma string literal por causa do exemplo curto — em código real isso é um bug crítico de segurança. Qualquer pessoa com acesso de leitura ao código-fonte (ou a um binário decompilado) pode forjar tokens válidos para qualquer usuário. Carregue segredos de assinatura de uma variável de ambiente ou de um gerenciador de segredos, gere-os com `crypto/rand` num comprimento apropriado para o hash (pelo menos 32 bytes aleatórios para HMAC-SHA256), e os rotacione periodicamente, o que significa que o verificador precisa aceitar tanto a chave atual quanto a imediatamente anterior durante uma janela de rotação.</Warning>
+
+```go
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+var secretKey = []byte("server-only-secret-key") // load from env/secrets
+
+func issueToken(userID string) string {
+	payload := fmt.Sprintf(
+		"%s|%d", userID, time.Now().Add(1*time.Hour).Unix())
+	mac := hmac.New(sha256.New, secretKey)
+	mac.Write([]byte(payload))
+	sig := base64.URLEncoding.EncodeToString(mac.Sum(nil))
+	return base64.URLEncoding.EncodeToString([]byte(payload)) + "." + sig
+}
+
+// revocationList lets a still-unexpired token be invalidated immediately
+// — on logout, or when a token is suspected compromised — something a
+// self-contained signature check alone can never do: a valid signature
+// only proves the token wasn't tampered with, not that it's still wanted.
+type revocationList struct {
+	mu      sync.Mutex
+	revoked map[string]time.Time // signature -> time of revocation
+}
+
+func newRevocationList() *revocationList {
+	return &revocationList{revoked: make(map[string]time.Time)}
+}
+
+func (r *revocationList) revoke(sig string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.revoked[sig] = time.Now()
+}
+
+func (r *revocationList) isRevoked(sig string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, revoked := r.revoked[sig]
+	return revoked
+}
+
+func verifyToken(
+	token string, revoked *revocationList,
+) (userID string, ok bool) {
+	parts := strings.SplitN(token, ".", 2)
+	if len(parts) != 2 {
+		return "", false
+	}
+	payloadBytes, err := base64.URLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", false
+	}
+
+	mac := hmac.New(sha256.New, secretKey)
+	mac.Write(payloadBytes)
+	expectedSig := base64.URLEncoding.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expectedSig), []byte(parts[1])) {
+		// signature mismatch — token was tampered with or forged
+		return "", false
+	}
+	if revoked.isRevoked(parts[1]) {
+		return "", false // valid signature, but explicitly logged out
+	}
+
+	fields := strings.SplitN(string(payloadBytes), "|", 2)
+	if len(fields) != 2 {
+		return "", false
+	}
+	var expiry int64
+	if _, err := fmt.Sscanf(fields[1], "%d", &expiry); err != nil {
+		return "", false
+	}
+	if time.Now().Unix() > expiry {
+		return "", false // expired
+	}
+	return fields[0], true
+}
+```
+
+Isso é estruturalmente a mesma ideia que um JWT implementa: um payload mais uma assinatura que o servidor consegue verificar sem uma ida ao banco de dados, já que a assinatura em si prova que o payload não foi alterado. `hmac.Equal` — não `==` — é usado pelo mesmo motivo de tempo constante da comparação de senhas acima. Note também que a versão original de `verifyToken` ignorava o erro de `fmt.Sscanf` e nunca verificava `len(fields)`, o que significa que um payload malformado poderia entrar em pânico em `fields[1]` ou silenciosamente interpretar uma expiração falsa como `0` — ambos corrigidos acima.
+
+<DeepDive title="Como Isso Se Mapeia para um JWT Real">Um JSON Web Token real usa a mesma forma de três partes — header, payload, assinatura, codificados em base64url e separados por pontos — mas formaliza o payload como um objeto JSON de *claims* em vez de uma string delimitada por pipes: `iss` (emissor), `sub` (sujeito), `exp` (expiração, um timestamp Unix), `aud` (audiência), mais quaisquer claims customizadas. O header também nomeia o algoritmo de assinatura (`HS256`, `RS256`, ...), uma armadilha conhecida de JWT: verificadores ingênuos que confiam no algoritmo nomeado num token fornecido pelo atacante, em vez de fixar o esperado no lado do servidor, podem ser enganados a aceitar um token assinado com um algoritmo mais fraco ou ausente (o ataque "`alg: none`"). Bibliotecas como `github.com/golang-jwt/jwt` tratam isso corretamente; um verificador feito à mão precisa fixar no código o algoritmo esperado em vez de confiar no próprio header do token.</DeepDive>
+
+<Warning title="Permita um pouco de clock skew, mas não nenhum">Comparar `time.Now().Unix() > expiry` com tolerância zero significa que um token pode ser rejeitado cedo só porque o relógio do servidor verificador está um pouco adiantado em relação ao do emissor — uma ocorrência real quando hosts não estão perfeitamente sincronizados. Verificadores de produção tipicamente permitem uma pequena margem (alguns segundos). O erro oposto, margem demais, estende por quanto tempo um token expirado ou revogado continua utilizável, então mantenha-a pequena.</Warning>
+
+<Axiom>Uma assinatura prova que um token não foi alterado; ela não diz nada sobre se o token ainda é desejado — é para isso que servem revogação e expiração.</Axiom>
+
+---
+
+## Implementação em Go: Middleware de Autorização
+
+Uma vez que uma requisição está autenticada, a autorização é uma verificação separada — tipicamente comparando o papel da identidade autenticada com o que a ação requisitada exige:
+
+```go
+type contextKey string
+
+const userIDKey contextKey = "userID"
+
+func requireRole(
+	role string, revoked *revocationList, next http.Handler,
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		userID, ok := verifyToken(token, revoked)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !userHasRole(userID, role) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userIDKey, userID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+**Tente Você Mesmo:** estenda o middleware acima em um servidor de autenticação completo — um handler `/login` que verifica uma senha e emite um JWT, este middleware `requireAuth` guardando uma rota protegida, e uma verificação `requireRole` por cima dele para um endpoint somente-admin. Ainda não há arquivo de exercício incluído para este capítulo, então construa a partir das peças acima.
+
+Anexar o ID do usuário autenticado ao `context.Context` da requisição — o mesmo tipo de contexto usado para cancelamento anteriormente no livro — permite que handlers a jusante recuperem "quem está fazendo esta requisição" sem reparsear o token, usando `r.Context().Value(userIDKey)`.
+
+Note os códigos de status distintos: `401 Unauthorized` significa "eu não sei quem você é", enquanto `403 Forbidden` significa "eu sei quem você é, e a resposta é não" — um reflexo direto da divisão authn/authz no nível do HTTP.
+
+<DeepDive title="Por Que contextKey É Seu Próprio Tipo">`userIDKey` é um tipo nomeado (`contextKey`), não uma `string` pura. As chaves de `context.WithValue` são comparadas por tipo e valor, então uma chave string simples `"userID"` poderia silenciosamente colidir com um pacote não relacionado armazenando um valor sob essa mesma string — uma fonte difícil de depurar de valores de contexto sobrescrevendo uns aos outros. Um pequeno tipo não exportado por pacote é o idioma padrão para evitar essa colisão.</DeepDive>
+
+<Warning title="Middleware ausente é um bypass silencioso">`requireRole` só protege uma rota se todo handler dessa rota estiver embrulhado com ele. Um novo endpoint que esquece de embrulhar seu handler é alcançável por qualquer um, sem erro ou linha de log para sinalizar o engano — a falha é silenciosa por omissão, não por uma verificação que falhou. Prefira aplicar autorização no nível do roteador (grupos inteiros de rotas) a lembrar por handler, e considere uma rota catch-all de negação por padrão para que um caminho não correspondido falhe fechado em vez de passar sem autenticação.</Warning>
+
+---
+
+## Tente Você Mesmo: Logout e Hierarquias de Papéis
+
+- **Ligue o logout.** Adicione um handler que extrai a assinatura do token e chama `revoked.revoke(sig)`, depois confirme que uma requisição posterior com esse token é rejeitada mesmo que ele não tenha expirado.
+- **Escreva um teste table-driven.** Usando `net/http/httptest`, teste `requireRole` contra quatro casos: sem token, token expirado, papel errado, sucesso — as falhas de authn e authz devem retornar códigos de status diferentes.
+- **Adicione uma hierarquia de papéis.** Substitua a verificação de string única em `userHasRole` por uma lista ordenada (`"viewer" < "editor" < "admin"`) para que `requireRole("editor", ...)` também aceite um chamador `"admin"`.
+- **Simule clock skew.** Recue a noção de "agora" de um teste alguns segundos após `expiry` e confirme que sua margem (deep dive acima) se comporta como esperado na fronteira.
+
+---
+
+## Perguntas Frequentes
+
+**Se um token tem uma assinatura válida, por que o código ainda verifica uma lista de revogação?**
+Porque uma assinatura só prova que o payload não foi adulterado — ela não diz nada sobre se o token ainda é desejado, que é exatamente o que o axioma de fechamento da seção de tokens destaca. É por isso que `verifyToken` verifica `revoked.isRevoked(parts[1])` mesmo depois que a checagem HMAC passa: um usuário que faz logout deve parar de ser confiado imediatamente, não apenas quando seu token ainda não expirado finalmente expirar por conta própria.
+
+**Por que o capítulo se dá ao trabalho de fazer um token HMAC à mão em vez de simplesmente usar uma biblioteca JWT desde o início?**
+Para que o mecanismo fique visível: um token assinado é realmente só um payload mais uma assinatura que o servidor pode re-derivar e comparar, sem necessidade de ida ao banco de dados. Uma vez que isso fica claro, o deep dive de JWT mostra como um JWT real tem a mesma forma de três partes, base64url, separada por pontos — só com o payload formalizado como claims JSON como `sub` e `exp`, e um header nomeando o algoritmo de assinatura.
+
+**Devo alguma vez comparar uma senha ou token enviado com `==`?**
+Não — `==` em segredos vaza informação de timing que um atacante pode explorar para adivinhar um valor byte a byte, já que uma divergência no primeiro byte retorna fracionalmente mais rápido que uma divergência no último. Este capítulo usa `crypto/subtle.ConstantTimeCompare` para as credenciais de Basic Auth e `hmac.Equal` para a assinatura do token especificamente para fechar esse canal lateral.
+
+**Por que bcrypt em vez de simplesmente fazer hash de senhas com SHA-256?**
+Porque SHA-256 é projetado para ser rápido, e rápido é exatamente a propriedade que torna barato o brute-force de um banco de senhas roubado. `bcrypt.GenerateFromPassword` é deliberadamente lento e adaptativo, embutindo seu próprio salt, e continua testado em batalha sem quebra prática conhecida — embora o deep dive do capítulo mencione `argon2id` como a escolha atual da OWASP para sistemas novos, já que ele também pode ser ajustado para custo de memória.
+
+**Qual é a diferença real entre uma resposta 401 e uma 403, e por que isso importa?**
+`401 Unauthorized` significa que o servidor não sabe quem está fazendo a requisição — a autenticação falhou ou nunca foi tentada. `403 Forbidden` significa que o servidor sabe exatamente quem você é e decidiu que a resposta continua sendo não — a autorização falhou. Retornar o errado borra a divisão authn/authz em torno da qual o capítulo inteiro é construído, razão pela qual `requireRole` neste capítulo deliberadamente retorna códigos de status diferentes para esses dois caminhos de falha.
+
+---
+
+## Principais Aprendizados
+
+- Autenticação prova identidade; autorização decide o que essa identidade pode fazer. Mantenha as verificações separadas.
+- Use `crypto/subtle.ConstantTimeCompare` ou `hmac.Equal` para qualquer comparação de segredo — nunca `==`.
+- Faça hash de senhas com um algoritmo adaptativo e salgado como bcrypt — nunca um hash rápido de propósito geral.
+- Tokens assinados (baseados em HMAC, ou uma biblioteca JWT completa) permitem que um servidor verifique a identidade de um chamador sem consulta ao banco de dados em cada requisição.
+- Uma assinatura sozinha não consegue expressar "deslogado" — combine tokens de curta duração com uma verificação de revogação para qualquer coisa que precise de invalidação imediata.
+- `401` vs. `403` não é uma escolha estilística — ele comunica qual metade da divisão authn/authz falhou.

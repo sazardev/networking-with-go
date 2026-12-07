@@ -1,0 +1,640 @@
+---
+id: "[3.12.0]"
+title: "WebSockets: comunicação em tempo real em Go"
+---
+
+# WebSockets: comunicação em tempo real em Go
+
+> "Imagine uma ligação telefônica em vez de enviar cartas: os dois lados podem falar e ouvir a qualquer momento, instantaneamente. Os WebSockets transformam o HTTP de uma via de mão única em uma via expressa de mão dupla!"
+
+---
+
+## Por que WebSockets? (Teoria mais profunda)
+- **O que são WebSockets?**
+  - WebSockets são um protocolo que permite comunicação full-duplex (bidirecional) e persistente entre um cliente (geralmente um navegador) e um servidor sobre uma única conexão TCP.
+  - Diferente do HTTP, que é requisição/resposta e sem estado, os WebSockets mantêm a conexão aberta, permitindo que os dois lados enviem dados a qualquer momento.
+- **Por que foram inventados?**
+  - O HTTP tradicional não é eficiente para apps em tempo real (por exemplo, chat, jogos, dashboards ao vivo) porque exige polling repetido ou long-polling, o que é lento e consome muitos recursos.
+  - Os WebSockets resolvem isso oferecendo um canal sempre ativo e de baixa latência.
+- **Como funcionam?**
+  - Começam como uma requisição HTTP e depois fazem "upgrade" para o protocolo WebSocket (RFC 6455).
+  - Depois do handshake, tanto o cliente quanto o servidor podem enviar mensagens de forma independente.
+- **Quando você deve usar WebSockets?**
+  - Quando você precisa de comunicação bidirecional, em tempo real e de baixa latência.
+  - Exemplos: apps de chat, edição colaborativa, jogos multiplayer, notificações ao vivo, tickers financeiros, controle de dispositivos IoT.
+- **Quando NÃO usar WebSockets?**
+  - Para APIs simples de requisição/resposta (REST), conteúdo estático, ou quando você só precisa de atualizações ocasionais (polling HTTP ou SSE pode ser mais simples).
+  - Se você precisa de garantias robustas de entrega de mensagens (use protocolos como MQTT ou AMQP).
+
+---
+
+## Teoria de redes: onde os WebSockets se encaixam?
+- **Camada:** os WebSockets operam na camada de aplicação, sobre o TCP.
+- **Porta:** geralmente usam as mesmas portas do HTTP/HTTPS (80/443), então funcionam através da maioria dos firewalls e proxies.
+- **Protocolo:** depois do handshake, o protocolo não é mais HTTP, mas um protocolo binário de framing definido pela RFC 6455.
+- **Segurança:** os WebSockets podem ser criptografados (wss://, sobre TLS/SSL) para comunicação segura.
+
+---
+
+## Vantagens dos WebSockets
+- **Baixa latência:** não é preciso restabelecer conexões a cada mensagem.
+- **Bidirecional:** tanto o cliente quanto o servidor podem enviar mensagens a qualquer momento.
+- **Eficiente:** menos overhead do que polling HTTP ou long-polling.
+- **Escalável:** bom para apps com muitas conexões simultâneas (com um design de servidor adequado).
+
+## Desvantagens dos WebSockets
+- **Com estado:** o servidor precisa acompanhar as conexões abertas (usa mais memória).
+- **Complexidade:** mais complexo de implementar e depurar do que HTTP simples.
+- **Não é cacheável:** sem cache embutido nem intermediários como no HTTP.
+- **Problemas com firewall/proxy:** alguns proxies corporativos podem bloquear ou interferir nos WebSockets.
+- **Sem garantias embutidas de entrega de mensagens:** se você precisa de entrega garantida, precisa implementá-la você mesmo ou usar outro protocolo.
+
+---
+
+## Pacotes Go para WebSockets
+- **gorilla/websocket:** o pacote WebSocket para Go mais popular, robusto e bem documentado. Cuida do handshake, dos frames e oferece uma API simples.
+- **nhooyr.io/websocket:** biblioteca WebSocket moderna, minimalista e context-aware para Go.
+- **gobwas/ws:** biblioteca WebSocket de alto desempenho e baixo nível para Go.
+- **Nativo (net/http + manual):** para aprendizado, você pode implementar o protocolo você mesmo usando apenas a biblioteca padrão, mas isso não é recomendado para produção.
+
+**Como usá-los:**
+- Para a maioria dos projetos, use `gorilla/websocket` pela facilidade e confiabilidade.
+- Para necessidades avançadas ou de alto desempenho, considere `gobwas/ws` ou `nhooyr.io/websocket`.
+- Use o nativo/manual apenas para fins educacionais ou se você precisar de controle total.
+
+---
+
+## Exemplos de casos de uso
+- **Servidor de chat:** mensagens em tempo real entre usuários.
+- **Notificações ao vivo:** envie atualizações aos clientes instantaneamente (por exemplo, redes sociais, notícias, cotações de ações).
+- **Edição colaborativa:** vários usuários editando o mesmo documento em tempo real.
+- **Jogos online:** jogabilidade rápida e interativa com muitos jogadores.
+- **Controle de IoT:** dispositivos enviam e recebem comandos instantaneamente.
+
+---
+
+## Como os WebSockets funcionam (vs HTTP)
+- **HTTP:** o cliente envia uma requisição, o servidor responde, e então a conexão fecha.
+- **WebSocket:** o cliente pede um upgrade, o servidor concorda, e então ambos podem enviar/receber mensagens até que um dos lados feche a conexão.
+
+```mermaid
+sequenceDiagram
+    participant Browser as Browser (Client)
+    participant Server as WebSocket Server
+    Browser->>Server: HTTP GET (Upgrade: websocket)
+    Server-->>Browser: 101 Switching Protocols
+    Browser-->>Server: WebSocket Message
+    Server-->>Browser: WebSocket Message
+    Note over Browser,Server: Connection stays open for real-time data
+```
+
+---
+
+## Go na prática: servidor de echo WebSocket (Gorilla)
+
+Vamos construir um servidor de echo WebSocket simples usando o popular pacote [gorilla/websocket](https://github.com/gorilla/websocket).
+
+### Como funciona (passo a passo):
+1. O cliente se conecta a `/ws` via HTTP e pede um upgrade para WebSocket.
+2. O servidor faz o upgrade da conexão e entra em um loop.
+3. Para cada mensagem recebida, o servidor a devolve ao cliente.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: Connect to /ws (HTTP Upgrade)
+    Server-->>Client: 101 Switching Protocols
+    loop Each message
+        Client->>Server: Send message
+        Server-->>Client: Echo message
+    end
+```
+
+### Código
+
+```go
+var upgrader = websocket.Upgrader{
+    CheckOrigin: func(r *http.Request) bool { return true }, // demo only
+}
+
+func echoHandler(w http.ResponseWriter, r *http.Request) {
+    conn, err := upgrader.Upgrade(w, r, nil)
+    if err != nil {
+        http.Error(w, "Could not open websocket connection",
+            http.StatusBadRequest)
+        return
+    }
+    defer conn.Close()
+    for {
+        mt, msg, err := conn.ReadMessage()
+        if err != nil {
+            fmt.Println("Read error:", err)
+            break
+        }
+        fmt.Printf("Received: %s\n", msg)
+        if err := conn.WriteMessage(mt, msg); err != nil {
+            fmt.Println("Write error:", err)
+            break
+        }
+    }
+}
+
+func main() {
+    http.HandleFunc("/ws", echoHandler)
+    fmt.Println("WebSocket server at ws://localhost:8080/ws ...")
+    http.ListenAndServe(":8080", nil)
+}
+```
+
+Arquivo completo: [`main.go`](../../exercises/part2/12-websocket-echo-server/main.go).
+
+**Como usar:**
+- Execute o servidor: `go run exercises/part2/12-websocket-echo-server/main.go`
+- Conecte-se com o cliente Go fornecido, JS no navegador, ou uma ferramenta como `wscat`.
+
+---
+
+## Go na prática: exemplo de cliente WebSocket (Gorilla)
+
+Este cliente se conecta ao servidor de echo, envia uma mensagem a cada segundo e imprime quaisquer mensagens recebidas.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    loop Every second
+        Client->>Server: Send message
+        Server-->>Client: Echo message
+    end
+    Client->>Server: Close connection (on interrupt)
+```
+
+```go
+func main() {
+    c, _, err := websocket.DefaultDialer.Dial("ws://localhost:8080/ws", nil)
+    if err != nil {
+        log.Fatal("dial:", err)
+    }
+    defer c.Close()
+    done := make(chan struct{})
+    go func() {
+        for {
+            _, message, err := c.ReadMessage()
+            if err != nil {
+                log.Println("read:", err)
+                close(done)
+                return
+            }
+            fmt.Printf("Received: %s\n", message)
+        }
+    }()
+
+    ticker := time.NewTicker(time.Second)
+    defer ticker.Stop()
+    interrupt := make(chan os.Signal, 1)
+    signal.Notify(interrupt, os.Interrupt)
+
+    for {
+        select {
+        case t := <-ticker.C:
+            msg := fmt.Sprintf("Hello at %v", t)
+            err := c.WriteMessage(websocket.TextMessage, []byte(msg))
+            if err != nil {
+                log.Println("write:", err)
+                return
+            }
+        case <-interrupt:
+            c.WriteMessage(websocket.CloseMessage,
+                websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+            return
+        case <-done:
+            return
+        }
+    }
+}
+```
+
+Arquivo completo: [`main.go`](../../exercises/part2/12-websocket-client/main.go).
+
+**Como usar:**
+- Execute o cliente: `go run exercises/part2/12-websocket-client/main.go`
+- Observe as mensagens enviadas e devolvidas no terminal.
+
+---
+
+## Go na prática: servidor de echo WebSocket nativo (sem pacotes de terceiros)
+
+A biblioteca padrão do Go não oferece uma API WebSocket de alto nível, mas você pode implementar o protocolo manualmente para fins de aprendizado.
+
+### Como funciona (passo a passo):
+1. O cliente se conecta a `/ws` e pede um upgrade.
+2. O servidor realiza o handshake WebSocket (RFC 6455).
+3. O servidor entra em um loop: lê um frame, decodifica e o devolve.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: HTTP GET /ws (Upgrade: websocket)
+    Server-->>Client: 101 Switching Protocols
+    loop Each message
+        Client->>Server: WebSocket frame (text)
+        Server-->>Client: Echo frame (text)
+    end
+```
+
+```go
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" // RFC 6455
+
+func computeAcceptKey(key string) string {
+    h := sha1.New()
+    h.Write([]byte(key + wsGUID))
+    return base64.StdEncoding.EncodeToString(h.Sum(nil))
+}
+
+func wsHandler(w http.ResponseWriter, r *http.Request) {
+    if r.Header.Get("Connection") != "Upgrade" ||
+        r.Header.Get("Upgrade") != "websocket" {
+        http.Error(w, "Not a websocket handshake", http.StatusBadRequest)
+        return
+    }
+    key := r.Header.Get("Sec-WebSocket-Key")
+    accept := computeAcceptKey(key)
+
+    hj, ok := w.(http.Hijacker)
+    if !ok {
+        http.Error(w, "Hijacking not supported",
+            http.StatusInternalServerError)
+        return
+    }
+    conn, buf, err := hj.Hijack()
+    if err != nil {
+        return
+    }
+    defer conn.Close()
+
+    fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\n")
+    fmt.Fprintf(conn, "Upgrade: websocket\r\n")
+    fmt.Fprintf(conn, "Connection: Upgrade\r\n")
+    fmt.Fprintf(conn, "Sec-WebSocket-Accept: %s\r\n\r\n", accept)
+
+    // Echo loop: read one frame, send it back. Only handles small,
+    // unfragmented text frames — see the full file for the 126-byte
+    // extended-length case and closing-frame handling.
+    for {
+        head := make([]byte, 2)
+        if _, err := io.ReadFull(buf, head); err != nil {
+            break
+        }
+        fin := head[0]&0x80 != 0
+        opcode := head[0] & 0x0F
+        masked := head[1]&0x80 != 0
+        payloadLen := int(head[1] & 0x7F)
+
+        var maskKey [4]byte
+        if masked {
+            io.ReadFull(buf, maskKey[:])
+        }
+        payload := make([]byte, payloadLen)
+        io.ReadFull(buf, payload)
+        if masked {
+            for i := 0; i < payloadLen; i++ {
+                payload[i] ^= maskKey[i%4]
+            }
+        }
+        if opcode == 0x8 { // close frame
+            break
+        }
+        if opcode == 0x1 && fin { // text frame: echo it back
+            conn.Write([]byte{0x81, byte(len(payload))})
+            conn.Write(payload)
+        }
+    }
+}
+
+func main() {
+    http.HandleFunc("/ws", wsHandler)
+    fmt.Println("Native WebSocket echo server at ws://localhost:8082/ws")
+    http.ListenAndServe(":8082", nil)
+}
+```
+
+Arquivo completo: [`main.go`](../../exercises/part2/12-websocket-native-server/main.go).
+
+**Como usar:**
+- Execute o servidor: `go run exercises/part2/12-websocket-native-server/main.go`
+- Conecte-se com o cliente Go nativo fornecido ou uma ferramenta como `wscat` (apenas frames de texto simples).
+
+---
+
+## Go na prática: cliente WebSocket nativo
+
+Este cliente se conecta ao servidor nativo, realiza o handshake e permite que você digite mensagens para enviar e receber os echos.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: Connect and handshake
+    loop Each message
+        Client->>Server: Send text frame
+        Server-->>Client: Echo text frame
+    end
+```
+
+```go
+func main() {
+    conn, err := net.Dial("tcp", "localhost:8082")
+    if err != nil {
+        panic(err)
+    }
+    defer conn.Close()
+
+    keyBytes := make([]byte, 16)
+    rand.Read(keyBytes)
+    key := base64.StdEncoding.EncodeToString(keyBytes)
+
+    req := "GET /ws HTTP/1.1\r\n" +
+        "Host: localhost:8082\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + key + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    conn.Write([]byte(req))
+
+    resp, _ := bufio.NewReader(conn).ReadString('\n')
+    if !strings.Contains(resp, "101") {
+        fmt.Println("Handshake failed:", resp)
+        return
+    }
+    for { // skip remaining response headers
+        line, _ := bufio.NewReader(conn).ReadString('\n')
+        if line == "\r\n" {
+            break
+        }
+    }
+
+    fmt.Println("Connected! Type messages to send, Ctrl+C to quit.")
+    for {
+        fmt.Print("> ")
+        var msg string
+        fmt.Scanln(&msg)
+        if msg == "" {
+            continue
+        }
+        frame := []byte{0x81, byte(len(msg))} // FIN=1, opcode=1 (text)
+        frame = append(frame, []byte(msg)...)
+        conn.Write(frame)
+
+        head := make([]byte, 2)
+        io.ReadFull(conn, head)
+        payloadLen := int(head[1] & 0x7F)
+        payload := make([]byte, payloadLen)
+        io.ReadFull(conn, payload)
+        fmt.Println("Echo:", string(payload))
+    }
+}
+```
+
+Arquivo completo: [`main.go`](../../exercises/part2/12-websocket-native-client/main.go).
+
+**Como usar:**
+- Execute o cliente: `go run exercises/part2/12-websocket-native-client/main.go`
+- Digite mensagens no terminal e veja as respostas devolvidas.
+
+---
+
+## Go na prática: servidor Hello WebSocket nativo (cumprimenta com o IP do cliente)
+
+Este exemplo avançado mostra como implementar um servidor WebSocket nativo (sem pacotes de terceiros) que cumprimenta cada cliente com uma mensagem incluindo o endereço IP dele.
+
+### Como funciona (passo a passo):
+1. O cliente se conecta a `/ws` e pede um upgrade para WebSocket.
+2. O servidor realiza o handshake WebSocket (RFC 6455).
+3. O servidor extrai o endereço IP do cliente da conexão.
+4. O servidor envia um frame de texto WebSocket: `Hello! Your IP is ...`.
+5. A conexão pode ser fechada ou mantida aberta para comunicação posterior.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: HTTP GET /ws (Upgrade: websocket)
+    Server-->>Client: 101 Switching Protocols
+    Server-->>Client: WebSocket text frame (Hello! Your IP is ...)
+    Note over Client,Server: Connection can stay open for more messages
+```
+
+```go
+func handleWS(w http.ResponseWriter, r *http.Request) {
+    key := r.Header.Get("Sec-WebSocket-Key")
+    accept := computeAcceptKey(key) // same helper as the native echo server
+
+    w.Header().Set("Upgrade", "websocket")
+    w.Header().Set("Connection", "Upgrade")
+    w.Header().Set("Sec-WebSocket-Accept", accept)
+    w.WriteHeader(http.StatusSwitchingProtocols)
+
+    hj, ok := w.(http.Hijacker)
+    if !ok {
+        http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+        return
+    }
+    conn, buf, err := hj.Hijack()
+    if err != nil {
+        return
+    }
+    defer conn.Close()
+
+    ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+    sendTextFrame(buf, fmt.Sprintf("Hello! Your IP is %s", ip))
+    buf.Flush()
+}
+
+// sendTextFrame writes a single WebSocket text frame with the given message.
+func sendTextFrame(w io.Writer, msg string) {
+    payload := []byte(msg)
+    frame := []byte{0x81} // FIN=1, opcode=1 (text)
+    if len(payload) < 126 {
+        frame = append(frame, byte(len(payload)))
+    } else if len(payload) < 65536 {
+        frame = append(frame, 126, byte(len(payload)>>8), byte(len(payload)))
+    } else {
+        return // not handling >64K payloads for simplicity
+    }
+    frame = append(frame, payload...)
+    w.Write(frame)
+}
+```
+
+Arquivo completo: [`main.go`](../../exercises/part2/12-websocket-hello-server/main.go).
+
+**Como usar:**
+- Execute o servidor: `go run exercises/part2/12-websocket-hello-server/main.go`
+- Conecte-se com um cliente WebSocket (por exemplo, JS no navegador, `wscat`, ou seu próprio cliente Go) em `ws://localhost:8080/ws`.
+- Você receberá uma mensagem de saudação com o seu endereço IP.
+
+**Entendendo:**
+- O servidor trata manualmente o handshake e a codificação de frames.
+- A saudação é enviada como um frame de texto WebSocket imediatamente após o handshake.
+- Este é um exemplo mínimo e educacional — código de produção deve usar uma biblioteca robusta.
+
+---
+
+## Go na prática: servidor Hello WebSocket (Gorilla, cumprimenta com o IP do cliente)
+
+Este exemplo usa o pacote gorilla/websocket para cumprimentar cada cliente com o endereço IP dele assim que se conecta.
+
+### Como funciona (passo a passo):
+1. O cliente se conecta a `/ws` via HTTP e pede um upgrade para WebSocket.
+2. O servidor faz o upgrade da conexão usando o Upgrader do Gorilla.
+3. O servidor extrai o endereço IP do cliente da requisição HTTP.
+4. O servidor envia uma mensagem de saudação: `Hello! Your IP is ...` como um frame de texto WebSocket.
+5. O servidor entra em um loop de echo: qualquer mensagem enviada pelo cliente é devolvida.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: HTTP GET /ws (Upgrade: websocket)
+    Server-->>Client: 101 Switching Protocols
+    Server-->>Client: WebSocket text frame (Hello! Your IP is ...)
+    loop Each message
+        Client->>Server: WebSocket text frame
+        Server-->>Client: Echo text frame
+    end
+```
+
+```go
+func helloHandler(w http.ResponseWriter, r *http.Request) {
+    conn, err := upgrader.Upgrade(w, r, nil)
+    if err != nil {
+        http.Error(w, "Could not open websocket connection",
+            http.StatusBadRequest)
+        return
+    }
+    defer conn.Close()
+
+    clientIP := r.RemoteAddr
+    greeting := fmt.Sprintf("Hello! Your IP is %s", clientIP)
+    err = conn.WriteMessage(websocket.TextMessage, []byte(greeting))
+    if err != nil {
+        fmt.Println("Write error:", err)
+        return
+    }
+
+    for { // keep the connection open and echo whatever arrives
+        _, msg, err := conn.ReadMessage()
+        if err != nil {
+            fmt.Println("Read error:", err)
+            break
+        }
+        if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+            fmt.Println("Write error:", err)
+            break
+        }
+    }
+}
+```
+
+Arquivo completo: [`main.go`](../../exercises/part2/12-websocket-hello-server-gorilla/main.go).
+
+**Como usar:**
+- Execute o servidor: `go run exercises/part2/12-websocket-hello-server-gorilla/main.go`
+- Conecte-se com um cliente WebSocket (JS no navegador, `wscat`, ou seu próprio cliente Go) em `ws://localhost:8080/ws`.
+- Você receberá uma mensagem de saudação com o seu endereço IP, e qualquer mensagem que enviar será devolvida.
+
+**Entendendo:**
+- O servidor usa o Upgrader do Gorilla para tratar o handshake e o protocolo WebSocket.
+- A saudação é enviada imediatamente após o estabelecimento da conexão.
+- O loop de echo permite comunicação posterior.
+- O código está totalmente comentado para maior clareza.
+
+---
+
+## Entendendo o código (exemplo nativo)
+
+### Servidor (nativo)
+- Trata manualmente o handshake de upgrade do HTTP (veja `wsHandler`).
+- Lê e escreve frames WebSocket de acordo com a RFC 6455.
+- Devolve qualquer mensagem de texto recebida.
+- Trata apenas frames de texto simples (sem binário, sem fragmentação, sem extensões).
+
+### Cliente (nativo)
+- Conecta via TCP, envia o handshake WebSocket e interpreta a resposta.
+- Envia frames de texto no formato correto.
+- Lê e decodifica frames devolvidos pelo servidor.
+
+**Todo o código está totalmente comentado nos arquivos de exemplo.**
+
+---
+
+## Nuances de produção: concorrência e saúde da conexão
+
+Os exemplos acima mantêm uma goroutine por conexão fazendo um loop simples de ler e depois escrever, o que é seguro. Servidores reais normalmente também precisam de um escritor em segundo plano (pings periódicos, broadcasts disparados a partir de outra goroutine), e é aí que dois bugs clássicos aparecem.
+
+<Warning title="Escritas concorrentes vão corromper sua conexão">Um `*websocket.Conn` (assim como um `net.Conn` cru) **não** é seguro para escritas concorrentes. Se duas goroutines chamarem `WriteMessage` na mesma conexão ao mesmo tempo, os frames podem se intercalar e corromper o stream — a própria documentação do gorilla diz isso explicitamente. A correção é serializar todas as escritas, seja atrás de um `sync.Mutex` ou, melhor ainda, através de uma única goroutine dedicada de escrita que lê de um channel de saída. Qualquer outra goroutine que queira enviar uma mensagem apenas a coloca nesse channel em vez de mexer na conexão diretamente. Leituras funcionam bem na própria goroutine — a restrição é só nas escritas, então uma goroutine de leitura mais uma de escrita por conexão é o formato padrão e seguro.</Warning>
+
+```go
+// A safe pattern: one writer goroutine per connection, fed by a
+// buffered channel. Every other goroutine sends here instead of
+// calling conn.WriteMessage directly.
+send := make(chan []byte, 16)
+
+go func() {
+    ticker := time.NewTicker(30 * time.Second)
+    defer ticker.Stop()
+    for {
+        select {
+        case msg, ok := <-send:
+            if !ok {
+                return
+            }
+            conn.WriteMessage(websocket.TextMessage, msg)
+        case <-ticker.C:
+            conn.WriteMessage(websocket.PingMessage, nil)
+        }
+    }
+}()
+```
+
+<DeepDive title="Mantendo conexões saudáveis: ping/pong e limites de tamanho de mensagem">Só o TCP não vai te avisar quando o outro lado desapareceu sem fechar a conexão de forma limpa — um laptop que hiberna, um celular que perde sinal ou um dispositivo NAT que descarta silenciosamente um mapeamento ocioso parecem "conectados" do lado do servidor. Frames de controle do WebSocket resolvem isso: envie um `PingMessage` em um `time.Ticker`, deixe a biblioteca do cliente responder automaticamente com um `PongMessage` e reinicie `conn.SetReadDeadline` em um `SetPongHandler`. Se nenhum pong chegar antes do deadline, trate a conexão como morta e feche-a — caso contrário, um servidor de broadcast de longa duração vai lentamente se enchendo de clientes zumbis. Enquanto você está endurecendo um handler, chame também `conn.SetReadLimit(maxBytes)` logo após o upgrade; sem isso, um único cliente mal comportado pode enviar uma quantidade ilimitada de dados em um único frame e esgotar a memória do servidor.</DeepDive>
+
+<Axiom>Uma conexão WebSocket é um socket TCP vestindo um protocolo de framing — todas as regras de concorrência e esgotamento de recursos que você já conhece para `net.Conn` continuam valendo.</Axiom>
+
+---
+
+## Arquivos dos exercícios práticos
+- [Exemplo de servidor de echo WebSocket (Gorilla)](../../exercises/part2/12-websocket-echo-server/main.go)
+- [Exemplo de cliente WebSocket (Gorilla)](../../exercises/part2/12-websocket-client/main.go)
+- [Exemplo de servidor de echo WebSocket nativo](../../exercises/part2/12-websocket-native-server/main.go)
+- [Exemplo de cliente WebSocket nativo](../../exercises/part2/12-websocket-native-client/main.go)
+- [Exemplo de servidor Hello WebSocket nativo](../../exercises/part2/12-websocket-hello-server/main.go)
+- [Exemplo de servidor Hello WebSocket (Gorilla)](../../exercises/part2/12-websocket-hello-server-gorilla/main.go)
+
+---
+
+## Perguntas frequentes
+
+**Os WebSockets substituem o HTTP ou rodam ao lado dele?**
+Ao lado dele, e só no começo. Uma conexão WebSocket nasce como uma requisição HTTP GET comum carregando um header `Upgrade: websocket`; o servidor responde `101 Switching Protocols`, e a partir daí a conexão fala o protocolo de framing da RFC 6455 em vez de HTTP. É por isso que os WebSockets passam tranquilamente pela maioria dos firewalls e proxies — eles normalmente continuam usando as portas 80/443, só deixam de parecer HTTP no momento em que o handshake termina.
+
+**Minha conexão funciona bem com uma goroutine, mas quebra quando adiciono um ticker para pings — por quê?**
+Você quase certamente tem duas goroutines chamando `WriteMessage` no mesmo `*websocket.Conn` ao mesmo tempo, o que a própria documentação do gorilla avisa que é inseguro — os frames podem se intercalar e corromper o stream. A correção mostrada na seção "Nuances de produção" deste capítulo é nunca deixar mais de uma goroutine escrever diretamente: encaminhe toda mensagem de saída, incluindo os pings, por uma única goroutine de escrita alimentada por um channel. Leituras não têm essa restrição, então o par goroutine de leitura mais goroutine de escrita por conexão é o formato seguro padrão.
+
+**Quando devo escrever o handshake nativo eu mesmo em vez de simplesmente usar gorilla/websocket?**
+Quase nunca para trabalho de produção — os exemplos nativos deste capítulo existem puramente para você ver o que o `gorilla/websocket` está fazendo por baixo dos panos (o handshake da RFC 6455, a codificação de frames, o masking). Para qualquer coisa real, prefira `gorilla/websocket` pela maturidade e ergonomia, ou `nhooyr.io/websocket`/`gobwas/ws` se você especificamente precisa de uma API ciente de contexto ou quer extrair mais desempenho. Tratar frames binários, fragmentação e extensões corretamente à mão é muito detalhe de protocolo para acertar e reverificar a cada mudança.
+
+**Como detecto um cliente que se desconectou sem um fechamento limpo, como um celular que perdeu o sinal?**
+É exatamente para isso que existem os frames de controle ping/pong, já que o TCP puro não te avisa que o outro lado desapareceu. Envie um `PingMessage` em um `time.Ticker`, deixe o cliente responder com um `PongMessage` tratado pelo `SetPongHandler` e reinicie `conn.SetReadDeadline` a cada pong que chegar — se o deadline passar sem nenhum pong, trate a conexão como morta e feche-a, ou um servidor de broadcast de longa duração vai lentamente se enchendo de clientes zumbis.
+
+**Devo me preocupar com WebSockets versus algo como MQTT para o meu caso de uso?**
+Depende se você precisa de garantias de entrega. Os WebSockets te dão um tubo bidirecional rápido e de baixa latência, mas não oferecem retry, acknowledgment ou entrega at-least-once embutidos — se uma mensagem precisa sobreviver a uma conexão perdida, você constrói essa lógica você mesmo. Se o seu caso de uso já precisa desse tipo de entrega garantida (comum em IoT e sistemas pub/sub), um protocolo como MQTT ou AMQP feito exatamente para isso costuma ser uma escolha melhor do que reinventar essa lógica em cima de frames WebSocket crus.
+
+## Principais aprendizados
+- Os WebSockets permitem comunicação bidirecional em tempo real sobre uma única conexão.
+- Use o pacote `gorilla/websocket` para um suporte robusto de WebSocket em Go.
+- Para aprendizado, você pode implementar o protocolo nativamente usando apenas a biblioteca padrão.
+- Sempre trate erros e feche conexões corretamente.
+- Teste com as ferramentas de desenvolvimento do navegador, `wscat` ou seu próprio cliente Go.

@@ -1,0 +1,128 @@
+---
+id: "[4.8.0]"
+title: "APIs de rede em nuvem e automação com Go"
+---
+
+# APIs de rede em nuvem e automação com Go
+
+> "Houve um tempo em que conseguir um novo segmento de rede significava preencher um formulário de pedido, visitar um rack, alguém passando cabo fisicamente e uma espera medida em semanas. A rede em nuvem transformou isso em uma máquina de venda automática: descreva o que você quer em uma requisição e, segundos depois, uma rede virtual, uma sub-rede ou uma regra de firewall existe, construída inteiramente de software rodando no hardware de outra pessoa. Os switches e roteadores ainda existem -- você simplesmente não os toca mais diretamente."
+
+Todo provedor de nuvem expõe suas primitivas de rede -- redes virtuais, sub-redes, grupos de segurança, balanceadores de carga, registros DNS -- primeiro por meio de uma API, com o console web como uma camada fina construída em cima dessa mesma API. Isso importa para este livro porque significa que tudo o que você já sabe sobre chamar APIs HTTP a partir do Go, e tudo o que você sabe sobre projetar suas próprias ferramentas de rede, se aplica diretamente a *gerenciar* redes em nuvem, não apenas a construir serviços que rodam dentro delas. É também por isso que boa parte das ferramentas nesse espaço -- Terraform, Kubernetes, Docker -- é ela mesma escrita em Go: os SDKs oficiais tornam isso uma combinação natural.
+
+## As primitivas, entre provedores
+
+O vocabulário varia um pouco de fornecedor para fornecedor, mas as formas subjacentes são consistentes:
+
+- **Rede virtual** (AWS VPC, GCP VPC, Azure VNet): uma rede isolada e definida por software da qual você recorta sub-redes.
+- **Sub-rede**: uma faixa de IP dentro de uma rede virtual, geralmente vinculada a uma zona de disponibilidade específica.
+- **Grupo de segurança / regra de firewall**: uma lista de permissões com estado ou sem estado que controla qual tráfego pode chegar a um recurso -- o equivalente na nuvem dos conceitos de firewall de capítulos anteriores deste livro, expressos como objetos de API em vez de regras de `iptables`.
+- **Balanceador de carga**: distribui tráfego por um pool de instâncias de backend, provisionado como um serviço gerenciado em vez de uma caixa que você configura à mão.
+- **DNS**: zonas e registros gerenciados, expostos como API para que a automação de infraestrutura possa atualizá-los no momento em que o endereço de um recurso muda.
+
+## Por que automatizar em vez de clicar
+
+Uma única regra de grupo de segurança criada à mão no console não é problema. Cem ambientes, cada um precisando da mesma política de rede de base, de forma consistente e reproduzível após um evento de recuperação de desastre, não é algo que você quer fazer à mão -- essa é a premissa inteira da infraestrutura como código. Escrever essa automação diretamente em Go (em vez de apenas via Terraform) faz sentido quando você precisa de lógica que o modelo declarativo do Terraform não expressa confortavelmente: comportamento condicional baseado no estado em tempo de execução, integração em um serviço Go maior ou uma ferramenta interna personalizada com seu próprio fluxo de trabalho.
+
+## Implementação em Go: AWS
+
+O módulo oficial `aws-sdk-go-v2` estrutura cada serviço como seu próprio pacote. Carregando credenciais e configuração, depois criando um grupo de segurança e autorizando uma regra de entrada:
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+)
+
+func main() {
+	ctx := context.Background()
+
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	client := ec2.NewFromConfig(cfg)
+
+	sg, err := client.CreateSecurityGroup(ctx, &ec2.CreateSecurityGroupInput{
+		GroupName:   aws.String("app-servers"),
+		Description: aws.String("Allow HTTPS from the internet"),
+		VpcId:       aws.String("vpc-0123456789abcdef0"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ingressInput := &ec2.AuthorizeSecurityGroupIngressInput{
+		GroupId: sg.GroupId,
+		IpPermissions: []types.IpPermission{
+			{
+				IpProtocol: aws.String("tcp"),
+				FromPort:   aws.Int32(443),
+				ToPort:     aws.Int32(443),
+				IpRanges: []types.IpRange{
+					{CidrIp: aws.String("0.0.0.0/0")},
+				},
+			},
+		},
+	}
+	_, err = client.AuthorizeSecurityGroupIngress(ctx, ingressInput)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	log.Println("security group ready:", *sg.GroupId)
+}
+```
+
+`config.LoadDefaultConfig` segue a mesma cadeia de resolução de credenciais que a AWS CLI usa -- variáveis de ambiente, arquivos de configuração compartilhados ou uma role de instância/tarefa -- então o mesmo código roda sem alterações localmente e dentro de uma carga de trabalho implantada, que é exatamente a propriedade que você quer de uma automação que pode rodar de um laptop hoje e de um pipeline de CI amanhã.
+
+## A mesma forma, provedores diferentes
+
+O `cloud.google.com/go/compute/apiv1` do Google Cloud e o `github.com/Azure/azure-sdk-for-go` do Azure seguem o mesmo padrão geral: carregue credenciais pelo mecanismo padrão do provedor, construa um cliente tipado para o serviço específico e chame métodos fortemente tipados que espelham a API REST do provedor um para um. A superfície da API difere na nomenclatura, mas a forma -- chamadas com contexto, structs tipadas de requisição/resposta, resolução de credenciais gerenciada pelo provedor -- se repete nos três, então a fluência em um se transfere facilmente para os outros.
+
+<DeepDive title="Idempotência importa mais aqui do que na maioria do código Go">Scripts de automação são repetidos -- por você, por um sistema de CI, por um engenheiro de plantão reexecutando um deploy que falhou. Uma chamada ingênua a `CreateSecurityGroup` executada duas vezes cria dois grupos de segurança, ou falha na segunda vez com um conflito que quem chamou precisa saber interpretar. Automação de produção verifica primeiro se os recursos já existem (ou usa tokens de idempotência específicos do provedor quando oferecidos) para que reexecutar um script seja seguro, não apenas geralmente seguro.</DeepDive>
+
+## Onde o Terraform se encaixa, e onde o Go ainda vence
+
+Para infraestrutura estática e declarativa -- "esta VPC, estas sub-redes, este balanceador de carga, sempre" -- o Terraform (ou um equivalente nativo da nuvem como o AWS CloudFormation) costuma ser a ferramenta melhor: ele acompanha o estado, calcula diffs e tem um ecossistema maduro de provedores. Recorra a chamadas diretas ao SDK do Go quando a lógica for dinâmica -- um serviço que provisiona a rede isolada de um novo tenant no cadastro, um controller reconciliando regras de firewall da nuvem contra uma fonte interna da verdade para políticas, ou uma ferramenta de CLI fazendo algo que o HCL do Terraform não expressa de forma limpa. Muitas equipes de plataforma reais usam os dois: Terraform para a linha de base, serviços Go chamando os mesmos SDKs para tudo que precisa reagir a eventos em tempo de execução.
+
+<Warning title="Privilégio mínimo também se aplica às credenciais da sua automação">Um programa Go com `AdministratorAccess` chamando `CreateSecurityGroup` está a um bug de distância de um raio de impacto muito maior do que o pretendido. Restrinja a role do IAM ou a conta de serviço com que sua automação roda exatamente às ações de que ela precisa -- isso importa mais, não menos, quando o código (em vez de um humano clicando no console) é o que faz mudanças com permissões reais.</Warning>
+
+## Lidando com limites de taxa e falhas transitórias
+
+Toda API de nuvem relevante impõe limites de taxa de requisições, e automação que roda em loop (reconciliando estado a cada poucos minutos, ou distribuindo chamadas por muitas contas) vai eventualmente esbarrar neles. Os SDKs oficiais embutem lógica de retentativa com backoff exponencial em seus clientes HTTP padrão, mas ainda é seu trabalho tornar as chamadas idempotentes o suficiente para que uma requisição repetida após um timeout não crie um recurso duplicado. Ler o estado atual antes de escrever, e tratar "já existe" como sucesso em vez de falha, transforma um script frágil de execução única em automação que você pode reexecutar com segurança.
+
+## Uma nota sobre código multicloud
+
+É tentador construir uma camada de abstração sobre AWS, GCP e Azure para que o resto da sua base de código chame uma única função genérica `CreateNetwork`. Na prática, as primitivas subjacentes divergem o suficiente -- grupos de segurança da AWS são com estado por padrão, grupos de segurança de rede do Azure não têm comportamento idêntico, regras de firewall do GCP se aplicam no nível da VPC em vez de por instância -- que uma abstração fina ou vaza essas diferenças de volta de qualquer jeito, ou esconde uma diferença real de comportamento que importa durante um incidente. A maioria das ferramentas Go de produção nesse espaço chama o SDK de cada provedor diretamente, atrás de uma interface estreita e específica para o caso de uso, em vez de uma interface genérica ampla.
+
+## Perguntas frequentes
+
+**Por que o exemplo da AWS chama `config.LoadDefaultConfig` em vez de fixar uma access key no código?**
+Porque `LoadDefaultConfig` percorre a mesma cadeia de resolução de credenciais que a própria AWS CLI usa -- variáveis de ambiente, arquivos de configuração compartilhados e depois uma role de instância ou tarefa -- o que significa que o mesmo binário Go roda sem alterações no seu laptop hoje e dentro de um pipeline de CI ou de uma instância EC2 amanhã. Credenciais fixas no código funcionariam localmente, mas quebrariam silenciosamente, ou pior, vazariam um segredo, no momento em que esse código se movesse para qualquer outro lugar.
+
+**Minha lógica de retentativa continua criando um segundo grupo de segurança toda vez que uma chamada dá timeout -- o que estou deixando passar?**
+Você está esbarrando no problema de idempotência que o DeepDive deste capítulo aponta diretamente: automação é repetida pelo CI, por um engenheiro de plantão, por você, e uma chamada ingênua a `CreateSecurityGroup` executada duas vezes simplesmente cria dois grupos. Verifique se o recurso já existe antes de criá-lo, ou use os tokens de idempotência do provedor quando eles forem oferecidos, para que uma reexecução seja segura em vez de apenas geralmente segura.
+
+**Devo escrever minha própria camada de abstração para que a mesma função Go funcione na AWS, no GCP e no Azure?**
+Resista a essa vontade a menos que você tenha um caso de uso muito estreito e bem compreendido. Como explica a seção "Uma nota sobre código multicloud", o fato de os grupos de segurança da AWS terem estado enquanto as regras de firewall do GCP se aplicam no nível da VPC é o tipo de divergência de comportamento que uma camada fina ou vaza direto de volta, ou esconde perigosamente durante um incidente -- a maioria das ferramentas de produção chama cada SDK diretamente, atrás de uma interface específica para o caso de uso.
+
+**Por que o capítulo alerta sobre permissões do IAM se o próprio código não mexe em segurança?**
+Porque as credenciais com que sua automação roda são tanto parte do raio de impacto dela quanto o código -- um script com `AdministratorAccess` que tem um bug pode causar dano de nível de administrador, enquanto o mesmo bug em uma role de escopo estreito fica contido. Privilégio mínimo não é uma etapa de endurecimento opcional adicionada depois; é parte de projetar a automação corretamente desde o início.
+
+**Quando faz sentido de verdade recorrer ao SDK do Go em vez de simplesmente escrever Terraform?**
+Quando a lógica realmente precisa ser dinâmica em vez de declarativa -- provisionar uma rede isolada no momento em que um novo tenant se cadastra, um controller reconciliando regras de firewall ativas da nuvem contra uma fonte interna da verdade para políticas, ou qualquer coisa condicional ao estado em tempo de execução que o HCL do Terraform não expressa de forma limpa. Para infraestrutura estática e "sempre a mesma", o rastreamento de estado e o cálculo de diffs do Terraform ainda vencem; muitas equipes reais rodam os dois lado a lado.
+
+## Principais aprendizados
+
+- Provedores de nuvem expõem suas primitivas de rede -- redes virtuais, sub-redes, grupos de segurança, balanceadores de carga, DNS -- primeiro como APIs, com o console construído em cima da mesma API.
+- `aws-sdk-go-v2`, o `compute/apiv1` do GCP e o SDK do Azure seguem todos a mesma forma: resolução padrão de credenciais, clientes tipados, chamadas com contexto.
+- Automação é repetida, então idempotência importa mais aqui do que na maioria do código Go -- verifique se os recursos já existem ou use tokens de idempotência do provedor.
+- Recorra a chamadas diretas ao SDK quando a lógica precisa ser dinâmica; recorra ao Terraform quando a infraestrutura é estática e declarativa -- muitas equipes usam os dois.
+- Restrinja as credenciais da sua automação ao privilégio mínimo; um bug em um script com permissões demais tem um raio de impacto muito maior do que o mesmo bug com escopo estreito.

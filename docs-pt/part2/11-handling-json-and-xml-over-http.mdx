@@ -1,0 +1,442 @@
+---
+id: "[3.11.0]"
+title: "Manipulando JSON e XML sobre HTTP: Conceitos e Implementação em Go"
+---
+
+# Manipulando JSON e XML sobre HTTP: Conceitos e Implementação em Go
+
+> "Imagine que você está enviando um pacote (dados) pelo correio (HTTP). JSON e XML são como os formulários que você preenche para descrever o que está dentro: estruturados, padronizados e compreendidos por todos."
+
+---
+
+## Por que usar JSON e XML em HTTP?
+- **Intercâmbio de dados:** JSON e XML são os formatos mais comuns para trocar dados entre clientes e servidores.
+- **Legível por humanos:** ambos os formatos são baseados em texto e fáceis de depurar.
+- **Amplamente suportado:** toda linguagem de programação relevante consegue ler e escrever JSON e XML.
+- **Analogia:** é como usar um formulário de alfândega: todo mundo sabe ler, não importa de onde ele venha.
+
+<DeepDive title="Quando você realmente escolheria XML hoje?">A maioria das novas APIs HTTP usa JSON por padrão: ele é menor no fio, mapeia limpo para objetos JavaScript, e o `encoding/json` do Go é rápido e ergonômico. XML, no entanto, continua aparecendo o tempo todo nas bordas de um sistema: serviços SOAP, muitas integrações bancárias e governamentais, formatos de configuração e dados orientados a documentos (pense em feeds RSS ou qualquer coisa com texto e marcação misturados) dependem da estrutura mais rica do XML: atributos versus elementos, namespaces e schemas (XSD) para validação estrita. Se você estiver integrando com um sistema corporativo mais antigo, não se surpreenda se XML for a única opção na mesa.</DeepDive>
+
+<Axiom>O Content-Type diz ao leitor como interpretar o que você enviou; erre isso e todo decodificador adiante falha em silêncio ou ruidosamente.</Axiom>
+
+---
+
+## JSON vs XML: comparação rápida
+| Recurso | JSON | XML |
+|----------------|---------------------|---------------------|
+| Sintaxe | { "key": "value" } | <key>value</key> |
+| Legibilidade | Muito alta | Média |
+| Verbosidade | Baixa | Alta |
+| Tipos de dados | Nativos (números, etc.) | Tudo como texto |
+| Suporte em Go | encoding/json | encoding/xml |
+
+---
+
+## Go na prática: servindo e consumindo JSON (com dados aninhados)
+
+Vamos construir um servidor que retorna uma lista de usuários (com campos aninhados) como JSON, e um cliente que busca e envia usuários.
+
+### Exemplo de servidor: servir e aceitar JSON
+
+O par de handlers abaixo serve o slice `users` em memória como JSON e aceita novos
+usuários enviados para a mesma rota, protegendo o slice com um `sync.Mutex`, já que os dois
+handlers podem rodar ao mesmo tempo em goroutines diferentes:
+
+```go
+type User struct {
+    ID    int    `json:"id"`
+    Name  string `json:"name"`
+    Email string `json:"email"`
+}
+
+var (
+    users = []User{
+        {ID: 1, Name: "Alice", Email: "alice@example.com"},
+        {ID: 2, Name: "Bob", Email: "bob@example.com"},
+    }
+    mu sync.Mutex
+)
+
+func getUsers(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "application/json")
+    mu.Lock()
+    defer mu.Unlock()
+    json.NewEncoder(w).Encode(users)
+}
+
+func addUser(w http.ResponseWriter, r *http.Request) {
+    var u User
+    body, err := io.ReadAll(r.Body)
+    if err != nil {
+        http.Error(w, "Invalid body", http.StatusBadRequest)
+        return
+    }
+    if err := json.Unmarshal(body, &u); err != nil {
+        http.Error(w, "Invalid JSON", http.StatusBadRequest)
+        return
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    u.ID = len(users) + 1
+    users = append(users, u)
+    w.WriteHeader(http.StatusCreated)
+    json.NewEncoder(w).Encode(u)
+}
+```
+
+O arquivo completo (imports, o `main` com roteamento por método de `/users`) está em
+[`json_server.go`](../../exercises/part2/11-json-xml-examples/json_server/main.go).
+
+### Exemplo de cliente: buscar e enviar JSON
+
+O cliente correspondente busca a lista com `http.Get`, decodifica direto do
+corpo da resposta, e depois codifica e envia um novo `User`:
+
+```go
+func main() {
+    resp, err := http.Get("http://localhost:8080/users")
+    if err != nil {
+        panic(err)
+    }
+    defer resp.Body.Close()
+    var users []User
+    if err := json.NewDecoder(resp.Body).Decode(&users); err != nil {
+        panic(err)
+    }
+    for _, u := range users {
+        fmt.Printf("- ID: %d, Name: %s, Email: %s\n", u.ID, u.Name, u.Email)
+    }
+
+    newUser := User{Name: "Charlie", Email: "charlie@example.com"}
+    data, _ := json.Marshal(newUser)
+    resp2, err := http.Post(
+        "http://localhost:8080/users", "application/json",
+        bytes.NewBuffer(data),
+    )
+    if err != nil {
+        panic(err)
+    }
+    defer resp2.Body.Close()
+    var created User
+    body, _ := io.ReadAll(resp2.Body)
+    json.Unmarshal(body, &created)
+    fmt.Println("Created user:", created)
+}
+```
+
+Arquivo completo: [`json_client.go`](../../exercises/part2/11-json-xml-examples/json_client/main.go).
+
+**Detalhes importantes:**
+- Use `json.NewEncoder(w).Encode(data)` para enviar JSON de um handler.
+- Use `json.NewDecoder(r.Body).Decode(&target)` para interpretar JSON de uma requisição.
+- Para campos aninhados/filhos, use slices ou structs do Go (veja a struct `User` para exemplos).
+- Sempre defina o header `Content-Type: application/json`.
+
+**Testando:**
+- Use `curl` para testar GET: `curl http://localhost:8080/users`
+- Use `curl` para testar POST: `curl -X POST -H "Content-Type: application/json" -d '{"name":"Test","email":"test@example.com"}' http://localhost:8080/users`
+
+### Um olhar mais de perto: Marshal/Unmarshal, struct tags e campos exportados
+
+Antes de decodificar um corpo HTTP de verdade, ajuda ver os blocos de construção
+crus que `encoding/json` oferece: `Marshal`/`Unmarshal` trabalham inteiramente
+em memória sobre `[]byte`, enquanto `Encoder`/`Decoder` fazem streaming de e para qualquer
+`io.Writer`/`io.Reader` (como `w` e `r.Body` em um handler).
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type User struct {
+	ID       int    `json:"id"`
+	Name     string `json:"name"`
+	Email    string `json:"email,omitempty"`
+	password string // unexported: encoding/json can't see it at all
+}
+
+func main() {
+	u := User{ID: 1, Name: "Ada", password: "secret"}
+
+	data, err := json.Marshal(u)
+	if err != nil {
+		fmt.Println("marshal error:", err)
+		return
+	}
+	fmt.Println(string(data)) // Email omitted, password never appears
+
+	var decoded User
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		fmt.Println("unmarshal error:", err)
+		return
+	}
+	fmt.Printf("%+v\n", decoded)
+}
+```
+
+<Warning title="Campos não exportados são pulados em silêncio">`encoding/json` (e `encoding/xml`) só consegue enxergar campos **exportados** de structs — aqueles que começam com letra maiúscula — porque a reflexão não consegue ler campos não exportados de outro pacote, e os encoders também não abrem exceção para "mesmo pacote". Um campo `password` em minúsculas como o acima simplesmente nunca aparece no JSON, sem erro e sem aviso. Isso é uma fonte comum de bugs do tipo "por que meu campo sumiu?!"; a correção é sempre exportar o campo e, se ele realmente precisar ficar escondido dos clientes, marcá-lo com `json:"-"` em vez de deixá-lo não exportado.</Warning>
+
+<Warning title="Sempre verifique o erro de Decode/Unmarshal">Um corpo JSON malformado ou com tipo incompatível não derruba seu programa — `json.Unmarshal` e `Decoder.Decode` apenas retornam um `error` e deixam o destino no valor zero (ou parcialmente preenchido). Pular a verificação de erro é um dos erros de iniciante em Go mais comuns: seu handler parece ter funcionado, mas processou dados vazios em silêncio. Sempre faça o desvio em `err != nil` e responda com `http.StatusBadRequest` antes de usar o valor decodificado.</Warning>
+
+### Decodificação em streaming: por que json.NewDecoder(r.Body) é melhor que ReadAll+Unmarshal
+
+`ioutil.ReadAll(r.Body)` seguido de `json.Unmarshal` primeiro coloca o corpo
+**inteiro** da requisição em um buffer `[]byte` e depois o interpreta — para um corpo
+grande, isso são duas cópias completas dos dados na memória antes de você ter
+validado um único campo. `json.NewDecoder(r.Body).Decode(&v)`, em vez disso,
+interpreta direto do stream, token por token, sem nunca manter
+o corpo inteiro na memória de uma vez. Combinado com `http.MaxBytesReader`,
+isso também limita a memória do *pior caso* que uma única requisição pode consumir:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+type CreateUserRequest struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+const maxBodyBytes = 1 << 20 // 1 MiB
+
+func createUserHandler(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+
+	var req CreateUserRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields() // reject fields the struct doesn't have
+
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(),
+			http.StatusBadRequest)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{
+		"status": "created",
+		"name":   req.Name,
+	})
+}
+```
+
+<DeepDive title="MaxBytesReader é sua válvula de segurança contra DoS">Sem um limite, `r.Body` é efetivamente ilimitado — um cliente (malicioso ou apenas com bug) pode enviar gigabytes em streaming para o seu handler e esgotar a memória do servidor antes mesmo de você chegar a validar qualquer coisa. `http.MaxBytesReader` embrulha o corpo de modo que ler além do limite retorne um erro em vez de continuar, e também fecha a conexão para impedir que o cliente envie mais. Desde o Go 1.19, ultrapassar o limite produz um `*http.MaxBytesError` que você pode detectar com `errors.As` para responder com `413 Payload Too Large` em vez de um genérico `400 Bad Request`. `DisallowUnknownFields` é uma proteção separada e complementar: ela rejeita um corpo que contenha campos que sua struct não define, o que pega erros de digitação e uso indevido da API cedo, em vez de ignorá-los em silêncio.</DeepDive>
+
+---
+
+## Go na prática: servindo e consumindo XML (com elementos aninhados)
+
+Vamos construir um servidor que retorna uma lista de produtos (com tags aninhadas) como XML, e um cliente que busca e envia produtos.
+
+### Exemplo de servidor: servir e aceitar XML
+
+A tag `Tags []string \`xml:"tags>tag"\`` é a parte do elemento aninhado: ela diz ao
+`encoding/xml` para embrulhar cada tag em um elemento `<tags>`, com um filho `<tag>` por entrada.
+
+```go
+type Product struct {
+    XMLName xml.Name `xml:"product"`
+    ID      int      `xml:"id"`
+    Name    string   `xml:"name"`
+    Tags    []string `xml:"tags>tag"`
+}
+
+type ProductList struct {
+    XMLName  xml.Name  `xml:"products"`
+    Products []Product `xml:"product"`
+}
+
+var (
+    products = []Product{
+        {ID: 1, Name: "Widget", Tags: []string{"gadget", "tool"}},
+        {ID: 2, Name: "Gizmo", Tags: []string{"device"}},
+    }
+    mu sync.Mutex
+)
+
+func getProducts(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "application/xml")
+    mu.Lock()
+    defer mu.Unlock()
+    xml.NewEncoder(w).Encode(ProductList{Products: products})
+}
+
+func addProduct(w http.ResponseWriter, r *http.Request) {
+    var p Product
+    body, err := io.ReadAll(r.Body)
+    if err != nil {
+        http.Error(w, "Invalid body", http.StatusBadRequest)
+        return
+    }
+    if err := xml.Unmarshal(body, &p); err != nil {
+        http.Error(w, "Invalid XML", http.StatusBadRequest)
+        return
+    }
+    mu.Lock()
+    defer mu.Unlock()
+    p.ID = len(products) + 1
+    products = append(products, p)
+    w.WriteHeader(http.StatusCreated)
+    xml.NewEncoder(w).Encode(p)
+}
+```
+
+Arquivo completo: [`xml_server.go`](../../exercises/part2/11-json-xml-examples/xml_server/main.go).
+
+### Exemplo de cliente: buscar e enviar XML
+
+```go
+func main() {
+    resp, err := http.Get("http://localhost:8081/products")
+    if err != nil {
+        panic(err)
+    }
+    defer resp.Body.Close()
+    var plist ProductList
+    if err := xml.NewDecoder(resp.Body).Decode(&plist); err != nil {
+        panic(err)
+    }
+    for _, p := range plist.Products {
+        fmt.Printf("- ID: %d, Name: %s, Tags: %v\n", p.ID, p.Name, p.Tags)
+    }
+
+    newProduct := Product{Name: "Thingamajig", Tags: []string{"novelty", "fun"}}
+    data, _ := xml.Marshal(newProduct)
+    resp2, err := http.Post(
+        "http://localhost:8081/products", "application/xml",
+        bytes.NewBuffer(data),
+    )
+    if err != nil {
+        panic(err)
+    }
+    defer resp2.Body.Close()
+    var created Product
+    body, _ := io.ReadAll(resp2.Body)
+    xml.Unmarshal(body, &created)
+    fmt.Println("Created product:", created)
+}
+```
+
+Arquivo completo: [`xml_client.go`](../../exercises/part2/11-json-xml-examples/xml_client/main.go).
+
+**Detalhes importantes:**
+- Use `xml.NewEncoder(w).Encode(data)` para enviar XML de um handler.
+- Use `xml.NewDecoder(r.Body).Decode(&target)` para interpretar XML de uma requisição.
+- Para elementos aninhados/filhos, use slices do Go com struct tags (veja a struct `Product` e `tags>tag`).
+- Sempre defina o header `Content-Type: application/xml`.
+
+**Testando:**
+- Use `curl` para testar GET: `curl http://localhost:8081/products`
+- Use `curl` para testar POST: `curl -X POST -H "Content-Type: application/xml" -d '<product><name>Test</name><tags><tag>foo</tag></tags></product>' http://localhost:8081/products`
+
+<Warning title="Namespaces XML falham em silêncio, não ruidosamente">Uma struct tag como `xml:"product"` só corresponde a um elemento chamado `product` no namespace **padrão** (nenhum). Se o XML recebido declara `xmlns="urn:example:catalog"`, essa mesma tag não vai corresponder, e `Decode` não retorna erro nenhum — a struct de destino simplesmente fica com seus valores zero. Para corresponder a um elemento com namespace, você precisa incluir a URI na tag, por exemplo `xml:"urn:example:catalog product"`, ou decodificar para um tipo com um campo explícito `XMLName xml.Name` para poder inspecionar o namespace você mesmo. Sempre confirme o `xmlns` exato que um sistema parceiro envia, não só os nomes dos elementos.</Warning>
+
+### Negociação de conteúdo: um endpoint, JSON ou XML
+
+APIs reais frequentemente servem os dois formatos na mesma rota, escolhendo a
+resposta com base no header `Accept` do cliente e confiando no
+`Content-Type` para descrever o que o cliente de fato enviou:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"strings"
+)
+
+type Product struct {
+	XMLName xml.Name `xml:"product" json:"-"`
+	ID      int      `xml:"id" json:"id"`
+	Name    string   `xml:"name" json:"name"`
+}
+
+func productHandler(w http.ResponseWriter, r *http.Request) {
+	products := []Product{{ID: 1, Name: "Widget"}}
+
+	accept := r.Header.Get("Accept")
+	switch {
+	case strings.Contains(accept, "application/xml"):
+		w.Header().Set("Content-Type", "application/xml")
+		xml.NewEncoder(w).Encode(products)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(products)
+	}
+}
+```
+
+<DeepDive title="Content-Type vs. Accept: duas perguntas diferentes">`Content-Type` em uma requisição descreve o corpo que o cliente *está enviando agora* — ele diz ao seu decodificador como interpretá-lo. `Accept` em uma requisição descreve o que o cliente *preferiria receber de volta* — uma dica que seu handler pode acatar ou ignorar. Em uma resposta, `Content-Type` é a vez do servidor descrever o que ele acabou de escrever, e todo decodificador do lado do cliente depende de isso estar correto. Misturar os dois — por exemplo, confiar no `Accept` para descrever o corpo da requisição — é uma fonte comum de bugs do tipo "funciona no curl mas não no cliente de verdade", já que navegadores e bibliotecas costumam enviar um `Accept: */*` permissivo por padrão.</DeepDive>
+
+---
+
+## Tente você mesmo: decodificação segura e negociação de conteúdo
+
+1. Ligue o `createUserHandler` de antes atrás de `/users` e confirme
+   que um corpo POST válido tem sucesso, enquanto `DisallowUnknownFields` rejeita um
+   corpo com um campo extra escrito errado (por exemplo `"naem"` em vez de
+   `"name"`).
+2. Envie um corpo POST maior que `maxBodyBytes` (um blob JSON de 2 MiB serve)
+   e confirme que o handler agora retorna um erro em vez de
+   alocar um buffer ilimitado em silêncio — inspecione a mensagem de erro para ver
+   o limite do `MaxBytesReader` entrar em ação.
+3. Ligue o `productHandler` e peça a mesma URL duas vezes: uma com
+   `curl -H "Accept: application/json" ...` e outra com
+   `curl -H "Accept: application/xml" ...`. Confirme que o `Content-Type`
+   de cada resposta corresponde ao que você pediu.
+4. Bônus: remova de propósito a verificação `err != nil` depois de uma chamada
+   `Decode` e alimente o handler com entrada lixo — observe como o valor
+   zero flui em silêncio pelo resto do programa até falhar
+   em algum lugar confuso, longe do bug de verdade.
+
+---
+
+## Arquivos de exercícios práticos
+- [Exemplo de servidor JSON](../../exercises/part2/11-json-xml-examples/json_server/main.go)
+- [Exemplo de cliente JSON](../../exercises/part2/11-json-xml-examples/json_client/main.go)
+- [Exemplo de servidor XML](../../exercises/part2/11-json-xml-examples/xml_server/main.go)
+- [Exemplo de cliente XML](../../exercises/part2/11-json-xml-examples/xml_client/main.go)
+
+---
+
+## Perguntas frequentes
+
+**Por que meu campo da struct sumiu da saída JSON sem erro nenhum?**
+Quase sempre é um campo não exportado — um que começa com letra minúscula, como o campo `password` no exemplo de `User` de antes. A reflexão simplesmente não consegue enxergar campos não exportados de fora do próprio pacote, então `encoding/json` e `encoding/xml` os pulam em silêncio em vez de falhar ruidosamente. Se um campo realmente precisa ficar fora do formato de fio, exporte-o e marque-o com `json:"-"` em vez de deixá-lo minúsculo — assim a omissão é uma escolha documentada, não um mistério.
+
+**Devo usar `json.Unmarshal` ou `json.NewDecoder(r.Body).Decode(&v)` em um handler HTTP?**
+Prefira `Decoder`/`Encoder` sempre que estiver trabalhando diretamente com `r.Body` ou `http.ResponseWriter`. `Unmarshal` precisa do corpo inteiro já parado em um `[]byte`, o que significa uma passada extra de `ioutil.ReadAll` e duas cópias completas dos dados na memória antes de você ter validado um único campo. `Decoder.Decode` faz streaming direto da conexão, e combina naturalmente com `http.MaxBytesReader` para limitar quanto uma única requisição pode custar.
+
+**Meu decode XML deu certo, mas a struct voltou completamente vazia — o que aconteceu?**
+Verifique se o documento recebido declara um `xmlns`. Uma struct tag como `xml:"product"` só corresponde a um elemento chamado `product` no namespace padrão (nenhum), então um `<product xmlns="urn:example:catalog">` com namespace falha em corresponder em silêncio e `Decode` não retorna erro — só valores zero. A correção é incluir a URI do namespace na tag (`xml:"urn:example:catalog product"`) ou decodificar para um tipo com um campo `XMLName xml.Name` para inspecionar qual namespace de fato chegou.
+
+**Por que o handler de exemplo de negociação de conteúdo verifica `Accept` para XML mas `Content-Type` para o que ele acabou de escrever?**
+Porque eles respondem a duas perguntas diferentes. `Accept` em uma requisição de entrada é o cliente dizendo o que ele *preferiria* receber de volta — uma dica que você pode acatar ou ignorar. `Content-Type` na resposta é o seu servidor descrevendo com sinceridade o que ele acabou de codificar, e todo decodificador do lado do cliente depende de isso estar correto. Misturar os dois é exatamente a classe de bug que funciona bem no `curl` (onde você define os headers explicitamente) mas quebra com navegadores ou bibliotecas reais que usam `Accept: */*` por padrão.
+
+**`DisallowUnknownFields` é realmente necessário, ou só cautela extra?**
+Ele se paga na primeira vez que um cliente erra a digitação de um nome de campo — digamos `"naem"` em vez de `"name"` — e o seu handler, sem ele, decodificaria essa requisição em uma struct com o campo correto deixado em silêncio no valor zero, sem erro nenhum. Combinado com `http.MaxBytesReader`, ele transforma dois dos bugs mais comuns de "a requisição parecia certa mas os dados estavam errados" em um `400 Bad Request` imediato e explícito, em vez de uma sessão de depuração duas camadas abaixo.
+
+## Principais conclusões
+- Use JSON para a maioria das APIs web — compacto, rápido e fácil em Go.
+- Use XML quando precisar interoperar com sistemas ou padrões mais antigos.
+- Sempre defina o header `Content-Type` correto.
+- Use `encoding/json` e `encoding/xml` do Go para codificação/decodificação segura e automática.
+- Para dados aninhados/filhos, use slices e struct tags.
+- Teste com `curl` ou Postman para cenários do mundo real.
+- Prefira o streaming com `Decoder`/`Encoder` em vez de `ReadAll`+`Unmarshal` para
+  corpos HTTP, e sempre verifique o erro retornado.
+- Proteja os corpos das requisições com `http.MaxBytesReader` para evitar uso
+  ilimitado de memória por uma única requisição.
+- Lembre-se: só campos exportados de structs são codificados/decodificados — campos
+  não exportados somem em silêncio.
+- Fique atento a incompatibilidades de namespace XML: um `xmlns` errado falha em silêncio,
+  deixando valores zero em vez de um erro.

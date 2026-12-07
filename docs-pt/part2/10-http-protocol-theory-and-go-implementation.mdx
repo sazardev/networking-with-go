@@ -1,0 +1,437 @@
+---
+id: "[3.10.0]"
+title: "HTTP: Teoria do Protocolo e Implementação em Go"
+---
+
+# HTTP: Teoria do Protocolo e Implementação em Go
+
+> "Imagine um serviço postal: você escreve uma carta (requisição), envia para um endereço (servidor) e espera por uma resposta. HTTP é o protocolo que define como essas cartas são formatadas, enviadas e recebidas pela internet."
+
+---
+
+## O que é HTTP?
+- **HTTP (Hypertext Transfer Protocol)** é a base da comunicação de dados na web.
+- **Modelo requisição/resposta:** clientes (como navegadores ou programas Go) enviam requisições; servidores respondem com dados.
+- **Sem estado (stateless):** cada requisição é independente — por padrão, servidores não se lembram de requisições anteriores.
+- **Analogia:** como enviar uma carta e receber uma resposta — cada carta existe por si só.
+
+<Axiom>HTTP é só texto sobre uma conexão: tudo o que o net/http faz é conveniência em cima disso.</Axiom>
+
+---
+
+## Anatomia de uma requisição e de uma resposta
+
+Uma requisição HTTP bruta é texto puro com um formato rígido: uma linha de
+requisição, um conjunto de headers, uma linha em branco e um corpo opcional. Uma
+resposta parece quase igual, mas começa com uma linha de status.
+
+**Métodos** descrevem a intenção de uma requisição:
+
+| Método | Significado | Seguro? | Idempotente? |
+|--------|---------|-------|-------------|
+| GET | Recuperar um recurso | Sim | Sim |
+| HEAD | Como GET, apenas headers, sem corpo | Sim | Sim |
+| POST | Criar um recurso / enviar dados | Não | Não |
+| PUT | Substituir um recurso por inteiro | Não | Sim |
+| PATCH | Atualizar parcialmente um recurso | Não | Não |
+| DELETE | Remover um recurso | Não | Sim |
+| OPTIONS | Perguntar quais métodos/headers são permitidos | Sim | Sim |
+
+- **Seguro** significa que o método não deveria mudar o estado do servidor (GET
+  nunca deveria apagar dados, mesmo que um cliente o chame duas vezes).
+- **Idempotente** significa que chamá-lo uma ou dez vezes deixa o servidor no
+  mesmo estado — útil para retries seguros depois de um timeout.
+
+**Códigos de status** são agrupados pelo primeiro dígito:
+
+| Faixa | Classe | Exemplo |
+|-------|-------|---------|
+| 1xx | Informacional | 100 Continue |
+| 2xx | Sucesso | 200 OK, 201 Created, 204 No Content |
+| 3xx | Redirecionamento | 301 Moved Permanently, 304 Not Modified |
+| 4xx | Erro do cliente | 400 Bad Request, 404 Not Found, 429 Too Many Requests |
+| 5xx | Erro do servidor | 500 Internal Server Error, 503 Service Unavailable |
+
+**Headers** carregam metadados sobre a mensagem: `Content-Type` e
+`Content-Length` descrevem o corpo, `Host` identifica o servidor
+virtual de destino, `Authorization` carrega credenciais e incontáveis
+headers customizados prefixados com `X-` carregam dados específicos da aplicação.
+
+HTTP/1.1 tem duas formas de delimitar um corpo. `Content-Length` declara o tamanho exato de antemão. **Chunked transfer encoding** transmite um corpo de tamanho desconhecido: cada chunk é um tamanho em hexadecimal, CRLF, os bytes, CRLF, e um chunk final de tamanho zero marca o fim. Uma resposta não pode usar os dois ao mesmo tempo, e um proxy que lida mal com a diferença é um clássico bug de request smuggling. HTTP/2 e HTTP/3 substituem isso por frames com prefixo de tamanho, mas a semântica do corpo é a mesma.
+
+<DeepDive title="HTTP/1.1, HTTP/2 e HTTP/3 no Go">HTTP/1.0 abria uma nova conexão TCP por requisição — lento e desperdício. HTTP/1.1 adicionou conexões persistentes ("keep-alive") e pipelining, então uma conexão TCP pode atender muitas requisições em sequência. HTTP/2 vai além: multiplexa muitas requisições sobre uma *única* conexão usando uma camada de framing binário, então uma resposta lenta não bloqueia mais as outras na camada HTTP, e comprime headers com HPACK. Um segmento TCP perdido ainda trava todas as streams da conexão, que é exatamente o problema que o HTTP/3 migra para o QUIC para resolver. O `net/http` do Go negocia HTTP/2 automaticamente sobre TLS (via ALPN) sem nenhuma mudança de código da sua parte — `http.ListenAndServeTLS` ganha isso de graça. HTTP/3 troca o TCP pelo QUIC sobre UDP para evitar completamente o head-of-line blocking em nível de TCP; a biblioteca padrão ainda não tem uma API pública de HTTP/3, então você recorreria a um módulo de terceiros como o `quic-go` se precisar disso.</DeepDive>
+
+---
+
+## Ciclo de vida de requisição/resposta HTTP
+
+```mermaid
+sequenceDiagram
+    participant Client as HTTP Client (Browser/Go)
+    participant Server as HTTP Server
+    Client->>Server: Send HTTP Request (GET /)
+    Server-->>Client: Send HTTP Response (HTML, JSON, etc.)
+```
+
+---
+
+## Go na prática: servidor HTTP básico
+
+Vamos construir um servidor HTTP simples em Go que responde com uma saudação.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "Hello, world! Basic HTTP server in Go.")
+}
+
+func main() {
+	http.HandleFunc("/", handler)
+	fmt.Println("Server listening at http://localhost:8080 ...")
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+[Exercício: Servidor HTTP básico](../../exercises/part2/10-http-server-basic/main.go)
+
+<Warning title="O http.Server de valor zero nunca dá timeout">`http.ListenAndServe(":8080", nil)` constrói um `http.Server` com todos os campos de timeout no valor zero, o que significa "esperar para sempre". Um cliente que abre uma conexão e pinga um byte a cada poucos segundos (um ataque **Slowloris**, ou só um cliente móvel instável) pode prender uma goroutine e um socket indefinidamente. Sempre construa um `http.Server` explicitamente e defina `ReadTimeout`, `WriteTimeout` e `IdleTimeout` em código de produção.</Warning>
+
+**Ampliando o exemplo com timeouts explícitos:**
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"time"
+)
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "Hello, world! Basic HTTP server in Go.")
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handler)
+
+	server := &http.Server{
+		Addr:              ":8080",
+		Handler:           mux,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	fmt.Println("Server listening at http://localhost:8080 ...")
+	if err := server.ListenAndServe(); err != nil {
+		fmt.Println("Server stopped:", err)
+	}
+}
+```
+
+<DeepDive title="O que cada timeout do servidor realmente limita">`ReadHeaderTimeout` limita apenas o tempo para ler a linha de requisição e os headers — proteção barata contra um cliente que abre uma conexão e envia headers um byte por vez. `ReadTimeout` limita a leitura da requisição inteira, headers mais corpo; defina-o generosamente se você aceita upload de arquivos. `WriteTimeout` começa quando os headers da requisição são lidos e cobre a escrita da resposta, incluindo lógica lenta do handler — então um handler que passa muito tempo lendo um corpo de requisição lento pode esgotá-lo antes mesmo de escrever qualquer coisa. `IdleTimeout` limita quanto tempo uma conexão keep-alive pode ficar parada entre requisições antes de o servidor fechá-la, liberando descritores de arquivo que um cliente ocioso manteria abertos para sempre.</DeepDive>
+
+---
+
+## Go na prática: cliente HTTP básico
+
+Vamos escrever um programa Go que busca uma página web.
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+)
+
+func main() {
+	resp, err := http.Get("http://example.com")
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	fmt.Println("Server response:")
+	fmt.Println(string(body))
+}
+```
+
+[Exercício: Cliente HTTP básico](../../exercises/part2/10-http-client-basic/main.go)
+
+<Warning title="defer resp.Body.Close() não é opcional">Todo `http.Get`, `http.Post` ou `client.Do` bem-sucedido retorna uma resposta cujo `Body` precisa ser fechado, mesmo que você não o leia. Pule o `Close()` e a conexão TCP subjacente não poderá voltar para o pool de conexões do cliente — sob carga, isso vaza sockets e eventualmente esgota os descritores de arquivo. Sempre combine a chamada com `defer resp.Body.Close()` logo depois de verificar o erro.</Warning>
+
+<Warning title="Não crie um novo http.Client por requisição">`http.Get` usa `http.DefaultClient`, o que é ótimo para scripts pontuais, mas o cliente de valor zero também **não tem timeout** — uma requisição para um servidor que nunca responde trava para sempre. Alocar um `&http.Client{}` novo a cada chamada não cria um novo pool: com `Transport` nil, o cliente usa o `http.DefaultTransport` compartilhado e o cache keep-alive dele. Ainda assim é o formato errado, porque tenta você a definir um timeout ou transport diferente em cada um; crie **um** `http.Client` com um `Timeout` explícito e reutilize-o. Se você der a cada cliente o seu próprio `&http.Transport{}`, aí sim perde o pool e paga por um novo handshake toda vez.</Warning>
+
+**Ampliando o exemplo com um cliente reutilizável e limitado por timeout:**
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// Package-level client: one connection pool, reused by every call.
+var client = &http.Client{
+	Timeout: 10 * time.Second,
+}
+
+func main() {
+	resp, err := client.Get("http://example.com")
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	fmt.Println("Status:", resp.Status)
+	fmt.Println("Server response:")
+	fmt.Println(string(body))
+}
+```
+
+<DeepDive title="Por que reutilizar um cliente importa">Um `http.Client` faz cache de conexões TCP ociosas por host dentro do seu `Transport`, então uma segunda requisição ao mesmo servidor pode pular o handshake inteiro. Um cliente de valor zero compartilha o `http.DefaultTransport`, então descartar o *cliente* é inofensivo; descartar um cliente que é dono do seu próprio `Transport` joga fora o cache e força uma nova consulta DNS, handshake TCP e (para HTTPS) handshake TLS em cada requisição. `client.Timeout` limita a ida e volta inteira — conexão, headers, corpo — ao contrário de um deadline de contexto voltado a uma parte da requisição, o que o torna a proteção genérica mais simples contra um servidor travado.</DeepDive>
+
+---
+
+## Go na prática: roteamento e servidores concorrentes
+
+- **Roteamento:** direcionar URLs diferentes para handlers diferentes.
+- **Concorrência:** o servidor HTTP do Go atende cada requisição na sua própria goroutine.
+
+**Exemplo: rotas customizadas**
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func helloHandler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "Hello from /hello!")
+}
+
+func byeHandler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "Goodbye from /bye!")
+}
+
+func main() {
+	http.HandleFunc("/hello", helloHandler)
+	http.HandleFunc("/bye", byeHandler)
+	fmt.Println("Server listening at http://localhost:8081 ...")
+	http.ListenAndServe(":8081", nil)
+}
+```
+
+[Exercício: Roteamento de servidor HTTP](../../exercises/part2/10-http-server-routing/main.go)
+
+<DeepDive title="HandlerFunc, Handler e ServeMux">Por baixo dos panos, `http.HandleFunc` envolve sua função simples no tipo `http.HandlerFunc`, que é só um tipo de função que implementa a interface `http.Handler` de um único método (`ServeHTTP(w, r)`). É por isso que qualquer coisa com um método `ServeHTTP` — incluindo middleware que você mesmo escreve — pode ser encaixada onde quer que um `Handler` seja esperado. O `http.DefaultServeMux` (usado implicitamente quando você passa `nil` como handler) casa caminhos de entrada por roteamento de maior prefixo: um registro para `/hello/` casa `/hello/world`, enquanto `/hello` (sem barra final) casa apenas esse caminho exato. Para qualquer coisa além de roteamento simples por prefixo — parâmetros de caminho, despacho por método — os padrões aprimorados do `ServeMux` no Go 1.22 (`GET /items/{id}`) cobrem bastante terreno; quando você precisa de cadeias de middleware, grupos de rotas ou binding de parâmetros, a maioria dos projetos reais recorre a um roteador de terceiros, mas o design baseado em interface significa que eles ainda simplesmente se encaixam em `http.Handler`.</DeepDive>
+
+**Exemplo: servidor HTTP concorrente**
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync/atomic"
+)
+
+var counter int64
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	n := atomic.AddInt64(&counter, 1)
+	fmt.Fprintf(w, "Request #%d handled concurrently\n", n)
+}
+
+func main() {
+	http.HandleFunc("/", handler)
+	fmt.Println("Concurrent server at http://localhost:8082 ...")
+	http.ListenAndServe(":8082", nil)
+}
+```
+
+[Exercício: Servidor HTTP concorrente](../../exercises/part2/10-http-server-concurrent/main.go)
+
+---
+
+## Go na prática: HTTP com contexto e cancelamento
+
+- **Contexto:** permite cancelar requisições de longa duração se o cliente desconectar.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"time"
+)
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	fmt.Println("Request received, processing...")
+
+	select {
+	case <-time.After(5 * time.Second):
+		fmt.Fprintln(w, "Processing complete!")
+	case <-ctx.Done():
+		fmt.Fprintln(w, "Request canceled by client.")
+	}
+}
+
+func main() {
+	http.HandleFunc("/", handler)
+	fmt.Println("Server with context at http://localhost:8083 ...")
+	http.ListenAndServe(":8083", nil)
+}
+```
+
+[Exercício: Servidor HTTP com contexto](../../exercises/part2/10-http-server-context/main.go)
+
+---
+
+## Go na prática: encerramento gracioso
+
+Um servidor de produção não deveria simplesmente morrer ao receber `Ctrl+C` ou um
+`SIGTERM` de um orquestrador — requisições em andamento merecem a chance de
+terminar. `Server.Shutdown(ctx)` para de aceitar novas conexões
+imediatamente, depois espera as requisições ativas terminarem (ou o
+contexto expirar) antes de retornar.
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "Hello! This server shuts down gracefully.")
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handler)
+
+	server := &http.Server{
+		Addr:         ":8084",
+		Handler:      mux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	}
+
+	// Cancel ctx on Ctrl+C or on the SIGTERM an orchestrator sends.
+	ctx, stop := signal.NotifyContext(
+		context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		fmt.Println("Server listening at http://localhost:8084 ...")
+		err := server.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Println("Server error:", err)
+		}
+	}()
+
+	<-ctx.Done() // Blocks here until Ctrl+C (or SIGTERM) arrives
+	fmt.Println("Shutdown signal received, draining connections...")
+
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		fmt.Println("Forced shutdown:", err)
+	} else {
+		fmt.Println("Server stopped cleanly.")
+	}
+}
+```
+
+<DeepDive title="O que o Shutdown espera e o que ele não espera">`Shutdown` fecha todos os listeners abertos para que nenhuma nova conexão possa começar, depois espera os handlers que já estão rodando retornarem, fazendo polling com um intervalo curto que recua até um máximo de 500 ms até o deadline do contexto. Se o deadline passar antes, `Shutdown` retorna o erro do contexto e quaisquer handlers ainda em execução ficam para terminar ou serem mortos quando o processo sair — o deadline é a sua válvula de segurança contra um handler que trava para sempre. Note que `Shutdown` **não** rastreia conexões sequestradas (hijacked) como WebSockets; se o seu servidor faz upgrade de conexões, você é responsável por fechá-las, normalmente distribuindo o seu próprio sinal de cancelamento para a goroutine de cada conexão.</DeepDive>
+
+<Axiom>Um servidor sem caminho de encerramento não para — ele só é morto no meio da frase.</Axiom>
+
+---
+
+## Experimente você mesmo: timeouts e encerramento gracioso
+
+1. Rode o servidor com encerramento gracioso acima e, em outro terminal,
+   confirme que ele responde: `curl http://localhost:8084/`.
+2. Pressione `Ctrl+C` no terminal do servidor. Você deve ver "Shutdown
+   signal received..." impresso *antes* de o processo sair, e não um
+   encerramento abrupto.
+3. Mude temporariamente o handler para `time.Sleep(2 * time.Second)`
+   antes de escrever a resposta, e diminua o `WriteTimeout` para
+   `500 * time.Millisecond`. Acesse o endpoint com `curl -v` de novo —
+   em vez de travar por 2 segundos, a conexão agora é cortada pelo
+   servidor, e o curl reporta um erro.
+4. Inicie duas requisições lentas em terminais separados e depois dê `Ctrl+C` no
+   servidor. Confirme que as duas requisições ainda terminam com sucesso antes de o
+   processo sair — isso é o `Shutdown` drenando o trabalho em andamento.
+
+---
+
+## Perguntas frequentes
+
+**Meu servidor HTTP trava para sempre com um cliente lento ou mal comportado — por que o Go não para isso automaticamente?**
+Porque `http.ListenAndServe(":8080", nil)` constrói um `http.Server` com todos os campos de timeout no valor zero, o que significa literalmente "esperar para sempre" — nada te protege de um cliente no estilo Slowloris pingando um byte a cada poucos segundos. A correção é construir o `http.Server` explicitamente, como mostrado antes neste capítulo, e definir `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout` e `IdleTimeout` em vez de confiar nos padrões da função de conveniência.
+
+**Preciso fechar `resp.Body` mesmo que eu nunca leia dele?**
+Sim, sempre, sem exceções — pular `resp.Body.Close()` significa que a conexão TCP subjacente nunca poderá voltar para o pool de conexões do cliente, e sob carga sustentada isso vaza sockets silenciosamente até você ficar sem descritores de arquivo. Combine toda chamada `http.Get`/`client.Do` bem-sucedida com `defer resp.Body.Close()` imediatamente após verificar o erro, exatamente como o exemplo básico de cliente HTTP faz.
+
+**É melhor criar um `http.Client` novo para cada requisição para que nada seja compartilhado entre chamadas?**
+Não, e essa é uma correção exagerada comum nos dois sentidos. Um `&http.Client{}` de valor zero compartilha o `http.DefaultTransport`, então criar um por requisição não cria um novo pool por si só; mas se cada cliente é dono de um `&http.Transport{}` novo, você joga fora a reutilização keep-alive e força uma nova consulta DNS, handshake TCP e handshake TLS toda vez. De qualquer forma, crie um `http.Client` com um `Timeout` explícito no nível do pacote e reutilize-o pelo seu programa.
+
+**Qual é a diferença real entre um deadline de contexto numa requisição e o contexto do `Server.Shutdown`?**
+Um contexto no escopo da requisição (como `r.Context()` no exemplo de cancelamento) governa uma requisição em andamento e dispara quando aquele cliente específico desconecta ou seu deadline passa. O contexto do `Server.Shutdown(ctx)` é diferente: ele limita quanto tempo o *servidor inteiro* vai esperar cada handler atualmente em execução terminar antes de desistir e retornar, funcionando como válvula de segurança no próprio processo de encerramento, e não em uma requisição específica.
+
+**Se eu fizer upgrade de uma conexão para WebSocket, o `Server.Shutdown` vai esperar ela fechar graciosamente também?**
+Não — o `Shutdown` só rastreia handlers HTTP comuns; conexões sequestradas (hijacked) como WebSockets ficam totalmente fora da contabilidade dele. Se o seu servidor faz upgrade de conexões, você é responsável por fechá-las, normalmente distribuindo o seu próprio sinal de cancelamento para a goroutine de cada conexão junto com o sinal de encerramento do servidor.
+
+---
+
+## Principais aprendizados
+- HTTP é a espinha dorsal da comunicação na web: requisição/resposta, sem estado, baseado em texto.
+- O pacote `net/http` do Go torna fácil e concorrente construir servidores e clientes.
+- Use handlers para roteamento, e contexto para cancelamento.
+- Cada requisição é tratada na sua própria goroutine — escalável por padrão!
+- Sempre defina timeouts explícitos no `Server` (`ReadTimeout`, `WriteTimeout`,
+  `IdleTimeout`) — o servidor de valor zero nunca dá timeout.
+- Reutilize um único `http.Client` com um `Timeout` definido; nunca crie um por
+  requisição, e sempre use `defer resp.Body.Close()`.
+- Prefira `Server.Shutdown(ctx)` a deixar o processo morrer abruptamente,
+  para que requisições em andamento tenham a chance de terminar.
+
+---
+
+## Exercícios
+- [Servidor HTTP básico](../../exercises/part2/10-http-server-basic/main.go)
+- [Cliente HTTP básico](../../exercises/part2/10-http-client-basic/main.go)
+- [Roteamento de servidor HTTP](../../exercises/part2/10-http-server-routing/main.go)
+- [Servidor HTTP concorrente](../../exercises/part2/10-http-server-concurrent/main.go)
+- [Servidor HTTP com contexto](../../exercises/part2/10-http-server-context/main.go)

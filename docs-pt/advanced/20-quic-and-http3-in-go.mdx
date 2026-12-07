@@ -1,0 +1,196 @@
+---
+id: "[4.20.0]"
+title: "QUIC e HTTP/3 em Go"
+---
+
+# QUIC e HTTP/3 em Go
+
+> "Todo capítulo anterior deste livro se apoiava na mesma premissa: sockets são ou o stream ordenado e confiável do TCP, ou os datagramas dispara-e-esquece do UDP, e nunca os dois. O QUIC quebra essa premissa de propósito — ele reimplementa tudo o que o TCP e o TLS te davam, mas por cima do UDP, de modo que um pacote perdido em uma requisição não consegue mais travar todas as outras requisições que compartilham a conexão."
+
+## Por que o QUIC existe
+
+O HTTP/2, apresentado no capítulo de HTTP, multiplexa muitas requisições sobre uma única conexão TCP para evitar abrir uma nova conexão por requisição. Isso resolveu o custo de conexão do HTTP/1.1, mas expôs um problema que o próprio TCP cria: **head-of-line blocking na camada de transporte**. O TCP garante que os bytes chegam em ordem, então, se um pacote se perde, todo stream multiplexado naquela conexão trava esperando a retransmissão — até streams que nada têm a ver com os dados do pacote perdido. Um único pacote descartado em uma conexão Wi-Fi ruim pode congelar o carregamento de uma página inteira, não só a imagem que estava em transferência.
+
+O QUIC (o nome não é uma sigla) resolve isso movendo a multiplexação para baixo do ponto em que um único pacote perdido consegue bloquear tudo. Ele roda sobre UDP e reimplementa a confiabilidade e a ordenação do TCP por stream, com controle de fluxo no nível do stream, enquanto o controle de congestionamento permanece por conexão. Um pacote perdido pode carregar frames de vários streams, então pode travar mais de um, mas não bloqueia mais todos os streams da conexão.
+
+<Axiom>O QUIC não removeu as garantias do TCP — ele as moveu uma camada acima, de modo que um pacote perdido não mantém mais todos os outros streams reféns.</Axiom>
+
+### O que o QUIC junta
+
+O QUIC funde três coisas que TCP + TLS + HTTP/2 tratam como camadas separadas e round trips separados:
+
+- **Confiabilidade e ordenação na camada de transporte**, por stream em vez de por conexão — a correção para o head-of-line blocking descrito acima.
+- **Criptografia por padrão.** Toda conexão QUIC é cifrada com TLS 1.3; não existe QUIC em texto claro na prática, ao contrário do TCP, onde o TLS é uma camada opcional por cima.
+- **Um único handshake combinado.** Uma conexão TCP + TLS 1.3 nova custa dois round trips antes de o primeiro byte da aplicação se mover (um para o handshake TCP, um para o TLS). O QUIC junta os dois em um, e um cliente que se conectou a um servidor recentemente muitas vezes consegue enviar dados da aplicação já no primeiríssimo pacote — retomada **0-RTT**, ao custo de esses primeiros bytes poderem ser repetidos por um atacante que os capture, e é por isso que o 0-RTT fica reservado a métodos seguros como GET, HEAD e OPTIONS.
+
+<DeepDive title="IDs de conexão e migração">Uma conexão TCP é identificada por uma 4-tupla: IP de origem, porta de origem, IP de destino, porta de destino. Mude qualquer um deles — troque de Wi-Fi para rede móvel, por exemplo — e a conexão quebra, forçando um handshake novo. Já o QUIC identifica uma conexão por um ID de conexão escolhido pelos próprios endpoints, independente de IP e porta. Um cliente cuja rede muda no meio da conexão pode continuar usando a mesma conexão QUIC em um novo caminho, sem renegociar nada — o servidor reconhece o ID de conexão e retoma de onde parou.</DeepDive>
+
+## HTTP/3: semântica de HTTP sobre QUIC
+
+O HTTP/3 é o modelo familiar de requisição/resposta do HTTP — métodos, headers, códigos de status, tudo igual ao HTTP/1.1 e ao HTTP/2 — carregado sobre QUIC em vez de TCP. Da perspectiva de uma aplicação, um handler HTTP/3 é idêntico à interface `http.Handler` do capítulo de HTTP; a diferença de protocolo fica inteiramente abaixo dessa interface.
+
+<Warning title="A biblioteca padrão do Go não tem API pública de HTTP/3">Ao contrário do HTTP/1.1 e do HTTP/2, que o `net/http` suporta nativamente, a biblioteca padrão não expõe nenhuma API pública de QUIC ou HTTP/3 até o momento em que isto foi escrito. Todo exemplo deste capítulo depende de `github.com/quic-go/quic-go`, a implementação de terceiros que é padrão de fato — instale-a com `go get github.com/quic-go/quic-go` antes de rodar qualquer código abaixo.</Warning>
+
+## Implementação em Go: um servidor de eco QUIC cru
+
+Antes de colocar HTTP/3 por cima, vale a pena ver a própria API do QUIC baseada em streams de forma direta — ela se parece muito com `net.Listen`/`net.Dial`, só que com um passo extra para abrir um stream depois que a conexão existe:
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+
+	"github.com/quic-go/quic-go"
+)
+
+func main() {
+	cert, err := tls.LoadX509KeyPair(
+		"server.crt", "server.key") // generated in the TLS chapter
+	if err != nil {
+		panic(err)
+	}
+	tlsConf := &tls.Config{Certificates: []tls.Certificate{cert}}
+	tlsConf.NextProtos = []string{"echo-quic"}
+
+	ln, err := quic.ListenAddr("localhost:9700", tlsConf, nil)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("QUIC echo server listening on :9700")
+
+	for {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			fmt.Println("accept error:", err)
+			continue
+		}
+		go handleConn(conn)
+	}
+}
+
+func handleConn(conn *quic.Conn) {
+	for {
+		// AcceptStream blocks until the client opens a new stream on
+		// this same connection — one connection can carry many
+		// independent streams, each with its own ordering guarantee.
+		stream, err := conn.AcceptStream(context.Background())
+		if err != nil {
+			return // connection closed
+		}
+		go func(s *quic.Stream) {
+			defer s.Close()
+			io.Copy(s, s) // echo whatever this stream sends back to it
+		}(stream)
+	}
+}
+```
+
+<DeepDive title="Por que streams em vez de leitura/escrita única por conexão">Um `*quic.Conn` não tem `Read`/`Write` próprio — todos os dados passam por streams abertos nele, e isso é proposital. Cada stream carrega sua própria garantia de ordenação independente, então um pacote perdido pertencente a um stream só bloqueia leituras naquele stream; todos os outros streams da mesma conexão continuam entregando dados conforme chegam. Esse é o mecanismo concreto por trás da correção de head-of-line blocking descrita antes neste capítulo.</DeepDive>
+
+`generateTLSConfig` precisa de um certificado de verdade, do mesmo jeito que o servidor do capítulo de TLS precisava — o QUIC não tem modo sem criptografia, então não há equivalente de um `net.Listen("tcp", ...)` puro para onde voltar.
+
+## Implementação em Go: um servidor HTTP/3
+
+O subpacote `http3` do `quic-go` adapta um `http.Handler` comum para servir sobre HTTP/3, então o código de handler existente dos capítulos de HTTP funciona sem mudanças:
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+
+	"github.com/quic-go/quic-go/http3"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "served over %s\n", r.Proto)
+	})
+
+	server := &http3.Server{
+		Addr:    ":9701",
+		Handler: mux,
+	}
+
+	fmt.Println("HTTP/3 server listening on :9701")
+	// ListenAndServeTLS needs a real certificate — HTTP/3 inherits
+	// QUIC's mandatory encryption, so plain http.ListenAndServe has
+	// no HTTP/3 equivalent.
+	if err := server.ListenAndServeTLS("server.crt", "server.key"); err != nil {
+		panic(err)
+	}
+}
+```
+
+O handler em si — `mux.HandleFunc`, `http.ResponseWriter`, `*http.Request` — é exatamente a API do capítulo de protocolo HTTP. `r.Proto` reporta `"HTTP/3.0"` para uma requisição que chegou via QUIC, o que muitas vezes é a única linha de código da aplicação que precisa saber qual protocolo carregou a requisição.
+
+<Warning title="Um navegador ou cliente precisa saber primeiro que o HTTP/3 está disponível">Um cliente discando uma URL pela primeira vez não tem como saber que um servidor também fala HTTP/3 sobre UDP — ele precisa ser avisado, tipicamente pelo header de resposta HTTP `Alt-Svc` (`Alt-Svc: h3=":9701"`) enviado antes em uma resposta HTTP/1.1 ou HTTP/2 comum. Os navegadores usam essa dica para abrir uma conexão QUIC em uma requisição seguinte; um servidor só-HTTP/3 sem mais nada escutando em TCP é inalcançável por qualquer cliente que ainda não tenha sido avisado a procurá-lo.</Warning>
+
+## Implementação em Go: um cliente HTTP/3
+
+`http3.Transport` implementa `http.RoundTripper`, então ele se encaixa direto em um `http.Client` comum — o mesmo tipo de cliente usado ao longo deste livro:
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+
+	"github.com/quic-go/quic-go/http3"
+)
+
+func main() {
+	roundTripper := &http3.Transport{}
+	defer roundTripper.Close()
+
+	client := &http.Client{Transport: roundTripper}
+
+	resp, err := client.Get("https://localhost:9701/")
+	if err != nil {
+		panic(err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	fmt.Println("response:", string(body))
+	fmt.Println("protocol:", resp.Proto)
+}
+```
+
+Nada em `client.Get`, na leitura de `resp.Body` ou na checagem de `resp.Proto` difere do código de cliente HTTP comum do capítulo de HTTP — trocar `http3.Transport` pelo `http.Transport` padrão é o ponto de integração inteiro. O cliente acima confia nas raízes do sistema, então, contra o certificado autoassinado do exemplo do servidor, ele vai falhar; carregue `server.crt` em um `x509.CertPool` e defina-o como `TLSClientConfig.RootCAs` para testes locais.
+
+## Quando o HTTP/3 realmente ajuda
+
+A correção de head-of-line blocking do HTTP/3 importa mais em redes com perda ou alta latência — conexões móveis trocando de torre, links de satélite, Wi-Fi congestionado — onde a garantia de ordenação por conexão do TCP transforma um pacote descartado ocasional em uma trava que afeta todas as requisições em andamento. Em um link estável de data center a data center com perda de pacotes desprezível, HTTP/2 sobre TCP e HTTP/3 sobre QUIC têm desempenho parecido, porque o problema que o HTTP/3 resolve raramente chega a se manifestar.
+
+<DeepDive title="Por que o QUIC é implementado no espaço do usuário, não no kernel">A implementação do TCP vive no kernel do sistema operacional, atualizada conforme o cronograma de versões do sistema. O QUIC, rodando sobre datagramas UDP puros, é implementado inteiramente no espaço do usuário — dentro do `quic-go`, dentro de um navegador, dentro de qualquer biblioteca que fale o protocolo. É exatamente por isso que o protocolo conseguiu evoluir tão rápido (de uma variante inicial só do Google a um padrão completo da IETF em poucos anos): entregar um recurso novo do QUIC significa entregar uma versão nova de biblioteca, não esperar que atualizações de kernel cheguem às máquinas dos usuários.</DeepDive>
+
+## Perguntas frequentes
+
+**O QUIC substitui o TCP ou roda ao lado dele?**
+Ao lado — o QUIC roda inteiramente sobre UDP e não toca na pilha TCP do kernel. É comum um servidor escutar no mesmo número de porta para os dois: TCP para clientes HTTP/1.1 e HTTP/2, UDP para clientes HTTP/3, com o `Alt-Svc` avisando os clientes capazes de trocar.
+
+**Por que a biblioteca padrão do Go não suporta HTTP/3 como suporta HTTP/2?**
+O HTTP/2 pôde ser adicionado ao `net/http` porque ele ainda roda sobre o mesmo `net.Conn` TCP que a biblioteca padrão já entendia. O QUIC precisa da própria implementação de transporte sobre UDP, de controle de congestionamento e de recuperação de perda de pacotes — uma adição muito maior — e é por isso que `github.com/quic-go/quic-go` existe como a implementação padrão de fato, em vez de algo na própria biblioteca padrão.
+
+**Se o QUIC não tem modo sem criptografia, posso testá-lo localmente sem uma autoridade certificadora?**
+Sim, do mesmo jeito que o servidor do capítulo de TLS fez — gere um certificado autoassinado para testes locais, confiado explicitamente pelo seu cliente de teste, em vez de pular a verificação por completo. Não há equivalente de um `net.Listen("tcp", ...)` puro e sem criptografia para o QUIC recorrer; criptografia não é opcional.
+
+**Meu servidor HTTP/3 funciona com `curl --http3`, mas os navegadores nunca o usam — por quê?**
+Quase sempre um header `Alt-Svc` ausente ou mal configurado. Um navegador não tem como adivinhar que um servidor também fala HTTP/3 sobre UDP na primeira requisição; ele precisa ver `Alt-Svc: h3=":<port>"` em uma resposta servida por HTTP/1.1 ou HTTP/2 comum primeiro, e então vai tentar QUIC nas requisições seguintes àquele host.
+
+## Principais aprendizados
+
+- O QUIC roda sobre UDP e reimplementa a confiabilidade e a ordenação do TCP por stream em vez de por conexão, corrigindo o head-of-line blocking na camada de transporte.
+- Toda conexão QUIC é cifrada com TLS 1.3 por padrão — não existe QUIC sem criptografia.
+- HTTP/3 é a semântica comum do HTTP sobre QUIC; `quic-go/http3` adapta código existente de `http.Handler` e `http.RoundTripper` com mudanças mínimas.
+- `Alt-Svc` é como um cliente descobre que um servidor também fala HTTP/3 — sem ele, clientes capazes nunca tentam QUIC.
+- O benefício do HTTP/3 se concentra em redes com perda e alta latência; em links limpos e de baixa latência, o desempenho é parecido com o do HTTP/2.

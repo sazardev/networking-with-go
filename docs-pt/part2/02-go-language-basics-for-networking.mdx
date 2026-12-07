@@ -1,0 +1,183 @@
+---
+id: "[3.2.0]"
+title: "Fundamentos da Linguagem Go para Redes"
+---
+
+# Fundamentos da Linguagem Go para Redes
+
+> Se você concluiu **Fundamentos de Go**, você já sabe variáveis, structs, funções, slices, maps, goroutines e channels — pule para o Capítulo 3. Este capítulo é uma revisão condensada orientada a redes para leitores que começaram direto na Parte 2.
+
+Este capítulo cobre os três padrões de Go que sustentam todo programa de rede deste livro: modelar conexões com structs, tratamento de erros em torno de I/O e o loop de accept com uma goroutine por conexão. Se alguma seção abaixo parecer desconhecida, o capítulo correspondente de Fundamentos de Go é indicado junto dela.
+
+<Axiom>O código de redes em Go não é um dialeto especial da linguagem — é Go comum: structs, erros e goroutines, aplicados a bytes que atravessam um fio.</Axiom>
+
+---
+
+## Modelando uma conexão com structs
+
+Uma struct `Server` guarda configuração; uma struct `Client` guarda uma conexão viva. A diferença entre receiver de valor e receiver de ponteiro importa imediatamente:
+
+```go
+type Server struct {
+	Host string
+	Port int
+}
+
+func (s Server) Address() string {
+	return fmt.Sprintf("%s:%d", s.Host, s.Port)
+}
+```
+
+`Address` usa um **receiver de valor** — ele apenas lê campos, então uma cópia não é problema.
+
+```go
+type Client struct {
+	conn net.Conn
+	tag  string
+}
+
+func (c *Client) Connect(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+	c.conn = conn
+	return nil
+}
+```
+
+`Connect` usa um **receiver de ponteiro** (`*Client`) porque ele modifica `c.conn`. Um receiver de valor atualizaria uma cópia descartável, deixando o original inalterado.
+
+<DeepDive title="Receiver de valor vs. ponteiro — Capítulo 3 (Funções e Métodos) em Fundamentos de Go">Se um método altera a struct, ou se a struct guarda um `net.Conn`, um `sync.Mutex` ou um buffer que não deve ser copiado, dê a ele um receiver de ponteiro. Se ele apenas lê campos, um receiver de valor é suficiente.</DeepDive>
+
+<Warning title="Copiando uma struct que guarda uma conexão">Passar um `Client` por valor copia o campo `net.Conn`. As duas cópias compartilham a mesma conexão subjacente, mas escritas em outros campos de uma cópia nunca chegam ao original — uma fonte frequente de bugs silenciosos.</Warning>
+
+[Exercício: Variáveis e tipos](../../exercises/part2/02-variables-and-types/main.go)
+
+[Exercício: Structs e métodos](../../exercises/part2/02-structs-and-methods/main.go)
+
+---
+
+## Tratamento de erros em torno de I/O
+
+Toda chamada de rede pode falhar. O tratamento explícito de erros de Go torna essa falha visível:
+
+```go
+conn, err := net.Dial("tcp", "localhost:8080")
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+Os erros do pacote `net` implementam `net.Error`, que adiciona `Timeout() bool`:
+
+```go
+if ne, ok := err.(net.Error); ok && ne.Timeout() {
+	// retry on timeout, give up on permanent failure
+}
+```
+
+<Warning title="log.Fatal ignora seus defers">`log.Fatal` chama `os.Exit(1)` imediatamente — qualquer `defer conn.Close()` escrito antes nunca roda. Dentro de um servidor, `log.Fatal` em um erro por conexão mata o processo inteiro. Prefira `log.Println` mais `return` ou `continue`.</Warning>
+
+[Exercício: Tratamento de erros](../../exercises/part2/02-error-handling/main.go)
+
+---
+
+## O loop de accept com uma goroutine por conexão
+
+O padrão que torna possível todo servidor de rede em Go:
+
+```go
+ln, err := net.Listen("tcp", ":9000")
+if err != nil {
+	log.Fatal(err)
+}
+for {
+	conn, err := ln.Accept()
+	if err != nil {
+		log.Println("accept error:", err)
+		continue
+	}
+	go handleConn(conn)
+}
+```
+
+`Accept()` bloqueia até um cliente se conectar, retorna um `net.Conn` e então bloqueia de novo esperando o próximo cliente. `go handleConn(conn)` dispara uma goroutine para que o loop volte direto a bloquear em vez de esperar o cliente atual terminar. Cada goroutine custa alguns KB de pilha — não uma thread do SO — então isso escala para milhares de conexões simultâneas.
+
+Mas não escala até o infinito. Uma enxurrada de conexões sem limite esgota memória e descritores de arquivo mesmo que goroutines sejam baratas. O Capítulo 8 (Concorrência em redes) apresenta pools de workers — um número fixo de goroutines puxando conexões de um channel — como a saída de emergência, usada só depois que você mediu que goroutines ilimitadas são o problema.
+
+<DeepDive title="Por que o loop de accept não precisa de mutex em conn">Cada `conn, err := ln.Accept()` declara uma variável novíssima com `:=`, então nada é compartilhado entre as goroutines disparadas por iterações diferentes — cada uma captura sua própria conexão privada. A sincronização só se torna necessária quando os handlers tocam algo *fora* da sua conexão, como um map ou contador compartilhado.</DeepDive>
+
+[Exercício: Goroutines e channels](../../exercises/part2/02-goroutines-channels/main.go)
+
+---
+
+## Exemplo do mundo real: um cliente TCP cuidadoso
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"os"
+)
+
+func main() {
+	conn, err := net.Dial("tcp", "example.com:80")
+	if err != nil {
+		fmt.Println("Error:", err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	fmt.Fprintf(conn, "GET / HTTP/1.0\r\n\r\n")
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		fmt.Print(string(buf[:n]))
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			fmt.Println("read error:", err)
+			break
+		}
+	}
+}
+```
+
+Pontos-chave:
+- `defer conn.Close()` garante a limpeza mesmo em retornos antecipados.
+- O loop de `Read` continua até `io.EOF` — TCP não tem conceito de mensagens, então um único `Read` pode retornar parte de uma resposta ou mais de um pedaço.
+- `buf[:n]` imprime *antes* de verificar `err` — `Read` pode retornar dados e `io.EOF` na mesma chamada.
+
+<Axiom>Todo byte que uma conexão TCP te entrega passa pelo mesmo ritual de três passos: leia para dentro de um slice, verifique o erro, decida se continua.</Axiom>
+
+[Exercício: Olá, Go](../../exercises/part2/02-hello-go/main.go)
+
+[Exercício: Estruturas de controle](../../exercises/part2/02-control-structures/main.go)
+
+[Exercício: Funções](../../exercises/part2/02-functions/main.go)
+
+[Exercício: Slices e maps](../../exercises/part2/02-slices-and-maps/main.go)
+
+[Exercício: Cliente TCP](../../exercises/part2/02-tcp-client/main.go)
+
+---
+
+## Perguntas frequentes
+
+**Por que o cliente TCP cuidadoso imprime `buf[:n]` antes de verificar `io.EOF`?**
+
+Porque `Read` pode retornar dados e `io.EOF` na mesma chamada — o último pedaço da resposta pode chegar no exato momento em que a conexão fecha. Verificar o erro primeiro descartaria silenciosamente o final da resposta.
+
+**Meu programa imprimiu "all goroutines are asleep - deadlock!" — o que aconteceu?**
+
+Você quase certamente enviou em um channel sem buffer sem nada pronto para receber. `ch <- "Ping!"` na mesma goroutine que depois vai ler `<-ch`, sem um `go` na frente do envio, bloqueia para sempre. O runtime de Go detecta o deadlock e entra em panic em vez de travar em silêncio.
+
+**O `Address()` na minha struct `Server` deve usar receiver de valor ou de ponteiro?**
+
+Se o método apenas lê campos (`Host`, `Port`), um receiver de valor está de bom tamanho. Se ele altera a struct, ou se a struct guarda um `net.Conn`, um mutex ou um buffer, dê a ele um receiver de ponteiro — caso contrário, as mudanças atingem uma cópia descartável.

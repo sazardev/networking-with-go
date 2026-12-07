@@ -1,0 +1,654 @@
+---
+id: "[3.8.0]"
+title: "Concorrência em Redes: Teoria e Implementação em Go"
+---
+
+# Concorrência em Redes: Teoria e Implementação em Go
+
+> "Imagine uma cozinha de restaurante movimentada: os chefs (goroutines) trabalham em pratos diferentes ao mesmo tempo, os garçons (channels) entregam pedidos e pratos, e o gerente (função main) mantém tudo rodando sem percalços. Bem-vindo ao mundo da concorrência em Go!"
+
+Se você concluiu **Fundamentos de Go**, já conheceu goroutines e channels no Capítulo 2.10, e vem usando os dois sem muita cerimônia desde o Capítulo 3.1 — fique à vontade para folhear as próximas duas seções como revisão e diminuir o ritmo quando o capítulo chegar aos detalhes internos do escalonador e ao material sobre desligamento gracioso mais adiante, que é genuinamente novo aqui.
+
+---
+
+## Por que a concorrência importa em redes
+
+Redes são essencialmente sobre lidar com muitas coisas ao mesmo tempo: vários clientes, requisições simultâneas e dados em tempo real. Sem concorrência, seu servidor seria como um único caixa de supermercado — todos esperam na fila, e tudo fica lento rapidinho!
+
+- **Analogia:** concorrência é como ter muitas mãos para fazer malabarismo com várias bolas ao mesmo tempo.
+- **Em Go:** goroutines e channels tornam a concorrência fácil, segura e divertida.
+
+---
+
+## O que é concorrência? O que é paralelismo?
+
+- **Concorrência:** fazer muitas coisas ao mesmo tempo (não necessariamente no mesmo instante, mas avançando em todas).
+- **Paralelismo:** executar coisas de fato ao mesmo tempo (em vários núcleos de CPU).
+- **O superpoder de Go:** goroutines são tão leves que você pode ter milhares rodando sem suar!
+
+**Nota:**
+- O modelo de concorrência de Go é inspirado no CSP (Communicating Sequential Processes) de Tony Hoare.
+
+---
+
+## Goroutines: threads leves
+
+- **O que são?** Funções que rodam de forma independente, iniciadas com a palavra-chave `go`.
+- **Quão leves?** Cada goroutine usa apenas alguns KB de memória.
+- **Por que usá-las?** Para atender muitos clientes, tarefas em segundo plano ou timers sem bloquear seu programa principal.
+
+**Exemplo:**
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func sayHello(name string) {
+	fmt.Printf("Hello, %s!\n", name)
+}
+
+func main() {
+	go sayHello("Alice") // Runs in a new goroutine
+	go sayHello("Bob")
+	time.Sleep(1 * time.Second) // Wait for goroutines to finish
+	fmt.Println("Done!")
+}
+```
+
+[Exercício: Fundamentos de Goroutines](../../exercises/part2/08-goroutines-basic/main.go)
+
+---
+
+## Channels: comunicação segura entre goroutines
+
+- **O que são?** Pipes tipados para enviar dados entre goroutines.
+- **Por que usá-los?** Para evitar condições de corrida e compartilhar dados com segurança.
+
+**Exemplo:**
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	ch := make(chan string) // Create a channel
+	go func() {
+		ch <- "Hello from goroutine!" // Send data
+	}()
+	msg := <-ch // Receive data
+	fmt.Println(msg)
+}
+```
+
+[Exercício: Fundamentos de Channels](../../exercises/part2/08-channels-basic/main.go)
+
+<DeepDive title="Channels com buffer vs. sem buffer">O channel acima, `make(chan string)`, é **sem buffer** (unbuffered): um envio bloqueia até que outra goroutine esteja pronta para receber, então os dois lados se sincronizam brevemente na entrega. Um channel **com buffer**, `make(chan string, 3)`, permite que até 3 envios sejam concluídos sem nenhum receptor presente — o emissor só bloqueia quando o buffer enche. Use channels sem buffer quando você precisa da garantia de que o valor foi de fato recebido; use channels com buffer para absorver rajadas de trabalho entre produtores e consumidores, como uma pequena fila.</DeepDive>
+
+---
+
+## Go na prática: servidor TCP concorrente
+
+Vamos construir um servidor TCP que atende cada cliente em uma goroutine separada.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func handleConn(c net.Conn) {
+	fmt.Fprintln(c, "Welcome to the concurrent server!")
+	c.Close()
+}
+
+func main() {
+	ln, _ := net.Listen("tcp", ":8082")
+	fmt.Println("Server listening on :8082")
+	for {
+		conn, _ := ln.Accept()
+		go handleConn(conn) // Each client handled concurrently
+	}
+}
+```
+
+[Exercício: Servidor TCP Concorrente](../../exercises/part2/08-tcp-concurrent-server/main.go)
+
+---
+
+## Go na prática: um pool de workers limitado para conexões
+
+O loop de accept acima cria uma goroutine por conexão sem limite superior — tudo bem sob carga normal, arriscado sob uma enxurrada de conexões (uma rajada de clientes novos, ou um load balancer se comportando mal e tentando de novo agressivamente demais). Um **pool de workers** limita a concorrência: um número fixo de goroutines trabalhadoras retira conexões de um channel, de modo que o número de conexões tratadas *ao mesmo tempo* nunca ultrapassa o tamanho do pool, não importa quantas outras estejam esperando para serem aceitas.
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"net"
+)
+
+const numWorkers = 20
+
+func handle(conn net.Conn) {
+	defer conn.Close()
+	fmt.Fprintln(conn, "handled by the pool")
+}
+
+func worker(id int, jobs <-chan net.Conn) {
+	for conn := range jobs { // exits once jobs is closed and drained
+		handle(conn)
+	}
+	fmt.Println("worker", id, "shutting down")
+}
+
+func main() {
+	ln, err := net.Listen("tcp", ":9001")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ln.Close()
+
+	jobs := make(chan net.Conn, numWorkers)
+	for i := 1; i <= numWorkers; i++ {
+		go worker(i, jobs)
+	}
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Println("accept error:", err)
+			continue
+		}
+		// Blocks once every worker is busy and the buffer is full.
+		jobs <- conn
+	}
+}
+```
+
+Com `numWorkers` fixo em 20 e um channel com buffer do mesmo tamanho, no máximo 20 conexões são tratadas concorrentemente, e no máximo 20 outras ficam no buffer esperando um worker livre. Além disso, `jobs <- conn` simplesmente bloqueia, o que por sua vez faz `Accept()` esperar antes de puxar a próxima conexão da fila de backlog do próprio sistema operacional — backpressure em vez de uma pilha ilimitada de goroutines vivas.
+
+<Warning title="Um map de resultados compartilhado sem mutex vai derrubar seu servidor">É comum que handlers de workers registrem algo por conexão — um contador de hits, uma sessão, um timestamp de último acesso — em um `map[string]int` ou similar declarado fora dos workers e capturado por todos eles. Ler e escrever nesse map concorrentemente a partir de várias goroutines trabalhadoras sem um `sync.Mutex` não é um bug sutil: o runtime de Go detecta isso ativamente e derruba o processo inteiro com `fatal error: concurrent map read and map write`, muitas vezes sob nada mais que carga moderada. Proteja com um `sync.Mutex` qualquer map compartilhado entre goroutines (ou `sync.RWMutex` se as leituras dominarem), ou use `sync.Map` se o padrão de acesso se encaixar.</Warning>
+
+---
+
+## Go na prática: broadcast de mensagens baseado em channels
+
+Um exemplo simples em que uma goroutine envia mensagens para muitos receptores usando channels.
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func broadcaster(ch chan string) {
+	for i := 1; i <= 3; i++ {
+		ch <- fmt.Sprintf("Message %d", i)
+		time.Sleep(500 * time.Millisecond)
+	}
+	close(ch)
+}
+
+func main() {
+	ch := make(chan string)
+	go broadcaster(ch)
+	for msg := range ch {
+		fmt.Println("Received:", msg)
+	}
+}
+```
+
+[Exercício: Broadcast em Channel](../../exercises/part2/08-channel-broadcast/main.go)
+
+<Warning title="Channels fechados e nil não são a mesma coisa que vazios">Enviar em um channel **fechado** entra em panic imediatamente com `send on closed channel`, embora receber dele continue retornando o valor zero para sempre — essa assimetria é o motivo pelo qual só o emissor deve chamar `close`. Um channel **nil** (um `chan T` deixado no valor zero, nunca inicializado com `make`) bloqueia para sempre tanto no envio quanto no recebimento; um `select` com um case de channel nil simplesmente nunca o escolhe, o que é um truque útil para "desativar" um case em tempo de execução.</Warning>
+
+---
+
+## Como Go torna a concorrência segura e fácil
+
+- **Escalonador:** o runtime de Go agenda goroutines de forma eficiente entre os núcleos de CPU.
+- **Sem threads manuais:** na maioria dos casos, não é preciso gerenciar threads do SO nem locks.
+- **Detector de corrida:** rode `go run -race` para pegar corridas de dados.
+- **Channels:** tornam a comunicação segura e explícita.
+- **Select:** espera em vários channels ao mesmo tempo — como uma central telefônica para goroutines.
+
+**Exemplo:**
+
+```go
+select {
+case msg := <-ch1:
+    fmt.Println("Received from ch1:", msg)
+case msg := <-ch2:
+    fmt.Println("Received from ch2:", msg)
+default:
+    fmt.Println("No messages yet!")
+}
+```
+
+[Exercício: Select](../../exercises/part2/08-select-statement/main.go)
+
+---
+
+## Go na prática: teste de estresse de goroutines
+
+Você consegue mesmo lançar 100.000 goroutines em Go? Sim! Aqui vai um exercício para tentar e entender por que isso funciona:
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	count := 100000
+	wg.Add(count)
+
+	for i := 0; i < count; i++ {
+		go func(n int) {
+			defer wg.Done()
+			if n == 0 {
+				fmt.Println("First goroutine running!")
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	fmt.Println("All goroutines finished!")
+}
+```
+
+[Exercício: Teste de Estresse de Goroutines](../../exercises/part2/08-goroutine-stress/main.go)
+
+**Por que Go consegue lidar com tantas goroutines?**
+- **Leves:** cada goroutine usa apenas alguns KB de memória (não megabytes como threads do SO).
+- **Pilha dinâmica:** a pilha de cada goroutine cresce e encolhe conforme necessário, começando bem pequena.
+- **Escalonador próprio:** Go tem um escalonador de runtime que multiplexa goroutines sobre poucas threads do SO (modelo M:N).
+- **Não bloqueante:** se uma goroutine espera (por exemplo, por I/O), o escalonador move outras para threads livres.
+- **Eficiência:** isso permite que Go lide com dezenas ou centenas de milhares de tarefas concorrentes sem esgotar RAM ou CPU.
+
+**Visualização (Mermaid):**
+
+```mermaid
+flowchart TD
+    subgraph Goroutines
+        G1["Goroutine 1"]
+        G2["Goroutine 2"]
+        G3["..."]
+        G100k["Goroutine 100,000"]
+    end
+    Goroutines --> Scheduler["Go Scheduler"]
+    Scheduler --> Threads["Few OS Threads\n(2, 4, 8, ...)"]
+    Threads --> CPU["CPU Cores"]
+```
+
+**Nota:**
+- Lançar 100.000 threads do SO em C/C++ derrubaria a maioria das máquinas. Em Go, 100.000 goroutines é corriqueiro.
+
+---
+
+## Resumo visual
+
+```mermaid
+flowchart TD
+    G1["Goroutine 1"] --> CH["Channel"]
+    G2["Goroutine 2"] --> CH
+    G3["Goroutine 3"] --> CH
+    CH --> Main["Main Goroutine"]
+```
+
+**Explicação:**
+- Cada goroutine pode atender um cliente ou uma tarefa diferente.
+- Channels funcionam como pipelines seguros e sincronizados para dados entre goroutines.
+- A goroutine principal pode coordenar, coletar ou transmitir mensagens.
+
+---
+
+## Fluxo de concorrência do servidor TCP
+
+```mermaid
+flowchart TD
+    Main["Main Goroutine\nListens on :8082"]
+    Main -->|"Accepts connection"| C1["Goroutine for Client 1"]
+    Main -->|"..."| Cn["Goroutine for Client n"]
+    C1 -->|"Handles Client 1"| End1["..."]
+    Cn -->|"Handles Client n"| Endn["..."]
+```
+
+**Explicação:**
+- A goroutine principal escuta novas conexões.
+- Para cada novo cliente, ela lança uma nova goroutine para cuidar da comunicação.
+- Todos os clientes são atendidos concorrentemente, então ninguém espera na fila!
+
+---
+
+## Fluxo de broadcast em channel
+
+```mermaid
+flowchart TD
+    Broadcaster["Broadcast Goroutine\nSends messages"] --> CH["Channel"]
+    CH --> R1["Receiver 1"]
+    CH --> R2["Receiver 2"]
+    CH --> R3["Receiver 3"]
+```
+
+**Explicação:**
+- A goroutine de broadcast envia mensagens para um channel.
+- Vários receptores podem ler do channel, cada um em sua própria goroutine.
+- Esse padrão é ótimo para servidores de chat, notificações ou sistemas de eventos.
+
+---
+
+## Mergulho profundo: como Go lida com concorrência massiva por baixo dos panos
+
+> "Vamos abrir a caixa-preta! O que realmente acontece quando você lança 100.000 goroutines? Como Go orquestra memória, CPU, threads do SO e escalonamento para tornar tudo isso possível?"
+
+---
+
+### O motor de concorrência de Go: passo a passo
+
+1. **Código-fonte para binário:**
+   - Você escreve código Go com instruções `go`. O compilador de Go (`gc`) traduz isso em código de máquina, embutindo o runtime de Go.
+2. **Runtime de Go:**
+   - O runtime é um conjunto de bibliotecas e um escalonador que gerenciam goroutines, memória e threads do SO.
+3. **Criação de goroutine:**
+   - Cada instrução `go` cria uma nova goroutine. Em vez de uma thread do SO, é uma estrutura minúscula (pilha de alguns KB, metadados) gerenciada por Go.
+4. **Gerenciamento dinâmico de pilha:**
+   - Goroutines começam com uma pilha pequena (2 KB). Se uma goroutine precisar de mais, o runtime aumenta a pilha automaticamente. Quando termina, a pilha encolhe — economizando RAM.
+5. **Escalonador M:N:**
+   - Go usa um escalonador M:N: M goroutines são multiplexadas em N threads do SO. O runtime decide qual goroutine roda em qual thread, e quando.
+6. **Work stealing:**
+   - Cada thread do SO (chamada de "M") tem uma fila de goroutines. Se uma thread termina seu trabalho, ela pode "roubar" goroutines de outra — mantendo todas as CPUs ocupadas.
+7. **GOMAXPROCS:**
+   - Essa variável de ambiente (padrão: número de núcleos de CPU) controla quantas threads do SO podem rodar código Go simultaneamente.
+8. **Syscalls e bloqueio:**
+   - Se uma goroutine bloqueia em I/O (por exemplo, rede, disco), o runtime a estaciona e roda outra goroutine na thread liberada. Nenhuma CPU desperdiçada!
+9. **Coletor de lixo:**
+   - O coletor de lixo de Go roda concorrentemente, limpando memória não usada sem parar todas as goroutines.
+10. **Integração com o SO:**
+    - O runtime usa primitivas do SO (threads, sinais, timers), mas esconde a complexidade de você.
+
+---
+
+### Diagrama completo do sistema: pipeline de concorrência de Go
+
+```mermaid
+flowchart TD
+    subgraph UserCode["Your Go Code"]
+        SRC["Source Code\n(go, goroutines, channels)"]
+    end
+    SRC --> Compiler["Go Compiler (gc)"]
+    Compiler --> Binary["Binary with Go Runtime"]
+    Binary -->|"Run"| Runtime["Go Runtime"]
+    Runtime -->|"Creates"| Goroutines["Goroutines (G)"]
+    Goroutines -->|"Scheduled by"| Scheduler["Go Scheduler"]
+    Scheduler -->|"Mapped to"| M["OS Threads (M)"]
+    M -->|"Run on"| P["Logical Processors (P)"]
+    P -->|"Use"| CPU["CPU Cores"]
+    Goroutines -->|"Use"| Stack["Dynamic Stacks (2KB+)"]
+    Runtime -->|"Garbage Collects"| GC["Garbage Collector"]
+    Runtime -->|"Handles"| Syscalls["Syscalls & Blocking"]
+    Syscalls --> OS["Operating System"]
+    M --> OS
+    GC --> RAM["RAM"]
+    Goroutines --> Channels["Channels"]
+    Channels --> Goroutines
+```
+
+---
+
+### O que cada componente faz
+
+- **Compilador de Go:** traduz seu código em um binário, embutindo o runtime de Go.
+- **Runtime de Go:** o coração da concorrência de Go — gerencia goroutines, escalonamento, memória e mais.
+- **Goroutines (G):** leves, gerenciadas por Go, não pelo SO. Cada uma tem sua própria pilha e metadados.
+- **Escalonador:** decide qual goroutine roda onde e quando. Usa work stealing para eficiência.
+- **Threads do SO (M):** threads reais fornecidas pelo SO. Go mapeia muitas goroutines em poucas threads.
+- **Processadores lógicos (P):** conceito interno de Go — cada P é atribuído a uma thread do SO e agenda goroutines.
+- **Núcleos de CPU:** onde a computação de fato acontece.
+- **Pilhas dinâmicas:** pilhas de goroutine crescem/encolhem conforme necessário, economizando memória.
+- **Coletor de lixo:** libera memória não usada, rodando concorrentemente com seu código.
+- **Syscalls e bloqueio:** quando uma goroutine bloqueia, Go a estaciona e roda outra — nenhuma CPU desperdiçada.
+- **Channels:** comunicação segura e sincronizada entre goroutines.
+- **RAM:** todas as pilhas de goroutine, o heap e os dados do runtime vivem aqui.
+- **Sistema operacional:** fornece threads, timers e recursos de baixo nível.
+
+---
+
+### Exemplo: o que acontece quando você roda 100.000 goroutines?
+
+1. Seu código chama `go myFunc(i)` 100.000 vezes.
+2. O runtime de Go aloca uma pilha minúscula e metadados para cada goroutine.
+3. O escalonador atribui goroutines aos processadores lógicos (P) disponíveis, que rodam em threads do SO (M).
+4. Se uma goroutine bloqueia (por exemplo, em um channel ou I/O), o escalonador a estaciona e roda outra.
+5. O coletor de lixo recupera memória conforme as goroutines terminam.
+6. Tudo isso acontece com RAM e CPU mínimas — nenhuma explosão de threads do SO!
+
+---
+
+### Por que isso é tão poderoso?
+- Você pode escrever código altamente concorrente sem se preocupar com threads, locks ou memória.
+- O runtime de Go faz o trabalho pesado: escalonamento, memória, bloqueio e limpeza.
+- É por causa desse modelo que Go é usado em servidores de alto desempenho, sistemas em nuvem e apps em tempo real.
+
+---
+
+## Mergulho profundo: como Go processa uma mensagem de rede (ponta a ponta)
+
+> "Vamos seguir uma mensagem de rede enquanto ela viaja do mundo externo, passa pelo runtime de Go, entra no seu código e volta!"
+
+---
+
+### Passo a passo: da rede para Go e de volta
+
+1. **O pacote de rede chega:**
+   - Um cliente envia um pacote TCP/UDP para o IP e a porta do seu servidor.
+2. **O sistema operacional recebe o pacote:**
+   - O kernel do SO (Windows, Linux, Mac) recebe o pacote e verifica qual processo está escutando na porta de destino.
+3. **Runtime de Go e net.Listener:**
+   - Seu programa Go, usando `net.Listen` (TCP) ou `net.ListenPacket` (UDP), registrou um socket no SO.
+   - O SO entrega o pacote ao seu processo Go por meio de um descritor de arquivo.
+4. **O escalonador de Go acorda a goroutine:**
+   - A goroutine bloqueada em `Accept()` ou `ReadFrom()` é acordada pelo runtime de Go.
+5. **Seu código Go trata os dados:**
+   - Sua função handler lê os dados, processa (por exemplo, interpreta uma requisição, atualiza estado, prepara uma resposta).
+6. **Resposta enviada:**
+   - Seu código escreve uma resposta usando `Write()` ou `WriteTo()`. O runtime de Go passa isso ao SO, que envia de volta ao cliente.
+7. **Concorrência:**
+   - Cada cliente pode ser atendido em sua própria goroutine, então muitas requisições são processadas em paralelo.
+
+---
+
+### Diagrama do ciclo de vida completo (Mermaid)
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Network
+    participant OS as Operating System
+    participant Go as Go Runtime
+    participant Goroutine as Goroutine (Your Handler)
+
+    Client->>Network: Send TCP/UDP Packet
+    Network->>OS: Deliver Packet to Host
+    OS->>Go: Pass Packet to Go Socket (fd)
+    Go->>Goroutine: Wake up on Accept()/ReadFrom()
+    Goroutine->>Goroutine: Process Data (parse, compute, etc.)
+    Goroutine->>Go: Write Response
+    Go->>OS: Pass Response to OS
+    OS->>Network: Send Packet to Client
+    Network->>Client: Deliver Response
+```
+
+---
+
+### Exemplo: servidor TCP de eco mínimo (com comentários)
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+)
+
+func main() {
+	// 1. Listen on TCP port 9000
+	ln, err := net.Listen("tcp", ":9000")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("Listening on :9000...")
+	for {
+		// 2. Accept new connection (blocks until a client connects)
+		conn, err := ln.Accept()
+		if err != nil {
+			fmt.Println("Accept error:", err)
+			continue
+		}
+		// 3. Handle each client in a new goroutine
+		go func(c net.Conn) {
+			defer c.Close()
+			buf := make([]byte, 1024)
+			for {
+				n, err := c.Read(buf) // 4. Read data from client
+				if err != nil {
+					break // Client closed connection
+				}
+				fmt.Printf("Received: %s", string(buf[:n]))
+				c.Write(buf[:n]) // 5. Echo back to client
+			}
+		}(conn)
+	}
+}
+```
+
+**O que acontece neste código?**
+- `net.Listen` pede ao SO que escute conexões TCP na porta 9000.
+- A goroutine principal bloqueia em `Accept()`, esperando novos clientes.
+- Quando um cliente se conecta, uma nova goroutine é iniciada para atendê-lo.
+- A goroutine handler lê dados, imprime e os devolve (eco).
+- O runtime de Go e o SO cuidam de todos os detalhes de baixo nível: sockets, escalonamento e memória.
+
+---
+
+### Principais conclusões
+- A rede em Go é construída em cima de sockets do SO, mas o runtime de Go torna tudo fácil e seguro.
+- Goroutines permitem atender muitos clientes ao mesmo tempo, sem gerenciamento manual de threads.
+- O escalonador e o runtime de Go cuidam de toda a complexidade — seu código permanece limpo e simples.
+- Você consegue construir servidores de rede concorrentes e de alto desempenho com apenas algumas linhas de Go!
+
+---
+
+## Gerenciamento do ciclo de vida de goroutines em servidores de longa duração
+
+Todo exemplo até aqui responde "como eu inicio uma goroutine por conexão?". Um servidor de longa duração também precisa de respostas para duas perguntas bem menos glamourosas: quando eu *paro* de iniciar novas, e como encerro as que já estão rodando?
+
+### Sabendo quando parar de criar
+
+O pool de workers acima já responde à primeira pergunta por construção — uma vez que suas `numWorkers` goroutines estão ocupadas, novas conexões esperam no channel em vez de gerar mais trabalho. Um simples `go handleConn(conn)` por conexão não tem esse teto: ele continua criando goroutines enquanto `Accept()` continuar retornando conexões. É exatamente por isso que o padrão de uma goroutine por conexão e um pool de workers importam juntos — um ensina a ferramenta, o outro ensina onde colocar um limite nela.
+
+### Encerrando de forma limpa
+
+Uma goroutine ainda rodando quando `main` retorna nunca tem a chance de se limpar — sua pilha, e o que quer que ela estivesse fazendo, simplesmente somem quando o processo sai. Para um servidor de longa duração que precisa fechar conexões de banco de dados, descarregar logs ou terminar requisições em andamento antes de um deploy, isso importa muito. Duas peças tornam um encerramento limpo possível: um sinal de que "é hora de parar", e uma forma de esperar até que cada goroutine tenha de fato reagido a ele.
+
+```go
+func run(ctx context.Context, ln net.Listener) {
+    var wg sync.WaitGroup
+    go func() {
+        <-ctx.Done()
+        ln.Close() // unblocks the Accept() below with an error
+    }()
+    for {
+        conn, err := ln.Accept()
+        if err != nil {
+            select {
+            case <-ctx.Done():
+                wg.Wait() // let in-flight handlers finish first
+                return
+            default:
+                log.Println("accept error:", err)
+                continue
+            }
+        }
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            handle(conn)
+        }()
+    }
+}
+```
+
+O sinal é um `context.Context`, cancelado por quem for o dono de `run` — coberto em detalhe no Capítulo 9 (Contexto e Cancelamento); aqui basta saber que um contexto pode ser passado por todos os handlers, e um `select` dentro de uma goroutine de longa duração pode observar `ctx.Done()` junto com seu trabalho normal. Conecte tudo em `main` com `ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)` para que Ctrl+C dispare o caminho acima, e `defer stop()` logo depois. A espera é um `sync.WaitGroup`: incrementado antes de cada `go`, marcado como concluído quando o handler retorna, com `wg.Wait()` bloqueando até a contagem chegar a zero. Repare que cancelar um contexto nunca interrompe uma chamada bloqueante por si só — ele apenas muda uma flag que seu código precisa verificar, e é por isso que a goroutine extra acima fecha o listener para de fato desbloquear `Accept`.
+
+<Warning title="Um handler bloqueado em Read sem deadline nunca retorna">`conn.Read(buf)` bloqueia até que dados cheguem, o par feche a conexão ou ocorra um erro — sem um deadline definido, um cliente que se conecta e depois fica mudo (uma rede morta, um cliente travado, um atacante deliberadamente lento) deixa essa goroutine parada em `Read` para sempre. Multiplique isso por cada cliente assim e um servidor de longa duração acumula lentamente goroutines que nunca vão sair sozinhas, não importa o quão cuidadosamente você tenha construído a lógica de encerramento acima. Chame `conn.SetReadDeadline` (ou `SetDeadline`) para que um par travado eventualmente produza um erro de timeout em vez de uma goroutine bloqueada permanentemente.</Warning>
+
+<Warning title="range sobre um channel que nunca é fechado vaza todos os leitores">`for job := range jobs` — a forma que o pool de workers anterior usa — só sai quando `jobs` está vazio e fechado; se nada nunca chama `close(jobs)`, cada goroutine trabalhadora que faz range sobre ele fica parada no recebimento para sempre, mesmo depois que o servidor logicamente parou de aceitar trabalho novo. O vazamento é silencioso: sem panic, sem crash, apenas goroutines (e toda a memória que seguram) que nunca são recuperadas até o processo sair. Quem é dono do lado emissor de um channel deve ser o responsável por fechá-lo quando não há mais valores chegando.</Warning>
+
+---
+
+## Tente você mesmo: pegando uma condição de corrida
+
+<Axiom>Goroutines são baratas de iniciar, mas uma vazada ou com corrida custa correção para sempre.</Axiom>
+
+O detector de corrida mencionado antes não é só teoria — provoque uma de propósito. Este programa tem muitas goroutines incrementando o mesmo `int` sem sincronização nenhuma:
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	counter := 0
+
+	for i := 0; i < 1000; i++ {
+		// Always Add before starting the goroutine, never inside it.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			counter++ // Unsynchronized read-modify-write: a data race
+		}()
+	}
+
+	wg.Wait()
+	fmt.Println("Counter:", counter)
+}
+```
+
+Rode com `go run main.go` algumas vezes: a contagem impressa muitas vezes fica abaixo de 1000 e muda entre execuções, porque `counter++` não é atômico. Agora rode `go run -race main.go` — Go instrumenta cada acesso à memória e reporta as duas goroutines exatas disputando `counter`, com nomes de arquivo e números de linha. Corrija protegendo o contador com um `sync.Mutex` (`mu.Lock()`/`counter++`/`mu.Unlock()`) ou trocando para `sync/atomic`, e depois confirme que `-race` fica silencioso.
+
+---
+
+## Perguntas frequentes
+
+**Se goroutines são tão baratas, por que se preocupar com um pool de workers — por que não simplesmente criar uma por conexão em todo lugar?**
+Porque "barato" não é "de graça": uma goroutine por conexão não tem teto, então uma enxurrada de clientes (ou um load balancer se comportando mal) pode gerar muito mais trabalho concorrente do que sua CPU, sua memória ou suas dependências a jusante conseguem de fato aguentar. O pool de workers limitado, apresentado antes neste capítulo, troca um pouco de código extra por um teto rígido de concorrência, transformando uma pilha ilimitada de goroutines vivas em backpressure previsível no loop de accept.
+
+**O contador impresso pelo meu programa muda entre execuções mesmo eu só iniciando goroutines e esperando por elas — o `sync.WaitGroup` está quebrado?**
+Não, o `WaitGroup` funciona exatamente como projetado; o bug quase sempre é o próprio `counter++`, que é uma leitura-modificação-escrita não atômica. Duas goroutines podem ler o mesmo valor antes de qualquer uma escrevê-lo de volta, perdendo um incremento silenciosamente — é precisamente isso que o exercício de condição de corrida acima foi feito para demonstrar, e `go run -race` vai apontar as linhas exatas em conflito.
+
+**Por que fechar o `net.Listener` ajuda a encerrar um loop de `Accept()`, se cancelar um contexto não o interrompe diretamente?**
+Porque um `context.Context` cancelado só muda uma flag interna — nada força uma chamada bloqueante como `Accept()` ou `Read()` a perceber isso. Fechar o listener, por outro lado, é uma ação real no nível do SO que faz o `Accept()` bloqueado retornar imediatamente com um erro, e é por isso que o exemplo de encerramento combina `ctx.Done()` com um `ln.Close()` explícito numa goroutine separada em vez de confiar só no contexto.
+
+**O que de fato acontece se eu esquecer de fechar um channel sobre o qual um worker está fazendo range?**
+Nada dramático, o que é exatamente o perigo: `for job := range jobs` simplesmente bloqueia para sempre quando o channel está vazio mas nunca foi fechado, então aquela goroutine trabalhadora (e tudo o que ela estiver segurando) nunca é recuperada, mesmo depois que seu servidor logicamente parou de fazer trabalho. Não há panic nem crash para te alertar — só um vazamento lento e silencioso, e é por isso que a convenção em Go é que quem é dono do lado emissor de um channel é responsável por fechá-lo.
+
+**Como o `context.Context` usado no exemplo de encerramento se conecta ao que o próximo capítulo cobre?**
+Este capítulo trata contexto só o suficiente para tornar possível um desligamento gracioso — um valor que você pode observar com `select` junto de `ctx.Done()`, propagado para dentro de cada handler. O próximo capítulo é onde cancelamento, deadlines e `context.WithTimeout`/`WithCancel` recebem um tratamento completo por si só, incluindo como propagá-los corretamente por cadeias de chamadas de função em vez de apenas o padrão de encerramento mostrado aqui.

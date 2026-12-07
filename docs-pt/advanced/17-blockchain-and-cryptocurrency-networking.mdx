@@ -1,0 +1,236 @@
+---
+id: "[4.17.0]"
+title: "Blockchain e redes de criptomoedas"
+---
+
+# Blockchain e redes de criptomoedas
+
+> "Imagine uma sala cheia de estranhos que não confiam uns nos outros, mas que todos concordam em manter uma cópia idêntica do mesmo caderno. Sempre que alguém escreve uma nova entrada, todos os outros a conferem, copiam para o próprio caderno e avisam os vizinhos. Ninguém é dono do caderno. Ninguém consegue reescrever em segredo a página de ontem sem que todos os outros percebam que a cópia deles não bate. Isso é uma blockchain — e, por baixo da criptografia, é fundamentalmente um problema de rede: como estranhos concordam sobre um único histórico compartilhado sem uma autoridade central?"
+
+## Blockchain é, em grande parte, um problema de rede peer-to-peer
+
+Tire o hype das criptomoedas e uma blockchain é um **livro-razão replicado e somente de acréscimo, mantido por uma rede peer-to-peer sem coordenador central**. Os problemas de engenharia interessantes são quase todos problemas de rede:
+
+- **Descoberta de peers** — como um nó novo encontra outros nós com quem conversar?
+- **Propagação de gossip** — quando um nó cria um novo bloco ou transação, como isso chega à rede inteira rapidamente sem que cada nó fale diretamente com todos os outros?
+- **Consenso numa rede não confiável** — se dois nós criam blocos concorrentes quase ao mesmo tempo, como a rede concorda com um único histórico canônico?
+
+Cadeias de produção reais (Bitcoin Core, go-ethereum) resolvem esses problemas em escala significativa com código maduro e amplamente testado. Este capítulo constrói um pequeno nó de blockchain de brinquedo, do zero, em Go, para tornar concretos os mecanismos subjacentes — não uma cadeia pronta para produção, mas uma ilustração real e funcional de como as peças se encaixam.
+
+## O livro-razão: blocos encadeados por hash
+
+Cada bloco contém seus dados, uma referência ao hash do bloco anterior e seu próprio hash calculado sobre tudo — incluindo o hash anterior. É esse encadeamento que torna a adulteração detectável: mudar qualquer bloco passado muda seu hash, que deixa de corresponder ao que o próximo bloco registrou, e todo nó com uma cópia da cadeia consegue ver a divergência.
+
+```go
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"time"
+)
+
+type Block struct {
+	Index     int
+	Timestamp int64
+	Data      string
+	PrevHash  string
+	Nonce     int
+	Hash      string
+}
+
+func (b *Block) computeHash() string {
+	record := fmt.Sprintf("%d%d%s%s%d",
+		b.Index, b.Timestamp, b.Data, b.PrevHash, b.Nonce)
+	sum := sha256.Sum256([]byte(record))
+	return hex.EncodeToString(sum[:])
+}
+
+// mine performs a minimal proof-of-work: increment Nonce until the hash
+// starts with `difficulty` zero characters. This is the same core idea
+// Bitcoin uses, simplified to a tiny difficulty for a teaching example.
+func (b *Block) mine(difficulty int) {
+	target := make([]byte, difficulty)
+	for i := range target {
+		target[i] = '0'
+	}
+	for {
+		b.Hash = b.computeHash()
+		if b.Hash[:difficulty] == string(target) {
+			return
+		}
+		b.Nonce++
+	}
+}
+
+func NewBlock(index int, data, prevHash string, difficulty int) *Block {
+	b := &Block{
+		Index:     index,
+		Timestamp: time.Now().Unix(),
+		Data:      data,
+		PrevHash:  prevHash,
+	}
+	b.mine(difficulty)
+	return b
+}
+```
+
+A prova de trabalho existe para tornar a criação de blocos cara de propósito: é ela que impede um nó malicioso de reescrever o histórico a baixo custo e retransmitir uma cadeia falsa mais rápido do que a real cresce.
+
+### Validando a cadeia
+
+```go
+func isChainValid(chain []*Block) bool {
+	for i := 1; i < len(chain); i++ {
+		curr, prev := chain[i], chain[i-1]
+		if curr.PrevHash != prev.Hash {
+			return false
+		}
+		if curr.Hash != curr.computeHash() {
+			return false
+		}
+	}
+	return true
+}
+```
+
+Qualquer nó que receba uma cadeia de um peer executa essa verificação antes de aceitá-la — a confiança não é presumida, ela é verificada de forma independente por cada participante.
+
+## A camada P2P: difundindo blocos por TCP
+
+A metade de rede do nó de brinquedo: cada peer mantém uma lista de conexões com outros peers e, quando cria ou recebe um novo bloco, o repassa a todos que conhece (exceto quem acabou de enviá-lo). Essa abordagem de inundação é simples e é genuinamente como funcionavam os primeiros protocolos de gossip de blockchain, só que sem as otimizações (como rastrear quais peers já viram um determinado hash de bloco) que as redes de produção adicionam para reduzir o tráfego redundante.
+
+```go
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"sync"
+)
+
+type Node struct {
+	mu    sync.Mutex
+	peers map[string]net.Conn
+	chain []*Block
+}
+
+func NewNode(genesis *Block) *Node {
+	return &Node{peers: make(map[string]net.Conn), chain: []*Block{genesis}}
+}
+
+// Listen accepts inbound peer connections and handles each on its own goroutine.
+func (n *Node) Listen(addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				continue
+			}
+			n.addPeer(conn)
+		}
+	}()
+	return nil
+}
+
+func (n *Node) addPeer(conn net.Conn) {
+	n.mu.Lock()
+	n.peers[conn.RemoteAddr().String()] = conn
+	n.mu.Unlock()
+	go n.readLoop(conn)
+}
+
+func (n *Node) Connect(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+	n.addPeer(conn)
+	return nil
+}
+
+// readLoop receives newline-delimited JSON-encoded blocks from one peer.
+func (n *Node) readLoop(conn net.Conn) {
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		var b Block
+		if err := json.Unmarshal(scanner.Bytes(), &b); err != nil {
+			continue
+		}
+		n.handleIncomingBlock(&b, conn)
+	}
+}
+
+func (n *Node) handleIncomingBlock(b *Block, from net.Conn) {
+	n.mu.Lock()
+	last := n.chain[len(n.chain)-1]
+	valid := b.PrevHash == last.Hash && b.Hash == b.computeHash()
+	if valid {
+		n.chain = append(n.chain, b)
+	}
+	n.mu.Unlock()
+
+	if valid {
+		fmt.Printf("accepted block %d\n", b.Index)
+		n.broadcast(b, from) // gossip onward to other peers
+	}
+}
+
+// broadcast forwards a block to every peer except the one it came from.
+func (n *Node) broadcast(b *Block, except net.Conn) {
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return
+	}
+	payload = append(payload, '\n')
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, conn := range n.peers {
+		if conn == except {
+			continue
+		}
+		conn.Write(payload)
+	}
+}
+```
+
+Com isso no lugar, minerar um novo bloco e chamar `node.broadcast(newBlock, nil)` o propaga para fora: cada peer que aceita o bloco o retransmite aos próprios peers e, em poucos saltos, a rede inteira converge para a mesma cadeia — o mesmo padrão de gossip que as redes reais de criptomoedas usam, só que sem a maquinaria adicional (pontuação de peers, tratamento de blocos órfãos, lógica de reorganização da cadeia) de que os sistemas de produção precisam.
+
+<Warning title="Este é um modelo didático, não uma carteira">Redes reais de criptomoedas acrescentam uma maquinaria substancial que este exemplo ignora por completo: assinatura e verificação de transações com criptografia de chave pública, uma mempool para transações pendentes, incentivos (recompensas de bloco) para mineradores, proteção contra ataques Sybil e eclipse, e tratamento de cadeias concorrentes (forks) adotando a mais longa válida. Nunca use um brinquedo feito do zero como este para guardar valor real.</Warning>
+
+## Onde Go se encaixa na infraestrutura real de blockchain
+
+Go não é uma escolha de brinquedo aqui — o **go-ethereum** (`geth`), o cliente Ethereum de referência usado por uma grande parte dos nós da rede, é escrito em Go, assim como boa parte das ferramentas ao seu redor. Sua camada de rede `devp2p` resolve exatamente os problemas de descoberta de peers e gossip esboçados acima, em escala de produção e endurecida contra anos de condições adversariais. Se você quiser ir além do nó de brinquedo deste capítulo, ler o código de descoberta e gossip do `devp2p` é um próximo passo natural — os conceitos se traduzem diretamente do que você acabou de construir.
+
+## Perguntas frequentes
+
+**A prova de trabalho deste nó de brinquedo é realmente segura o suficiente para proteger valor real?**
+Não, e o capítulo é explícito sobre isso no aviso acima — a dificuldade minúscula de `mine` e a ausência de assinatura de transações, mempool, incentivos para mineradores ou resolução de forks significam que esta é uma ilustração didática dos mecanismos, não um sistema endurecido. Cadeias reais como a que o `go-ethereum` implementa acrescentam uma maquinaria adicional substancial em cima da mesma ideia central de encadear hashes e tornar a criação de blocos cara.
+
+**Por que mudar um bloco antigo quebra a cadeia inteira em vez de apenas aquele bloco?**
+Porque o hash de cada bloco é calculado sobre os próprios dados mais o hash do bloco anterior, então alterar o bloco 3 muda o hash do bloco 3, que deixa de corresponder ao que o bloco 4 registrou como `PrevHash`. `isChainValid` percorre a cadeia verificando exatamente esse elo e, como todo nó executa essa verificação de forma independente em qualquer cadeia que um peer lhe envie, um histórico adulterado é detectável sem confiar em quem o enviou.
+
+**Preciso entender economia de criptomoedas antes deste capítulo?**
+Não — o capítulo deliberadamente remove o hype das criptomoedas para focar no problema de rede por baixo: descoberta de peers, propagação de gossip e consenso numa rede não confiável. Conceitos como recompensas de mineração e mempools são mencionados apenas para mostrar o que uma cadeia real acrescenta por cima, não como pré-requisitos para entender a camada P2P construída aqui.
+
+**A cadeia do meu nó não está convergindo com a dos peers — o que devo verificar primeiro?**
+Comece pela checagem de validade do `handleIncomingBlock`: um bloco só é aceito e retransmitido se `PrevHash` corresponder ao último hash da cadeia local e o hash do próprio bloco recalcular corretamente. Se a cadeia de um nó divergiu, mesmo que levemente (digamos, por uma condição de corrida na inicialização), todo bloco subsequente dos peers falhará nessa checagem e será descartado silenciosamente em vez de gerar um erro — vale a pena registrar `valid` explicitamente durante o debug.
+
+**Como o padrão de gossip/inundação daqui se relaciona com a forma como Bitcoin ou Ethereum realmente propagam blocos?**
+É o mesmo padrão fundamental — repassar o que você recebe a todos, exceto a quem o enviou — só que sem as otimizações que as redes reais adicionam, como rastrear quais peers já viram um determinado hash de bloco para evitar retransmissão redundante. A camada `devp2p` do `go-ethereum` resolve exatamente esse problema em escala de produção, e seu código de descoberta e gossip é uma próxima leitura natural depois que esta versão de brinquedo fizer sentido.
+
+## Principais pontos
+
+- Uma blockchain é fundamentalmente um problema de rede peer-to-peer: descoberta de peers, propagação de gossip e consenso numa rede não confiável.
+- Encadear blocos por hash (o hash de cada bloco depende do anterior) é o que torna a adulteração do histórico detectável por cada nó de forma independente.
+- A prova de trabalho torna a criação de blocos deliberadamente cara, e é isso que impede reescritas baratas do histórico.
+- Uma camada P2P mínima em Go — conexões TCP mais gossip de blocos codificados em JSON — demonstra o mesmo padrão de inundação que as redes reais de criptomoedas usam.
+- Cadeias de produção acrescentam verificação criptográfica de transações, estruturas de incentivo e resolução de forks que este exemplo de brinquedo omite de propósito; o go-ethereum é uma base de código Go real e de produção que vale a pena estudar para o quadro completo.
