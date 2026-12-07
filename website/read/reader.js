@@ -1419,6 +1419,210 @@
   });
 })();
 
+/* Selection tools: select text in a chapter to copy it, cite it, or export
+   it as a styled PNG quote card or a printable PDF. */
+(function () {
+  var content = document.querySelector('.reader-content');
+  if (!content) return;
+
+  var bar = document.createElement('div');
+  bar.className = 'sel-tools';
+  bar.hidden = true;
+  bar.innerHTML =
+    '<button type="button" data-act="copy">Copy</button>' +
+    '<button type="button" data-act="cite">Cite</button>' +
+    '<button type="button" data-act="png">PNG</button>' +
+    '<button type="button" data-act="pdf">PDF</button>';
+  document.body.appendChild(bar);
+
+  var current = '';
+
+  function hide() {
+    bar.hidden = true;
+    current = '';
+  }
+
+  function chapterTitle() {
+    var h1 = content.querySelector('section h1') || content.querySelector('h1');
+    return h1 ? h1.textContent.trim() : document.title;
+  }
+
+  function pageURL() {
+    var l = document.querySelector('link[rel="canonical"]');
+    return l ? l.getAttribute('href') : location.href;
+  }
+
+  function escapeHTML(s) {
+    var d = document.createElement('div');
+    d.textContent = s;
+    return d.innerHTML;
+  }
+
+  function show(rect) {
+    bar.hidden = false;
+    var bw = bar.offsetWidth, bh = bar.offsetHeight;
+    var left = Math.min(
+      Math.max(8, rect.left + rect.width / 2 - bw / 2),
+      window.innerWidth - bw - 8
+    );
+    var top = rect.top - bh - 8;
+    if (top < 8) top = rect.bottom + 8;
+    bar.style.left = left + 'px';
+    bar.style.top = (top + window.scrollY) + 'px';
+  }
+
+  document.addEventListener('selectionchange', function () {
+    var sel = window.getSelection();
+    var text = sel ? sel.toString().trim() : '';
+    if (!text || !sel.rangeCount) { hide(); return; }
+    var node = sel.anchorNode;
+    var el = node && node.nodeType === 3 ? node.parentElement : node;
+    if (!el || !el.closest || !el.closest('.reader-content')) { hide(); return; }
+    current = text;
+    var rect = sel.getRangeAt(0).getBoundingClientRect();
+    if (rect && (rect.width || rect.height)) show(rect);
+  });
+
+  document.addEventListener('click', function (e) {
+    if (!bar.contains(e.target)) hide();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') hide();
+  });
+  window.addEventListener('scroll', hide, { passive: true });
+  // Keep the selection alive while the toolbar handles a click.
+  bar.addEventListener('mousedown', function (e) { e.preventDefault(); });
+
+  function flash(btn, label) {
+    var old = btn.textContent;
+    btn.textContent = label;
+    setTimeout(function () { btn.textContent = old; }, 1400);
+  }
+
+  function wrap(ctx, text, maxWidth) {
+    var words = text.split(/\s+/), lines = [], line = '';
+    words.forEach(function (w) {
+      var test = line ? line + ' ' + w : w;
+      if (ctx.measureText(test).width > maxWidth && line) {
+        lines.push(line);
+        line = w;
+      } else {
+        line = test;
+      }
+    });
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  // drawCard paints a 900px-wide quote card on a canvas, in the reader's
+  // current theme colors, and returns it once fonts are ready.
+  function drawCard() {
+    return (document.fonts ? document.fonts.ready : Promise.resolve()).then(function () {
+      var cs = getComputedStyle(document.documentElement);
+      var bg = cs.getPropertyValue('--bg').trim() || '#ffffff';
+      var fg = cs.getPropertyValue('--fg').trim() || '#0a0a0a';
+      var W = 900, pad = 64, dpr = 2;
+      var quote = current.replace(/\s+/g, ' ');
+      var c = document.createElement('canvas');
+      var ctx = c.getContext('2d');
+      var bodyFont = '27px "Geist", sans-serif';
+      var metaFont = '15px "Geist Mono", monospace';
+
+      ctx.font = bodyFont;
+      var lines = wrap(ctx, quote, W - pad * 2);
+      var lineH = 40;
+      var H = pad * 2 + 60 + lines.length * lineH + 96;
+
+      c.width = W * dpr;
+      c.height = H * dpr;
+      ctx.scale(dpr, dpr);
+
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = fg;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(20.5, 20.5, W - 41, H - 41);
+
+      ctx.fillStyle = fg;
+      ctx.font = metaFont;
+      ctx.fillText('net/go.book', pad, pad + 6);
+
+      ctx.font = '64px Georgia, serif';
+      ctx.fillText('\u201c', pad - 4, pad + 62);
+
+      ctx.font = bodyFont;
+      var y = pad + 62 + 44;
+      lines.forEach(function (l) {
+        ctx.fillText(l, pad, y);
+        y += lineH;
+      });
+
+      ctx.font = metaFont;
+      ctx.globalAlpha = 0.7;
+      ctx.fillText(chapterTitle().slice(0, 70), pad, H - pad - 26);
+      ctx.fillText('Networking with Go, Made Easy \u00b7 Omar Flores Salazar',
+        pad, H - pad - 2);
+      return c;
+    });
+  }
+
+  function exportPNG() {
+    return drawCard().then(function (canvas) {
+      return new Promise(function (resolve) {
+        canvas.toBlob(function (blob) {
+          var a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'quote-' + Date.now() + '.png';
+          a.style.display = 'none';
+          // The synthetic click must not bubble: the document handler would
+          // read it as "clicked outside" and hide the toolbar.
+          a.addEventListener('click', function (ev) { ev.stopPropagation(); });
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+          resolve(a.download);
+        }, 'image/png');
+      });
+    });
+  }
+
+  function exportPDF() {
+    var w = window.open('', '_blank');
+    if (!w) return;
+    var html = '<!doctype html><html><head><meta charset="utf-8"><title>Quote</title><style>' +
+      '@page{margin:18mm}body{margin:0;font-family:Georgia,serif;color:#000}' +
+      '.card{border:1px solid #000;padding:18mm 16mm;max-width:180mm}' +
+      '.brand{font-family:monospace;font-size:10pt;letter-spacing:.08em}' +
+      '.quote{font-size:15pt;line-height:1.6;margin:14mm 0 10mm}' +
+      '.meta{font-family:monospace;font-size:8.5pt;color:#444}' +
+      '</style></head><body><div class="card"><div class="brand">net/go.book</div>' +
+      '<div class="quote">\u201c' + escapeHTML(current) + '\u201d</div>' +
+      '<div class="meta">' + escapeHTML(chapterTitle()) + '<br>Networking with Go, Made Easy \u00b7 Omar Flores Salazar<br>' +
+      escapeHTML(pageURL()) + '</div></div>' +
+      '<script>window.onload=function(){window.print()}<\/script></body></html>';
+    w.document.write(html);
+    w.document.close();
+  }
+
+  bar.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn || !current) return;
+    var act = btn.getAttribute('data-act');
+    if (act === 'copy') {
+      navigator.clipboard.writeText(current).then(function () { flash(btn, 'Copied'); });
+    } else if (act === 'cite') {
+      var apa = '\u201c' + current + '\u201d (' + chapterTitle() + '). ' +
+        'Flores Salazar, O. Networking with Go, Made Easy. ' + pageURL();
+      navigator.clipboard.writeText(apa).then(function () { flash(btn, 'Cited'); });
+    } else if (act === 'png') {
+      exportPNG().then(function () { flash(btn, 'Saved'); });
+    } else if (act === 'pdf') {
+      exportPDF();
+    }
+  });
+})();
+
 /* Newsletter signup (reader index). Endpoint is configured per-site via
    window.SUBSCRIBE_ENDPOINT; until then the form directs to the RSS feed. */
 (function () {
