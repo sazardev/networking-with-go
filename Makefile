@@ -49,6 +49,16 @@ epub-it:
 check-it:
 	$(PRETTY_PDF) check --config go-pretty-pdf-it.yml
 
+# Any other edition by language code: make check-de, pdf-fr, epub-ja ...
+check-%:
+	$(PRETTY_PDF) check --config go-pretty-pdf-$*.yml
+
+pdf-%:
+	$(PRETTY_PDF) build --config go-pretty-pdf-$*.yml --out networking-with-go-$*.pdf
+
+epub-%:
+	$(PRETTY_PDF) epub --config go-pretty-pdf-$*.yml --out networking-with-go-$*.epub
+
 diagrams:
 	go run tools/diagrams/main.go -render
 
