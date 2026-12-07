@@ -1,0 +1,368 @@
+---
+id: "[2.9.0]"
+title: "Le basi del testing con go test"
+---
+
+# Le basi del testing con go test
+
+Chiedi a un programmatore Go cosa lo ha sorpreso di più passando da un
+altro linguaggio, e dopo "niente eccezioni" la risposta successiva è spesso
+"non c'è niente da installare per scrivere un test". Nessun framework tra
+cui scegliere, nessuna assertion library su cui litigare in una pull
+request, nessun file di configurazione da sistemare prima ancora che il
+primo test parta. Hai già tutto quello che ti serve, perché è arrivato con
+lo stesso download del compilatore, già nel Capitolo 1. Questo capitolo
+parla di come usarlo.
+
+> Go tratta i test come una buona officina tratta il metro a nastro: non
+> uno strumento specializzato aggiunto dopo, ma qualcosa costruito dentro
+> la toolchain stessa, proprio accanto alla sega, pronto a controllare ogni
+> taglio prima che ti fidi.
+
+Il testing in Go non richiede alcun framework esterno per iniziare: `go test`,
+il pacchetto `testing` e una convenzione di nomi sono l'intera base. Questo
+capitolo copre come scrivere ed eseguire i test, il pattern table-driven che
+domina il codice di test Go idiomatico, e uno sguardo in avanti a `httptest`,
+su cui la Parte 2 si appoggerà pesantemente quando il codice di rete avrà
+bisogno di essere testato.
+
+## La convenzione _test.go
+
+Go riconosce come file di test qualsiasi file che termini in `_test.go`,
+escluso dall'output normale di `go build` ma compilato ed eseguito da
+`go test`. Dato un file `math.go`:
+
+```go
+package calc
+
+func Add(a, b int) int {
+	return a + b
+}
+```
+
+Il suo test vive accanto, in `math_test.go`:
+
+```go
+package calc
+
+import "testing"
+
+func TestAdd(t *testing.T) {
+	got := Add(2, 3)
+	want := 5
+	if got != want {
+		t.Errorf("Add(2, 3) = %d, want %d", got, want)
+	}
+}
+```
+
+Qui contano tre convenzioni, tutte imposte o controllate dalla toolchain:
+il file deve terminare in `_test.go`, la funzione di test deve iniziare con
+`Test` e accettare un singolo parametro `*testing.T` e — cosa molto spesso
+dimenticata — il nome della funzione dopo `Test` deve iniziare con una
+lettera maiuscola, altrimenti la toolchain non la riconoscerà affatto come
+test (`Testadd` viene ignorata in silenzio; `TestAdd` no).
+
+Esegui ogni test nel pacchetto corrente con:
+
+```sh
+go test ./...
+```
+
+```
+ok  	example.com/calc	0.002s
+```
+
+C'è qualcosa di silenziosamente soddisfacente in quel `ok` su una sola
+riga: è la stessa sensazione del primo `Hello, Go!` nel Capitolo 1, solo
+che ora è sostenuta da un'affermazione reale sulla correttezza del tuo
+codice invece che da una print statement.
+
+<Warning title="t.Errorf continua il test; t.Fatalf lo interrompe subito">`t.Errorf` registra un fallimento e lascia che il resto della funzione di test continui l'esecuzione — utile quando le asserzioni successive sono indipendenti e vuoi vederle fallire tutte insieme. `t.Fatalf` registra il fallimento e interrompe immediatamente la funzione di test corrente, cosa che conta quando una riga successiva andrebbe in panic su dati sbagliati prodotti da un passo precedente già fallito (per esempio, dereferenziando un puntatore che un passo di setup fallito ha lasciato a `nil`).</Warning>
+
+## I test table-driven
+
+Il pattern dominante nel testing Go idiomatico è il **table-driven test**:
+una slice di casi input/output atteso, eseguiti dallo stesso corpo di test
+in un ciclo. Scala molto meglio che scrivere una funzione
+`TestX_CaseY` separata per ogni scenario:
+
+```go
+func TestAdd(t *testing.T) {
+	cases := []struct {
+		name     string
+		a, b     int
+		expected int
+	}{
+		{"positives", 2, 3, 5},
+		{"negatives", -2, -3, -5},
+		{"zero", 0, 0, 0},
+		{"mixed signs", -5, 10, 5},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Add(tc.a, tc.b)
+			if got != tc.expected {
+				t.Errorf("Add(%d, %d) = %d, want %d",
+					tc.a, tc.b, got, tc.expected)
+			}
+		})
+	}
+}
+```
+
+`t.Run` registra ogni caso come **subtest** con un nome, il che ti dà tre
+vantaggi pratici insieme: lo stato pass/fail di ogni caso è riportato
+singolarmente nell'output verbose, il fallimento di un singolo caso non
+nasconde gli altri, e `-run` (sotto) può puntare a un caso specifico per
+nome.
+
+<Axiom>Un test table-driven trasforma "ho testato abbastanza casi?" in "ho aggiunto abbastanza righe?" — la parte difficile del test diventa enumerare gli scenari, non scrivere boilerplate per esercitarne uno.</Axiom>
+
+<DeepDive title="Perché i campi della struct hanno un nome, non una posizione">La tabella sopra dà un nome a ogni campo (`name`, `a`, `b`, `expected`) invece di affidarsi alla posizione nel literal della struct. Quando la tabella cresce fino a una dozzina di casi e qualcuno inserisce un nuovo campo nel mezzo della definizione della struct, i literal con nomi mantengono automaticamente corretta ogni riga, mentre quelli posizionali sposterebbero in silenzio i valori nel campo sbagliato — esattamente lo stesso ragionamento del consiglio del capitolo sulle struct di dare un nome ai campi nei literal, solo con più in gioco perché gli errori nei dati di test sono facili da trascurare.</DeepDive>
+
+## Flag utili di go test
+
+```sh
+go test -v ./...          # verbose: show every test/subtest name and result
+go test -run TestAdd ./... # run only tests matching this regex
+go test -cover ./...        # report the percentage of code exercised
+```
+
+`-run` confronta con il nome completo del test, inclusi i nomi dei subtest
+uniti da `/` — quindi `go test -run TestAdd/negatives` esegue solo quella
+riga della tabella sopra, cosa che diventa preziosa quando un pacchetto
+accumula dozzine di casi table-driven e stai inseguendo un fallimento
+specifico.
+
+```sh
+go test -v -run TestAdd/negatives ./...
+```
+
+```
+=== RUN   TestAdd
+=== RUN   TestAdd/negatives
+--- PASS: TestAdd (0.00s)
+    --- PASS: TestAdd/negatives (0.00s)
+PASS
+ok  	example.com/calc	0.002s
+```
+
+<Warning title="Un'alta percentuale di copertura non significa test corretti">`go test -cover` riporta quale frazione di *righe* è stata eseguita durante i test, non se le asserzioni su quelle righe erano significative. Un test che chiama una funzione e non controlla nulla del suo risultato può raggiungere il 100% di copertura su quella funzione verificando assolutamente niente. Tratta la copertura come uno strumento per trovare codice *non testato*, non come prova che il codice testato è corretto.</Warning>
+
+## Testare i percorsi di errore
+
+I test Go idiomatici esercitano sia il percorso di successo sia quello di
+fallimento di ogni funzione che restituisce un `error`, usando gli
+strumenti del capitolo precedente:
+
+```go
+func Divide(a, b float64) (float64, error) {
+	if b == 0 {
+		return 0, errors.New("divide by zero")
+	}
+	return a / b, nil
+}
+
+func TestDivide(t *testing.T) {
+	if _, err := Divide(10, 0); err == nil {
+		t.Error("Divide(10, 0) succeeded, want an error")
+	}
+
+	got, err := Divide(10, 2)
+	if err != nil {
+		t.Fatalf("Divide(10, 2) returned unexpected error: %v", err)
+	}
+	if got != 5 {
+		t.Errorf("Divide(10, 2) = %v, want 5", got)
+	}
+}
+```
+
+Nota il `t.Fatalf` sul secondo controllo: se `Divide(10, 2)` fallisse in
+modo inatteso, continuare a confrontare `got` con `5` produrrebbe solo un
+secondo fallimento confuso sulla cosa sbagliata (`0`, il valore zero, che
+non corrisponde a `5`) — fermarsi subito mantiene il messaggio di
+fallimento concentrato sul problema reale.
+
+## Uno sguardo in avanti: httptest
+
+La Parte 2 di questo libro costruisce veri server TCP e HTTP, e testarli
+senza un vero round trip di rete è esattamente lo scopo del pacchetto
+`net/http/httptest` della standard library. Una breve anteprima, dato che
+lo incontrerai sul serio quando il codice di rete avrà bisogno di verifica:
+
+```go
+func TestHandler(t *testing.T) {
+	req := httptest.NewRequest("GET", "/hello", nil)
+	rec := httptest.NewRecorder()
+
+	helloHandler(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if body := rec.Body.String(); body != "hello\n" {
+		t.Errorf("body = %q, want %q", body, "hello\n")
+	}
+}
+```
+
+`httptest.NewRequest` costruisce una finta `*http.Request` in memoria,
+senza alcun socket reale coinvolto, e `httptest.NewRecorder` cattura tutto
+ciò che scrive un `http.HandlerFunc` come se fosse un vero
+`http.ResponseWriter` — così puoi testare la logica esatta di un handler
+HTTP a piena velocità, senza porta in ascolto, senza connessione reale e
+senza alcuna flakiness dovuta alla rete. Tieniti stretta quella frase —
+"niente flakiness dalla rete" — perché la apprezzerai parecchio quando la
+Parte 2 ti mostrerà quante cose possono andare storte in silenzio
+attraverso una rete vera.
+
+## Una parola sui benchmark
+
+Oltre a `TestXxx`, il pacchetto `testing` riconosce le funzioni chiamate
+`BenchmarkXxx(b *testing.B)`, eseguite con `go test -bench`. Un benchmark
+chiama ripetutamente il codice sotto test, lasciando che il framework
+decida `b.N` — quante iterazioni eseguire — finché non ha una misurazione
+dei tempi stabile:
+
+```go
+func BenchmarkAdd(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		Add(2, 3)
+	}
+}
+```
+
+```sh
+go test -bench=. -benchtime=1x ./...
+```
+
+I benchmark non fanno parte del flusso di lavoro quotidiano come i test —
+li usi appositamente quando confronti due implementazioni per le
+prestazioni, non come parte routine di ogni pacchetto. Sono menzionati qui
+soprattutto perché nome e forma ti risultino familiari la prima volta che
+ne incontri uno nel codice sorgente della standard library.
+
+Un'altra funzione a forma di test che vale la pena conoscere: le funzioni
+`ExampleXxx()` con un commento finale `// Output:` vengono compilate,
+eseguite e controllate da `go test`, che confronta tutto ciò che è stampato
+su stdout con il testo nel commento:
+
+```go
+func ExampleAdd() {
+	fmt.Println(Add(2, 3))
+	// Output: 5
+}
+```
+
+Se `Add(2, 3)` stampasse mai qualcosa di diverso da `5`, questo esempio
+fallirebbe esattamente come un test normale — la differenza è che questi
+esempi vengono anche mostrati direttamente nella documentazione generata
+(`go doc`, pkg.go.dev), quindi valgono doppiamente come esempi d'uso vivi
+e verificati invece che come prosa statica che può scivolare in silenzio
+fuori data mentre il codice sotto cambia.
+
+| Concetto | Scopo |
+|---|---|
+| file `_test.go`, `TestXxx(t *testing.T)` | L'unità che `go test` scopre ed esegue |
+| `t.Errorf` | Registra un fallimento, continua a eseguire il resto del test |
+| `t.Fatalf` | Registra un fallimento, interrompe subito la funzione di test corrente |
+| `t.Run(name, func(t *testing.T){...})` | Registra un subtest con nome, riportabile singolarmente |
+| Test table-driven | Una slice di casi con nome eseguiti da un unico corpo di test condiviso |
+| `-run`, `-v`, `-cover` | Mira a test specifici, mostra dettagli, misura la copertura |
+| `httptest.NewRequest`/`NewRecorder` | Testa gli handler HTTP senza una vera connessione di rete |
+
+### Provalo tu stesso
+
+Prendi la funzione `Divide` sopra e trasforma il suo test in un vero
+test table-driven con una colonna per l'errore atteso:
+
+```go
+func TestDivideTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		a, b    float64
+		want    float64
+		wantErr bool
+	}{
+		{"even division", 10, 2, 5, false},
+		{"fractional result", 7, 2, 3.5, false},
+		{"divide by zero", 10, 0, 0, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Divide(tc.a, tc.b)
+			if tc.wantErr && err == nil {
+				t.Fatalf("Divide(%v, %v) succeeded, want error",
+					tc.a, tc.b)
+			}
+			if tc.wantErr {
+				return
+			}
+			if err != nil {
+				t.Fatalf("Divide(%v, %v) unexpected error: %v",
+					tc.a, tc.b, err)
+			}
+			if got != tc.want {
+				t.Errorf("Divide(%v, %v) = %v, want %v",
+					tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+```
+
+1. Aggiungi il test table-driven qui sopra accanto a `Divide`, esegui
+   `go test -v ./...` e conferma che tutti e tre i subtest con nome passano.
+2. Esegui `go test -run TestDivideTable/divide_by_zero -v ./...` — nota che
+   `go test` sostituisce gli spazi nei nomi dei subtest con underscore
+   quando confronta con `-run`.
+3. Rompi di proposito `Divide` (restituisci `a / b` anche quando `b == 0`,
+   lasciandole produrre `+Inf` invece di un errore) e riesegui i test —
+   conferma che il subtest "divide by zero" fallisce con un messaggio
+   chiaro che punta all'errore mancante.
+4. **Bonus:** aggiungi `go test -cover ./...` per vedere la percentuale di
+   copertura, poi aggiungi un caso che esercita un divisore negativo e nota
+   se la percentuale cambia — una buona illustrazione del fatto che la
+   copertura misura righe, non scenari.
+
+<Axiom>Un test che non hai scritto per il percorso di fallimento non è mezzo test suite — per le funzioni che restituiscono errori, è discutibilmente la metà più importante che hai saltato.</Axiom>
+
+## Domande frequenti
+
+**Serve un file `_test.go` separato per ogni file sorgente, o un solo file di test può coprire un intero pacchetto?**
+Niente nella toolchain impone una corrispondenza uno-a-uno tra `math.go` e `math_test.go` — quella convenzione esiste puramente perché gli umani trovino in fretta il test giusto, non perché `go test` la richieda. Potresti legalmente scaricare ogni test del pacchetto in un unico `all_test.go` gigante, ma dividere i test rispecchiando il file sorgente che esercitano è ciò che fa ogni codebase Go idiomatica, e vale la pena adottarlo fin dal tuo primissimo pacchetto.
+
+**Perché la mia funzione di test non è stata eseguita affatto, in silenzio?**
+La causa singola più comune è una lettera minuscola subito dopo `Test` — `func Testadd(t *testing.T)` compila benissimo e semplicemente non viene mai scoperta, perché la regola di denominazione della toolchain richiede una lettera maiuscola immediatamente dopo la parola `Test`. La seconda causa più comune è dimenticare il parametro `*testing.T` o sbagliare il suffisso del file `_test.go`; `go test -v ./...` è il modo più rapido per confermare esattamente quali test pensa che esistano.
+
+**Devo usare `t.Error` o `t.Fatal` dentro la closure `t.Run` di un test table-driven?**
+Preferisci `t.Fatalf` nel momento in cui un'asserzione successiva nello stesso subtest sarebbe priva di senso senza il successo della precedente — esattamente l'esempio `Divide` sopra, dove confrontare un risultato di errore inatteso con `5` produce un secondo fallimento confuso. `t.Errorf` è giusto quando due controlli nello stesso subtest sono davvero indipendenti e vorresti vederli fallire entrambi insieme invece di fermarti al primo.
+
+**`-cover` è qualcosa che devo inseguire fino al 100%?**
+Non di per sé — l'avvertimento di questo capitolo sul fatto che la copertura misura righe, non scenari, merita di essere preso sul serio invece che trattato come un caveat buttato lì. Un'abitudine molto migliore è guardare *quali* righe `-cover` riporta come non testate e chiederti se quel buco è un vero percorso di fallimento che hai dimenticato, invece di trattare la percentuale in sé come un punteggio da massimizzare.
+
+**Come si porta avanti nella Parte 2 lo stile di testing di questo capitolo?**
+Ogni tecnica qui — casi table-driven, testare sia il percorso di successo sia quello di errore, subtest con `t.Run` — si applica invariata quando le tue funzioni inizieranno a fare networking invece che aritmetica. L'unico nuovo strumento su cui la Parte 2 si appoggia costantemente è `httptest`, intravisto sopra, proprio perché un vero round trip TCP o HTTP è esattamente il tipo di dipendenza lenta e flaky che un buon unit test evita.
+
+### Da qui in poi
+
+Ora hai l'ultimo pezzo del flusso di lavoro Go quotidiano: scrivi il
+codice, lo esegui con `go run` mentre lo stai plasmando, lo compili con
+`go build` quando vale la pena tenerlo, e lo testi con `go test` così
+"compila" e "funziona" smettono di essere la stessa affermazione. Quel
+ciclo — scrivi, esegui, testa — è lo stesso ciclo che userai per ogni
+capitolo rimanente di questo libro, solo puntato a codice sempre più di
+rete invece che a pacchetti `calc` giocattolo.
+
+C'è ancora un'idea di questa parte che ti aspetta, ed è quella che ha reso
+Go il linguaggio d'elezione per esattamente il tipo di software di cui
+parla tutto questo libro: goroutine e channel, gli strumenti integrati di
+Go per fare molte cose insieme senza il solito groviglio di gestione
+manuale dei thread. Ogni server di rete che costruirai dalla Parte 2 in poi
+farà girare molte connessioni contemporaneamente — questo prossimo, ultimo
+capitolo di Go Fundamentals è ciò che rende quel giocoliere quasi ordinario
+invece che terrificante.

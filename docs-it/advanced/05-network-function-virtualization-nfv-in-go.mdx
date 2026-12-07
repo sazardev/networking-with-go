@@ -1,0 +1,157 @@
+---
+id: "[4.5.0]"
+title: "Virtualizzazione delle funzioni di rete (NFV) in Go"
+---
+
+# Virtualizzazione delle funzioni di rete (NFV) in Go
+
+> «Una cucina commerciale un tempo aveva bisogno di una macchina dedicata per ogni compito: un'affettatrice per il pane, un tritacarne, un'impastatrice, ognuna imbullonata al bancone, ognuna capace di fare solo il suo unico lavoro. Sostituiscile con un unico braccio robotico programmabile che può montare attrezzi diversi su richiesta, e non hai solo risparmiato spazio sul bancone – ora puoi aggiungere una nuova capacità caricando nuovo software, non comprando e collegando una nuova macchina. È questo che NFV fa a una rete. L'appliance firewall dedicata, il load balancer hardware, il router fisico nel rack: NFV trasforma ognuno di essi in un programma che gira su server commodity.»
+
+Dove SDN, trattato nel capitolo precedente, separa il *piano di controllo* dal *piano dati*, NFV pone una domanda correlata ma distinta: perché questa funzione di rete – firewall, load balancer, ottimizzatore WAN, rilevamento delle intrusioni – dovrebbe girare su una scatola fisica dedicata, in definitiva? Una Virtual Network Function (VNF) è quella stessa funzione reimplementata come software, distribuibile su una macchina virtuale o un container su hardware general-purpose, scalata in su o in giù allo stesso modo in cui scaleresti un servizio web.
+
+## L'architettura: MANO
+
+Le distribuzioni NFV in produzione sono organizzate attorno a un modello di gestione e orchestrazione solitamente chiamato **MANO**:
+
+- **VIM (Virtualized Infrastructure Manager)**: gestisce le risorse di calcolo, archiviazione e rete su cui girano le VNF – in pratica, questo ruolo è ricoperto da una piattaforma hypervisor o da un orchestratore di container come Kubernetes.
+- **VNFM (VNF Manager)**: gestisce il ciclo di vita delle singole istanze VNF – istanziare, scalare, riparare, terminare.
+- **NFVO (NFV Orchestrator)**: compone più VNF in un servizio end-to-end (una "catena di servizi", per esempio il traffico passa attraverso una VNF firewall, poi una VNF load balancer, poi raggiunge l'applicazione) e coordina il VIM e i VNFM per realizzarlo.
+
+Riconoscerai questa forma dai normali sistemi cloud-native: non è lontana da ciò che un orchestratore di container più una service mesh fanno già per carichi di lavoro applicativi stateless. Quella sovrapposizione non è una coincidenza – buona parte dell'NFV pratico dell'industria oggi esegue le VNF come Cloud-native Network Functions (CNF), cioè container gestiti da Kubernetes anziché stack di orchestrazione su misura basati su VM.
+
+## Implementazione in Go: una VNF e un VNF Manager minimale
+
+Una VNF è, a livello di codice, semplicemente un servizio di rete – lo stesso tipo di programma che hai scritto per tutto questo libro. Ecco una piccola VNF di bilanciamento del carico, che usa `net/http/httputil` per fare reverse proxy tra istanze backend – riutilizza deliberatamente la stessa forma di reverse proxy round-robin atomico dello studio di caso nel capitolo 3.24, invece di ri-derivare da zero il bilanciamento del carico; ciò che è nuovo qui è presentare quella forma come VNF: un pezzo di software che un `vnfManager` può istanziare, scalare e smantellare come qualsiasi altro carico di lavoro, al posto di un'appliance hardware dedicata.
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sync/atomic"
+)
+
+// loadBalancerVNF is the "virtual network function": a piece of pure
+// software doing a job that used to require a dedicated hardware box.
+type loadBalancerVNF struct {
+	backends []*httputil.ReverseProxy
+	counter  uint64
+}
+
+func newLoadBalancerVNF(backendURLs []string) *loadBalancerVNF {
+	lb := &loadBalancerVNF{}
+	for _, raw := range backendURLs {
+		target, err := url.Parse(raw)
+		if err != nil {
+			log.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		lb.backends = append(lb.backends, proxy)
+	}
+	return lb
+}
+
+func (lb *loadBalancerVNF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	n := atomic.AddUint64(&lb.counter, 1)
+	backend := lb.backends[n%uint64(len(lb.backends))]
+	backend.ServeHTTP(w, r)
+}
+
+func main() {
+	lb := newLoadBalancerVNF([]string{
+		"http://127.0.0.1:9001",
+		"http://127.0.0.1:9002",
+	})
+	log.Println("load-balancer VNF listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", lb))
+}
+```
+
+La parte NFV interessante non è questo proxy – è che un *manager* ora può scalare questa funzione in su e in giù programmaticamente, allo stesso modo in cui scalerebbe qualsiasi altro carico di lavoro, invece di approvvigionare un'altra appliance fisica. Un VNF manager minimale che scala le istanze backend pilotando la CLI di Docker:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"os/exec"
+)
+
+// vnfManager is a stand-in for a real VNFM: it instantiates and
+// terminates VNF instances as containers on demand.
+type vnfManager struct {
+	image string
+}
+
+func (m *vnfManager) scaleUp(instanceName string, hostPort int) error {
+	cmd := exec.Command("docker", "run", "-d",
+		"--name", instanceName,
+		"-p", fmt.Sprintf("%d:8080", hostPort),
+		m.image,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("scale up failed: %w (%s)", err, out)
+	}
+	log.Printf("started VNF instance %s on port %d\n", instanceName, hostPort)
+	return nil
+}
+
+func (m *vnfManager) scaleDown(instanceName string) error {
+	cmd := exec.Command("docker", "rm", "-f", instanceName)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("scale down failed: %w (%s)", err, out)
+	}
+	log.Printf("stopped VNF instance %s\n", instanceName)
+	return nil
+}
+
+func main() {
+	manager := &vnfManager{image: "my-org/loadbalancer-vnf:latest"}
+	if err := manager.scaleUp("lb-vnf-01", 9101); err != nil {
+		log.Fatal(err)
+	}
+	// ... later, in response to falling demand:
+	// manager.scaleDown("lb-vnf-01")
+}
+```
+
+Questo è intenzionalmente vicino a ciò che fa un VNFM reale, solo senza i descrittori formali (modelli TOSCA o ETSI NFV) che un orchestratore di produzione userebbe per descrivere i requisiti di risorse e gli hook del ciclo di vita di una VNF. Passare dalla shell alla CLI di Docker mantiene l'esempio onesto su ciò che accade davvero – avviare e fermare un processo containerizzato – senza pretendere di essere un framework di orchestrazione completo che questo capitolo non potrebbe coprire responsabilmente in poche centinaia di parole.
+
+<DeepDive title="NFV contro SDN, fianco a fianco">SDN riguarda *dove vengono prese le decisioni* – centralizzare la logica di routing e forwarding lontano dalle singole scatole. NFV riguarda *cosa sono le scatole* – sostituire le appliance dedicate con software su hardware commodity. Si compongono bene insieme: un firewall virtuale distribuito via NFV può esso stesso essere gestito da un controller SDN che dirige il traffico attraverso di esso, ed entrambe le idee convergono nelle moderne service mesh, che sono essenzialmente NFV (proxy che fanno il lavoro delle appliance di rete) combinata con SDN (un piano di controllo che programma quei proxy centralmente).</DeepDive>
+
+## Vantaggi e compromessi onesti
+
+La proposta di NFV è elasticità (creare una seconda istanza firewall in secondi, non settimane di approvvigionamento), costo (server commodity invece di hardware specializzato) e agilità (una correzione di bug o una nuova funzionalità è un rilascio software, non un aggiornamento hardware). Il compromesso è la prestazione: un ASIC progettato apposta in un firewall hardware avrà più throughput di un equivalente software che esegue la stessa logica su una CPU general-purpose, soprattutto a frequenze di pacchetti molto alte. La maggior parte delle distribuzioni reali accetta quel compromesso ovunque tranne nel piccolo insieme di posti (router di core, collegamenti a throughput estremamente alto) dove conta ancora, e quel confine continua a spostarsi a favore del software man mano che CPU, tecniche di kernel bypass (come DPDK) e smart NIC migliorano.
+
+<Warning title="Questo esempio gestisce container, non il percorso di rete stesso">Reindirizzare davvero il traffico attraverso una catena di VNF (così che i pacchetti fluiscano davvero dal firewall al load balancer all'applicazione) richiede cablaggio aggiuntivo – regole di networking dei container, una service mesh o un controller SDN come quello del capitolo precedente. Il manager qui sopra mostra il controllo del ciclo di vita; il concatenamento di servizi in produzione ha bisogno del cablaggio del piano dati corrispondente.</Warning>
+
+## Domande frequenti
+
+**Il `loadBalancerVNF` di questo capitolo è davvero una VNF, o solo un normale reverse proxy Go?**
+È entrambe le cose, e questo è il punto – una VNF non è qualche esotico nuovo tipo di software, è esattamente il tipo di servizio di rete che hai scritto per tutto questo libro, semplicemente distribuito e gestito come distribuiresti qualsiasi altro carico di lavoro invece che imbullonato a una scatola hardware dedicata. Il codice `httputil.ReverseProxy` qui non fa nulla di speciale; ciò che lo rende una VNF è che un `vnfManager` può istanziarlo e scalarlo programmaticamente, allo stesso modo in cui un load balancer hardware un tempo richiedeva un ciclo di approvvigionamento invece di una chiamata di funzione.
+
+**Chiamare `scaleUp` reindirizza davvero il mio traffico attraverso la nuova istanza VNF?**
+No, e il box Warning alla fine di questo capitolo è esplicito su quel divario. `vnfManager.scaleUp` avvia un container e nulla più – far fluire davvero i pacchetti dal firewall al load balancer all'applicazione richiede cablaggio aggiuntivo del piano dati, che siano regole di networking dei container, una service mesh o un controller SDN come quello del capitolo precedente. Controllo del ciclo di vita e instradamento del traffico sono problemi separati, e questo esempio risolve solo il primo.
+
+**Perché il VNF manager passa dalla shell alla CLI di Docker invece di usare una vera API di orchestrazione?**
+Perché il capitolo mantiene deliberatamente l'esempio onesto su ciò che accade davvero – avviare e fermare un processo containerizzato – invece di pretendere di essere un framework di orchestrazione completo in stile TOSCA/ETSI che richiederebbe molto più di qualche centinaio di parole per essere coperto responsabilmente. Un VNFM di produzione descriverebbe le VNF con descrittori formali e piloterebbe l'API di una vera piattaforma di container, ma l'azione sottostante è la stessa operazione sul ciclo di vita mostrata qui.
+
+**In che modo NFV è diverso dal materiale SDN del capitolo precedente se entrambi prevedono un controller centrale?**
+Il box DeepDive che li confronta fianco a fianco lo mette con precisione: SDN riguarda dove vengono prese le decisioni, centralizzando la logica di routing e forwarding lontano dai singoli switch, mentre NFV riguarda cosa sono le scatole, sostituendo le appliance dedicate con software su hardware commodity. Si compongono invece di competere – un firewall virtuale distribuito via NFV può esso stesso essere diretto da un controller SDN, e le moderne service mesh sono essenzialmente entrambe le idee convergenti in un unico sistema.
+
+**Una VNF software non sarà sempre più lenta dell'appliance hardware dedicata che sostituisce?**
+Per il throughput grezzo all'estremo, spesso sì – un ASIC progettato apposta in un firewall hardware avrà più throughput di un equivalente software che fa la stessa logica su una CPU general-purpose, in particolare a frequenze di pacchetti molto alte. Ma la maggior parte delle distribuzioni reali accetta quel compromesso ovunque tranne in un piccolo insieme di posti come i router di core o i collegamenti a throughput estremamente alto, e quel confine continua a spostarsi a favore del software man mano che CPU, tecniche di kernel bypass come DPDK e smart NIC continuano a migliorare.
+
+## Punti chiave
+
+- NFV sostituisce le appliance hardware dedicate – firewall, load balancer, router – con software che gira su server commodity, distribuibile e scalabile come qualsiasi altro carico di lavoro.
+- L'NFV in produzione è organizzato attorno a MANO: un VIM che gestisce l'infrastruttura, un VNFM che gestisce i cicli di vita delle VNF e un NFVO che compone le VNF in catene di servizi.
+- Una VNF è ordinario codice di networking Go; ciò che la rende una VNF è che un manager può istanziarla, scalarla e smantellarla programmaticamente invece di approvvigionare hardware.
+- Avviare o fermare il container di una VNF non è lo stesso che reindirizzare il traffico attraverso di esso – il concatenamento di servizi reale richiede cablaggio aggiuntivo del piano dati.
+- SDN riguarda dove vengono prese le decisioni; NFV riguarda cosa sono le scatole. Si compongono insieme, e le moderne service mesh sono essenzialmente entrambe le idee convergenti.

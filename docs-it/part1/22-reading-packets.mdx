@@ -1,0 +1,190 @@
+---
+id: "[1.22.0]"
+title: "Leggere i pacchetti: hex, header e cosa dice davvero il filo"
+---
+
+# Leggere i pacchetti: hex, header e cosa dice davvero il filo
+
+> "È più complicato di quanto pensi."
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+I log ti dicono cosa un'applicazione credeva. Una cattura di pacchetti ti dice cosa ha davvero attraversato il filo. Quando i due non concordano — e succede spesso — vince la cattura. Leggere i pacchetti è la cosa più vicina a un debugger che il networking abbia: mostra l'handshake che è fallito, la ritrasmissione che ha bloccato una richiesta, il TTL scaduto e il frame che non è mai stato confermato.
+
+Questo capitolo è una guida pratica per chi decodifica. Parte da un hex dump e attraversa gli header Ethernet, IPv4, TCP e UDP campo per campo, con le formule che collegano lunghezze, offset e velocità. Poi trasforma gli header in un metodo per leggere un'intera conversazione: handshake, numeri di sequenza, finestra, ritrasmissioni e chiusura. Non si presume alcuna esperienza con strumenti di cattura; l'obiettivo è che un muro di hex smetta di essere opaco.
+
+### Perché l'hex
+
+Le catture di pacchetti sono byte. Uno strumento può renderizzarle come un albero di campi con un nome, ma sotto sta leggendo offset e lunghezze. Imparare a leggere i byte da soli è ciò che ti permette di fidarti dell'albero, individuare un pacchetto malformato e capire perché un filtro che sembrava corretto non ha trovato nulla.
+
+Un hex dump raggruppa i byte in righe, di solito 16 per riga, con una colonna di offset a sinistra. Gli offset sono esadecimali, non decimali, perché i protocolli sono definiti in potenze di due. Il primo byte di un frame è l'offset `0x0000`; il quattordicesimo è `0x000d`.
+
+### L'header Ethernet
+
+Un frame Ethernet inizia con 14 byte prima del payload:
+
+```
+Offset  Size  Field
+0x00    6     Destination MAC
+0x06    6     Source MAC
+0x0c    2     EtherType
+0x0e    ...   Payload
+```
+
+L'EtherType è il demultiplexer: `0x0800` significa IPv4, `0x86DD` significa IPv6, `0x0806` significa ARP, `0x8100` significa che segue un tag VLAN 802.1Q. Se il tipo è `0x8100`, i quattro byte successivi sono il tag VLAN, e il vero EtherType viene dopo. Questo è il motivo per cui una cattura di un frame con tag sembra avere quattro byte in più tra gli indirizzi MAC e l'header IP.
+
+Il frame check sequence (FCS) sono quattro byte alla fine, ma la maggior parte degli strumenti di cattura lo rimuove o lo riporta separatamente. Se la tua cattura mostra un frame più corto di 60 byte senza padding, la NIC o il punto di cattura potrebbe aver rimosso il padding.
+
+### L'header IPv4
+
+IPv4 inizia all'offset `0x0e` in un frame Ethernet senza tag. Il suo header minimo è di 20 byte:
+
+```
+0x00  Version (4) | IHL (4)
+0x01  DSCP (6)    | ECN (2)
+0x02  Total Length (16)
+0x04  Identification (16)
+0x06  Flags (3)   | Fragment Offset (13)
+0x08  TTL (8)     | Protocol (8)
+0x0a  Header Checksum (16)
+0x0c  Source Address (32)
+0x10  Destination Address (32)
+```
+
+L'**IHL** conta parole da 32 bit, quindi la lunghezza dell'header in byte è `IHL × 4`. Cinque è il minimo (20 byte); quindici è il massimo (60 byte) quando sono presenti le opzioni. La **Total Length** conta l'header IP più il suo payload, non l'header Ethernet. Quindi:
+
+**Formula:** byte di payload IP = Total Length − (IHL × 4).
+
+Il campo **Protocol** dice cosa c'è dentro: 6 è TCP, 17 è UDP, 1 è ICMP, 58 è ICMPv6. Il **TTL** viene decrementato da ogni router; una cattura presa dopo diversi hop mostra un valore più piccolo di quello impostato dal mittente. I **flags** includono Don't Fragment (DF) e More Fragments (MF); l'offset a 13 bit è in unità da 8 byte.
+
+### L'header TCP
+
+TCP inizia dopo l'header IP. Il suo header minimo è di 20 byte:
+
+```
+0x00  Source Port (16)      | Destination Port (16)
+0x04  Sequence Number (32)
+0x08  Acknowledgment Number (32)
+0x0c  Data Offset (4) | Reserved (3) | Flags (9)
+0x0e  Window (16)
+0x10  Checksum (16)         | Urgent Pointer (16)
+0x14  Options (variable)
+```
+
+Il **Data Offset** conta parole da 32 bit, quindi la lunghezza dell'header TCP è `Data Offset × 4`. I flag sono quelli che già conosci: SYN, ACK, FIN, RST, PSH, URG e i più recenti ECE/CWR per la notifica di congestione. Il **Window** è la finestra di ricezione prima dello scaling; se l'handshake ha negoziato un'opzione di window scale, la finestra effettiva è `Window × 2^shift`.
+
+**Formula:** byte di payload TCP = payload IP − (Data Offset × 4).
+
+I numeri di sequenza contano byte, non pacchetti. Il primo byte di dati dopo il SYN consuma il numero di sequenza `ISN + 1`. Un numero di ACK è il prossimo byte che il mittente si aspetta, il che rende gli acknowledgment cumulativi: un solo ACK può coprire molti segmenti.
+
+### L'header UDP
+
+UDP è piacevolmente piccolo: otto byte.
+
+```
+0x00  Source Port (16) | Destination Port (16)
+0x04  Length (16)      | Checksum (16)
+```
+
+La **Length** copre l'header UDP più il payload, quindi il payload è `Length − 8`. Il checksum è opzionale in IPv4 e obbligatorio in IPv6.
+
+### Una decodifica passo per passo
+
+Ecco un SYN Ethernet + IPv4 + TCP costruito a mano. I byte di checksum sono segnaposto così l'aritmetica resta leggibile; tutto il resto è reale.
+
+```
+3c 22 fb aa bb cc 3c 22 fb 11 22 33 08 00
+45 00 00 28 1c 46 40 00 40 06 00 00 c0 a8 01 0a c0 a8 01 14
+c8 3e 01 bb 00 00 00 01 00 00 00 00 50 02 20 00 00 00 00 00
+```
+
+Decodificalo in ordine:
+
+| Byte | Campo | Valore |
+|---|---|---|
+| `3c 22 fb aa bb cc` | Destination MAC | `3c:22:fb:aa:bb:cc` |
+| `3c 22 fb 11 22 33` | Source MAC | `3c:22:fb:11:22:33` |
+| `08 00` | EtherType | IPv4 |
+| `45` | Version / IHL | IPv4, 5 parole (20 byte) |
+| `00` | DSCP / ECN | Predefinito |
+| `00 28` | Total Length | 40 byte |
+| `1c 46` | Identification | `0x1c46` |
+| `40 00` | Flags / Offset | Don't Fragment, offset 0 |
+| `40` | TTL | 64 |
+| `06` | Protocol | TCP |
+| `00 00` | Checksum | Segnaposto |
+| `c0 a8 01 0a` | Source IP | `192.168.1.10` |
+| `c0 a8 01 14` | Destination IP | `192.168.1.20` |
+| `c8 3e` | Source Port | 51262 |
+| `01 bb` | Destination Port | 443 |
+| `00 00 00 01` | Sequence | 1 |
+| `00 00 00 00` | Acknowledgment | 0 |
+| `50` | Data Offset | 5 parole (20 byte) |
+| `02` | Flags | SYN |
+| `20 00` | Window | 8192 |
+| `00 00` | Checksum | Segnaposto |
+| `00 00` | Urgent Pointer | 0 |
+
+Due controlli aritmetici confermano la decodifica. La lunghezza totale IP è 40, l'header IP è 20, quindi il payload IP è di 20 byte. Il data offset TCP è 5 parole, quindi l'header TCP è di 20 byte. Il payload TCP è quindi zero — esattamente ciò che un SYN dovrebbe trasportare.
+
+### Leggere un'intera conversazione
+
+Gli header sono il vocabolario; una conversazione è la frase. Leggi una cattura in questo ordine:
+
+1. **Trova la 5-tupla.** IP di origine e destinazione, porta di origine e destinazione, e protocollo. Tutto il resto è rumore finché non hai il flusso.
+2. **Trova l'handshake.** SYN, SYN-ACK, ACK. Se l'handshake non si completa mai, il problema è prima di qualsiasi dato applicativo.
+3. **Segui i numeri di sequenza.** Un buco significa perdita; un numero di sequenza ripetuto significa ritrasmissione; un ACK che non avanza mai significa che il ricevente non sta ricevendo dati.
+4. **Osserva la finestra.** Una finestra a zero o che si restringe significa che il ricevente è il collo di bottiglia. Una finestra grande con poco in volo di solito significa che è il mittente o la rete a limitare.
+5. **Guarda i tempi.** Il time to first byte, il tempo tra richiesta e risposta e i timeout di ritrasmissione ti dicono se il ritardo è della rete, del server o del client.
+6. **Leggi la chiusura.** FIN/ACK da entrambi i lati è pulito. RST è un abort; scopri quale lato l'ha inviato e perché.
+
+| Sintomo | Cosa significa di solito |
+|---|---|
+| Numeri di sequenza ripetuti | Ritrasmissione dopo perdita o timeout |
+| ACK duplicati | Consegna fuori ordine o un segmento mancante |
+| Finestra zero | L'applicazione ricevente non sta leggendo |
+| RST dopo SYN | Porta chiusa o firewall che rifiuta |
+| ICMP unreachable | Problema di routing o di policy prima del servizio |
+| Pacchetti IP frammentati | MTU non corrispondente o un mittente che ignora il PMTUD |
+| Molti pacchetti piccoli | Nagle disabilitato, o un'applicazione che scrive troppo spesso |
+
+### Punti di cattura e filtri
+
+Dove catturi determina cosa vedi. Catturare sul client mostra la richiesta che parte e la risposta che arriva; catturare sul server mostra l'opposto; una mirror port o un tap mostra ciò che è davvero sul filo. Ogni punto di osservazione può mostrare una verità diversa, soprattutto quando sono coinvolti NAT, TLS o offload.
+
+I filtri utili restringono per host, porta e protocollo, poi per flag TCP o numero di sequenza. Un filtro di cattura (BPF, applicato dal kernel) è più economico di un display filter, ma un display filter è più facile da iterare. Mantieni la cattura abbastanza lunga da includere l'handshake e la chiusura; una cattura che inizia a metà flusso è molto più difficile da leggere.
+
+**Formula:** throughput = byte × 8 / secondi. Una risposta da 10 MB che impiega 0,8 s è circa 100 Mbps, indipendentemente da ciò che dichiara il link.
+
+<Warning title="Cattura solo il traffico che sei autorizzato a catturare">Le catture di pacchetti contengono credenziali, token, dati personali e il contenuto completo dei protocolli non cifrati. Cattura sui tuoi sistemi, in un laboratorio o con autorizzazione esplicita. Conserva le catture in modo sicuro ed eliminale quando l'indagine è finita. "Era sul filo" non è una giustificazione legale o etica.</Warning>
+
+<Axiom>Una cattura è una prova, non una narrazione. Leggi i campi, controlla l'aritmetica e lascia che sia il pacchetto a dirti cosa è successo.</Axiom>
+
+## Domande frequenti
+
+**Perché la mia cattura mostra un pacchetto più grande dell'MTU?**
+Perché la cattura è stata presa sull'host dopo il segmentation offload. La NIC non aveva ancora diviso il buffer grande in frame della dimensione del filo. Cattura sulla NIC o disabilita TSO/GSO per vedere i pacchetti reali.
+
+**Perché vedo errori di checksum su pacchetti che funzionano?**
+Il checksum offload può lasciare il campo checksum incompleto nella cattura, con la NIC che lo completa dopo. Un errore di checksum in una cattura sull'host è spesso un artefatto, non un errore reale.
+
+**Come leggo una conversazione TLS?**
+Puoi leggere i metadati dell'handshake — versioni, SNI, dimensioni dei certificati, alert — senza decifrare i dati applicativi. Per vedere il testo in chiaro ti servono le chiavi di sessione, cosa appropriata solo su sistemi che controlli.
+
+**Qual è l'errore più comune nella lettura dei pacchetti?**
+Presumere che il punto di cattura veda ciò che vede il filo. NAT, proxy, offload e firewall locali cambiano tutti il pacchetto tra l'applicazione e il link fisico.
+
+### Per approfondire
+
+- [RFC 791 — Internet Protocol](https://www.rfc-editor.org/rfc/rfc791) e [RFC 793 — Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc793)
+- [RFC 768 — User Datagram Protocol](https://www.rfc-editor.org/rfc/rfc768)
+- W. Richard Stevens, *TCP/IP Illustrated, Volume 1*, capitoli sugli header IP, TCP e UDP.
+- La Wireshark User's Guide e il manuale di `tshark`.
+- La pagina di manuale di `tcpdump`, in particolare i filtri di cattura e la snapshot length.
+- Charles M. Kozierok, *The TCP/IP Guide*, per i diagrammi degli header e le spiegazioni campo per campo.
+
+### Curiosità e note
+
+- Un frame Ethernet di dimensione minima è di 64 byte FCS incluso. A 10 Gbps, questo equivale a circa 14,88 milioni di frame al secondo — spesso il vero limite è la frequenza dei pacchetti, non il bit rate.
+- I numeri di sequenza TCP contano byte, non pacchetti. Un segmento da 1.460 byte avanza il numero di sequenza di 1.460.
+- Il checksum IPv4 copre solo l'header, non il payload. I checksum TCP e UDP coprono uno pseudo-header più il payload.
+- I tre pannelli di Wireshark — lista dei pacchetti, albero dei dettagli e byte — sono tre viste dello stesso spazio di offset. Imparare gli offset rende più veloce l'uso degli altri due pannelli.

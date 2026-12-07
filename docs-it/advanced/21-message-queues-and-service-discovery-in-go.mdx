@@ -1,0 +1,199 @@
+---
+id: "[4.21.0]"
+title: "Code di messaggi e service discovery in Go"
+---
+
+# Code di messaggi e service discovery in Go
+
+> "Il caso di studio del server di chat menzionava un message bus che sostituisce un channel in-process quando un singolo processo non riesce più a reggere ogni connessione. Questo capitolo è quel message bus, reso concreto — più l'altra metà del gestire molti piccoli servizi: come ciascuno trova gli altri, quando "l'indirizzo" non è più una riga fissa in un file di configurazione."
+
+## Perché esistono le code di messaggi
+
+Ogni esempio client/server visto finora in questo libro ha un programma che parla direttamente con un altro: un dial, una richiesta, una risposta. Funziona bene quando entrambi i lati sono attivi nello stesso momento e il chiamante può permettersi di aspettare. Si rompe nel momento in cui un sistema cresce oltre una manciata di processi:
+
+- **Disaccoppiamento nel tempo.** Un produttore che pubblica un evento non dovrebbe dover sapere o preoccuparsi se ogni consumatore è in esecuzione in quel momento — un consumatore in mezzo a un deploy dovrebbe poter recuperare quando torna, invece di perdere tutto ciò che è successo mentre era giù.
+- **Assorbire i burst.** Un picco improvviso di lavoro in arrivo (un'ondata di ordini, un batch job) può essere scritto subito in una coda e svuotato dai consumatori al ritmo che riescono a sostenere, invece di bloccare ogni produttore o far cadere ogni consumatore.
+- **Fan-out.** Lo stesso evento — "ordine effettuato" — spesso deve innescare diverse reazioni indipendenti (inviare un'email, aggiornare l'inventario, notificare l'analytics) senza che il produttore ne conosca nessuna singolarmente.
+
+Una coda di messaggi è l'infrastruttura che rende possibile tutto questo: i produttori vi pubblicano messaggi, i consumatori li leggono, e la coda stessa gestisce buffering, consegna e (a seconda del sistema) ordinamento e durabilità.
+
+<Axiom>Una richiesta diretta è una promessa che l'altra parte sta ascoltando proprio ora. Una coda trasforma quella promessa in "ascolterà prima o poi" — e prima o poi spesso basta.</Axiom>
+
+### I tre grandi, e perché questo capitolo ne sceglie uno
+
+- **Kafka** è un log distribuito costruito per throughput molto elevato e replay a lungo termine — i consumatori tengono traccia della propria posizione (un offset) in un log append-only, così più gruppi di consumatori possono rieseguire gli stessi dati in modo indipendente. Comune nelle pipeline di event-sourcing e analytics.
+- **RabbitMQ** implementa AMQP: un broker con logica di routing (exchange, code, binding), acknowledgment e garanzie di consegna per messaggio — una buona scelta quando le regole di routing dei messaggi contano più del throughput grezzo.
+- **NATS** è un sistema di messaggistica leggero e ad alte prestazioni scritto in Go, con una libreria client (`nats.go`) che sembra un'estensione naturale degli idiomi del pacchetto `net` usati in tutto il libro. Questo capitolo costruisce codice funzionante proprio su NATS, perché la sua API si mappa direttamente su concetti già trattati — publish, subscribe, request/reply — senza un pesante modello di configurazione del broker che si frapponga ai concetti di networking stessi. La stessa forma publish/subscribe si applica concettualmente a Kafka e RabbitMQ; cambiano solo la libreria client e le garanzie di consegna.
+
+## Implementazione in Go: publish/subscribe con NATS
+
+Avviare un server NATS locale per questi esempi è un solo comando: `docker run -p 4222:4222 nats:latest`, oppure `go install github.com/nats-io/nats-server/v2@latest && nats-server`.
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/nats-io/nats.go"
+)
+
+func main() {
+	nc, err := nats.Connect(nats.DefaultURL) // "nats://127.0.0.1:4222"
+	if err != nil {
+		panic(err)
+	}
+	defer nc.Close()
+
+	// Subscribe first: a subscription only sees messages published
+	// after it exists, the same "start listening before events can
+	// arrive" ordering that matters for any pub/sub system.
+	sub, err := nc.Subscribe("orders.created", func(msg *nats.Msg) {
+		fmt.Printf("received: %s\n", string(msg.Data))
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer sub.Unsubscribe()
+
+	if err := nc.Publish("orders.created", []byte(`{"id": 42}`)); err != nil {
+		panic(err)
+	}
+
+	// Flush blocks until every buffered message has actually been
+	// written to the connection — without it, main can return and
+	// close nc before the publish and the async subscription
+	// callback both had a chance to run.
+	nc.Flush()
+}
+```
+
+<DeepDive title="I subject invece dei nomi di coda">NATS instrada i messaggi per **subject** — una stringa separata da punti come `orders.created` — invece che per una coda creata esplicitamente in anticipo. I subscriber possono anche usare wildcard: `orders.*` corrisponde a `orders.created` e `orders.cancelled` ma non a `orders.created.eu`, mentre `orders.>` corrisponde a qualsiasi numero di token finali. È più vicino al routing basato su topic offerto da un sistema pub/sub che a una coda point-to-point.</DeepDive>
+
+<Warning title="Il NATS semplice è a consegna at-most-once">Il publish/subscribe di base mostrato sopra non ha persistenza: se nessun subscriber è connesso quando viene pubblicato un messaggio, quel messaggio è perso, e un subscriber che va in crash durante l'elaborazione perde tutto ciò che non aveva finito. Per una consegna at-least-once con storage durevole e replay, NATS offre **JetStream**, un livello di persistenza costruito sopra lo stesso protocollo core — la scelta giusta quando perdere un messaggio durante una breve interruzione di un consumatore è inaccettabile.</Warning>
+
+## Implementazione in Go: request/reply
+
+Oltre alla pubblicazione fire-and-forget, NATS supporta un pattern request/reply costruito sugli stessi primitivi — utile per chiamate in stile RPC senza dover avviare un server dedicato per ogni servizio chiamato:
+
+```go
+// Responder: answers any request on "time.now" with the current time.
+sub, _ := nc.Subscribe("time.now", func(msg *nats.Msg) {
+	nc.Publish(msg.Reply, []byte(time.Now().Format(time.RFC3339)))
+})
+defer sub.Unsubscribe()
+
+// Caller: publishes a request and blocks for a reply, bounded by
+// a timeout — the same "don't wait forever" discipline the context
+// chapter applied to every other blocking network call in this book.
+resp, err := nc.Request("time.now", nil, 2*time.Second)
+if err != nil {
+	fmt.Println("no reply:", err)
+} else {
+	fmt.Println("server time:", string(resp.Data))
+}
+```
+
+Sotto il cofano, `Request` genera un reply subject unico e temporaneo, vi si sottoscrive, pubblica la richiesta con quel subject allegato come `msg.Reply`, e aspetta — il responder qui sopra non ha mai bisogno di sapere che sta avvenendo un request/reply; pubblica semplicemente sul reply subject che gli è stato passato.
+
+## Perché la service discovery è un problema separato
+
+Una coda di messaggi risolve "come fanno questi processi a scambiarsi dati senza essere entrambi attivi nello stesso momento". Non risolve un problema correlato ma distinto: quando un servizio deve chiamare direttamente *un altro servizio specifico* — un'API HTTP, un endpoint gRPC — come trova l'indirizzo corrente di quel servizio? Nei capitoli precedenti del libro ogni indirizzo era una stringa letterale: `"localhost:8080"`, `"example.com:443"`. Funziona su una singola macchina. Crolla nel momento in cui i servizi girano su molte macchine che scalano su e giù, vengono riprogrammate da un orchestratore e cambiano continuamente indirizzo IP — esattamente l'ambiente di deployment descritto dai container del capitolo sul deployment e dai prossimi capitoli su Docker/Kubernetes.
+
+La **service discovery** è il meccanismo che risponde a "dove si trova `orders-service` in questo momento" senza codificare una risposta che diventa obsoleta.
+
+### Due approcci comuni
+
+- **Discovery basata su DNS.** La forma più semplice: un nome come `orders-service.default.svc.cluster.local` si risolve, tramite il DNS della piattaforma stessa, verso l'istanza (o le istanze) attualmente sane — è esattamente così che funziona la service discovery interna di Kubernetes, riusando la macchina `net.LookupHost`/`net.Resolver` del capitolo DNS senza bisogno di alcuna libreria client aggiuntiva.
+- **Un registry di servizi dedicato**, come Consul o etcd, dove i servizi si registrano attivamente all'avvio e si deregistrano (o vengono espulsi) allo spegnimento o dopo health check falliti, e i chiamanti interrogano direttamente il registry invece di affidarsi al solo DNS. Questo offre metadati più ricchi (versioni, tag, stato di salute) di quanto possa portare un semplice record DNS.
+
+## Implementazione in Go: registrarsi con Consul
+
+L'API HTTP di Consul ha un client Go ufficiale, `github.com/hashicorp/consul/api`. Un servizio si registra una volta all'avvio:
+
+```go
+package main
+
+import (
+	"fmt"
+
+	consul "github.com/hashicorp/consul/api"
+)
+
+func registerService(name string, port int) error {
+	client, err := consul.NewClient(consul.DefaultConfig())
+	if err != nil {
+		return err
+	}
+
+	healthURL := fmt.Sprintf("http://localhost:%d/health", port)
+	registration := &consul.AgentServiceRegistration{
+		ID:   fmt.Sprintf("%s-%d", name, port),
+		Name: name,
+		Port: port,
+		Check: &consul.AgentServiceCheck{
+			HTTP:                           healthURL,
+			Interval:                       "10s",
+			DeregisterCriticalServiceAfter: "1m",
+		},
+	}
+	return client.Agent().ServiceRegister(registration)
+}
+```
+
+Il `Check` incorporato riusa esattamente il pattern dell'endpoint di health check del caso di studio sul load balancer — Consul interroga `/health` ogni 10 secondi e smette di annunciare questa istanza nel momento in cui fallisce, lo stesso comportamento "i backend non sani smettono di ricevere traffico", solo implementato dal registry invece che da un `healthCheckLoop` scritto a mano.
+
+## Implementazione in Go: scoprire un servizio
+
+Un chiamante cerca le istanze sane di un servizio per nome invece di codificare un indirizzo:
+
+```go
+func discoverService(name string) ([]string, error) {
+	client, err := consul.NewClient(consul.DefaultConfig())
+	if err != nil {
+		return nil, err
+	}
+
+	// The `true` argument filters to only instances currently passing
+	// their health check — the discovery-side mirror of the
+	// registration-side Check configured above.
+	entries, _, err := client.Health().Service(name, "", true, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var addrs []string
+	for _, entry := range entries {
+		addrs = append(addrs, fmt.Sprintf(
+			"%s:%d", entry.Service.Address, entry.Service.Port,
+		))
+	}
+	return addrs, nil
+}
+```
+
+<DeepDive title="Sembra molto la lista di backend del load balancer, e non è un caso">`discoverService` che restituisce una slice di indirizzi ha deliberatamente la stessa forma del campo `[]*backend` sul tipo `loadBalancer` del capitolo sui casi di studio. Un load balancer di produzione di solito chiama qualcosa come `discoverService` a intervalli regolari invece di ricevere all'avvio una lista statica di backend codificata — service discovery e load balancing risolvono problemi adiacenti, e combinarli (scopri l'insieme corrente, poi round-robin o health check al suo interno) è la forma tipica di uno reale.</DeepDive>
+
+<Warning title="Un registry giù non dovrebbe abbattere tutti i chiamanti in una volta">Se un chiamante interroga Consul (o etcd) a ogni singola richiesta e il registry diventa temporaneamente irraggiungibile, quel guasto abbatte ora ogni servizio che ne dipende — trasformando un singolo intoppo del registry in un outage a livello di sistema. I client di produzione mettono in cache l'ultimo insieme di indirizzi noto come valido e aggiornano solo periodicamente o su un watch/event stream, così un guasto transitorio del registry degrada con grazia (indirizzi stale, ma ancora per lo più corretti) invece che catastroficamente (nessun indirizzo).</Warning>
+
+## Domande frequenti
+
+**Perché questo capitolo costruisce codice funzionante su NATS invece che su Kafka o RabbitMQ, dato che tutti e tre sono ampiamente usati?**
+L'API client di NATS si mappa direttamente sui concetti publish/subscribe e request/reply che il libro usa già altrove, senza richiedere un modello di configurazione lato broker (le partizioni e i gruppi di consumatori di Kafka, gli exchange e i binding di RabbitMQ) da spiegare prima che qualsiasi codice possa girare. Il problema di disaccoppiamento sottostante — e i motivi per cui una coda lo risolve — sono gli stessi indipendentemente da quale broker ci sia sotto.
+
+**Se NATS può perdere un messaggio quando nessun subscriber è in ascolto, perché usarlo invece di qualcosa durevole per default?**
+Molti casi d'uso reali non hanno davvero bisogno di durabilità — un feed di metriche live o una notifica di invalidazione della cache sono utili solo nel momento, e perderne uno durante una breve interruzione è innocuo. Per i casi che richiedono at-least-once e replay, il livello JetStream di NATS aggiunge esattamente questo sopra lo stesso protocollo core, invece di richiedere il passaggio a un sistema del tutto diverso.
+
+**La service discovery basata su DNS non è praticamente la stessa cosa che fa già Kubernetes?**
+Sì — ed è proprio per questo che è elencata come l'opzione più semplice. Kubernetes risolve il nome di un servizio negli IP correnti dei suoi pod sani usando DNS ordinario, riusando la stessa macchina `net.LookupHost` del capitolo DNS, senza bisogno di alcuna libreria client dedicata. Un registry come Consul guadagna la sua complessità extra quando ti serve più di un IP in risposta — tag, versioni o logica di health check personalizzata che un semplice record A non può portare.
+
+**Perché mettere in cache gli indirizzi scoperti invece di interrogare Consul a ogni richiesta?**
+Perché interrogare il registry sul percorso caldo rende ogni singola richiesta dipendente dal fatto che il registry sia raggiungibile — un breve intoppo di rete verso Consul altrimenti abbatterebbe ogni servizio che lo chiama, trasformando un piccolo outage in uno a cascata. Mettere in cache l'ultima lista di indirizzi nota come valida e aggiornarla a intervalli (o con un watch) significa che un singhiozzo del registry degrada in "indirizzi un po' stale" invece che in "nessun indirizzo".
+
+## Punti chiave
+
+- Le code di messaggi disaccoppiano produttori e consumatori nel tempo, assorbono carichi a burst e supportano il fan-out verso più consumatori indipendenti.
+- I primitivi publish/subscribe e request/reply di NATS si mappano direttamente su concetti già usati in tutto il libro — Kafka e RabbitMQ risolvono lo stesso problema core con garanzie di consegna e modelli di routing diversi.
+- La service discovery risponde a "dove si trova questo servizio in questo momento" in ambienti dove gli indirizzi cambiano continuamente — via DNS (la più semplice, quella che Kubernetes usa internamente) o tramite un registry dedicato come Consul.
+- Un health check basato su registry è lo stesso meccanismo del polling su `/health` del caso di studio sul load balancer, solo eseguito dal registry invece che scritto a mano.
+- Metti in cache gli indirizzi scoperti e aggiornali periodicamente invece di interrogare il registry a ogni richiesta, così un outage del registry degrada con grazia invece che a cascata.

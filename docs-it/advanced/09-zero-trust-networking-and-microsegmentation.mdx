@@ -1,0 +1,140 @@
+---
+id: "[4.9.0]"
+title: "Zero trust networking e microsegmentazione"
+---
+
+# Zero trust networking e microsegmentazione
+
+> «Un vecchio edificio per uffici controlla il tuo badge alla porta d'ingresso e, una volta dentro, ti lascia entrare in qualsiasi stanza tu voglia – il presupposto è che chiunque abbia superato la lobby meriti di stare lì. Una moderna struttura sicura ricontrolla il tuo badge a ogni singola porta, compresa quella della stanza in cui ti siedi ogni giorno. Non importa che tu sia già dentro l'edificio; ogni porta ti verifica da capo, ogni volta. Questo è l'intero cambio filosofico dalla sicurezza perimetrale allo zero trust.»
+
+Ogni design di rete che hai incontrato finora in questo libro, e la maggior parte delle reti in produzione oggi, si appoggia ancora pesantemente al modello più vecchio: un firewall al bordo, una VPN per entrare «dentro» e, una volta dentro, una fiducia relativamente blanda tra i sistemi interni. Quel modello aveva senso quando «dentro la rete» significava in modo affidabile «su un cavo nel nostro edificio». Ha smesso di avere senso quando il traffico interno ha iniziato ad attraversare regioni cloud, confini di SaaS di terze parti e dispositivi personali che lavorano da qualsiasi luogo – il perimetro, come confine di sicurezza significativo, si è dissolto, ma molte assunzioni di fiducia interna non sono state aggiornate di conseguenza.
+
+**Dove si colloca:** questo capitolo è il trattamento completo dello zero trust: principi, meccanica della microsegmentazione e un motore di policy in Go funzionante. Il capitolo 5.14 lo esamina dal lato del difensore (le catene d'attacco che rompe, ciò contro cui non protegge), e il capitolo 5.15 approfondisce la segmentazione come strumento di enforcement strutturale.
+
+## I principi dello zero trust
+
+Lo zero trust non è un singolo prodotto – è un insieme di principi che ogni implementazione specifica (una service mesh, un proxy identity-aware, `mTLS` personalizzato tra servizi) cerca di realizzare:
+
+- **Non fidarti mai in base alla posizione di rete.** Stare sulla rete «interna», o avere un indirizzo IP aziendale, non concede alcuna fiducia intrinseca. Ogni richiesta viene valutata per quello che è.
+- **Verifica esplicitamente, ogni volta.** Autenticazione e autorizzazione avvengono per richiesta, o come minimo per connessione, non una volta sola a un perimetro a cui poi ci si fida all'infinito.
+- **Minimo privilegio.** Un servizio o un utente ottiene accesso esattamente alle risorse di cui ha bisogno, non all'intera rete interna per impostazione predefinita.
+- **Presumi la violazione.** Progetta come se un attaccante fosse già da qualche parte all'interno; la domanda è fin dove può muoversi da quel punto d'appoggio, non se il perimetro ha tenuto.
+
+## Microsegmentazione: lo zero trust applicato alla rete stessa
+
+La microsegmentazione è ciò che lo zero trust diventa quando lo si applica alla topologia di rete: invece di un'unica rete interna piatta in cui qualsiasi host può raggiungere qualsiasi altro host, la rete viene divisa in segmenti piccoli e strettamente delimitati, e il traffico tra loro è esplicitamente consentito anziché implicitamente permesso. In un ambiente microsegmentato, compromettere l'host di un servizio non consegna all'attaccante un percorso pulito verso ogni altro servizio – ogni connessione tra segmenti deve comunque superare il proprio controllo di policy.
+
+Dove un firewall tradizionale applica la policy a una manciata di punti di controllo (il bordo della rete, magari tra le zone principali), la microsegmentazione spinge l'enforcement giù fino ai singoli workload: ogni servizio, a volte ogni processo, è il proprio confine di segmento. È per questo che le service mesh (Istio, Linkerd) e lo zero trust vengono così spesso citati insieme – i proxy sidecar di una mesh sono un meccanismo pratico per applicare una policy per servizio a quella granularità senza che ogni applicazione debba implementarla da sola.
+
+## Il meccanismo che rende tutto questo reale: il mutual TLS
+
+Verificare l'identità «esplicitamente, ogni volta» richiede qualcosa di più forte di un indirizzo IP di origine, che è banalmente falsificabile e non ti dice nulla su quale specifico servizio o utente sia davvero dall'altra parte. Il mutual TLS (mTLS) è il meccanismo su cui in realtà si fondano la maggior parte delle architetture zero trust: entrambi i lati di una connessione presentano un certificato, ed entrambi verificano il certificato dell'altro contro una certificate authority fidata, così ciascuna parte dimostra crittograficamente la propria identità, non solo la propria posizione di rete. Il capitolo 3.19 copre per intero l'handshake TLS ordinario, con solo il server, e la verifica dei certificati in Go; quello che segue qui è specificamente il pezzo di mutua autenticazione sovrapposto a quello stesso meccanismo.
+
+## Implementazione in Go: applicare identità e policy a livello di connessione
+
+Il pacchetto `crypto/tls` di Go supporta esattamente questo di serie. Un server che richiede e verifica un certificato client, poi usa l'identità contenuta in quel certificato per applicare una policy in stile microsegmentazione:
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+)
+
+// policy is a deliberately simple microsegmentation table: which
+// verified client identities may reach which resource path.
+var policy = map[string][]string{
+	"billing-service":   {"/invoices"},
+	"reporting-service": {"/invoices", "/metrics"},
+}
+
+func allowed(clientCN, path string) bool {
+	for _, p := range policy[clientCN] {
+		if p == path {
+			return true
+		}
+	}
+	return false
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	// r.TLS.PeerCertificates[0] is the verified client certificate --
+	// its Subject Common Name is the caller's cryptographic identity.
+	clientCN := r.TLS.PeerCertificates[0].Subject.CommonName
+
+	if !allowed(clientCN, r.URL.Path) {
+		msg := "forbidden: zero trust policy denied this identity/resource"
+		http.Error(w, msg, http.StatusForbidden)
+		return
+	}
+	fmt.Fprintf(w, "hello %s, access to %s granted\n", clientCN, r.URL.Path)
+}
+
+func main() {
+	caCert, err := os.ReadFile("ca.pem")
+	if err != nil {
+		log.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caCert)
+
+	tlsConfig := &tls.Config{
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  caPool,
+	}
+
+	server := &http.Server{
+		Addr:      ":8443",
+		Handler:   http.HandlerFunc(handler),
+		TLSConfig: tlsConfig,
+	}
+
+	ln, err := net.Listen("tcp", ":8443")
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Println("zero trust service listening on :8443")
+	log.Fatal(server.ServeTLS(ln, "server.pem", "server-key.pem"))
+}
+```
+
+`tls.RequireAndVerifyClientCert` è ciò che trasforma questo da TLS ordinario con autenticazione del server (il tipo che protegge la maggior parte del traffico HTTPS, dove solo il server dimostra la propria identità) in mutual TLS: l'handshake fallisce del tutto a meno che il client non presenti a sua volta un certificato firmato da una CA in `ClientCAs`. Tutto ciò che sta a valle di quell'handshake – il controllo `allowed` – è codice Go standard che non richiede alcuna conoscenza speciale di networking, perché il difficile problema dell'identità crittografica era già risolto prima che l'handler venga mai eseguito.
+
+<DeepDive title="Questo non sostituisce i controlli di rete, li completa">Il mTLS dimostra *chi* sta chiamando; non impedisce, da solo, che un attaccante che ha compromesso la chiave privata di un servizio legittimo chiami qualsiasi cosa quel servizio sia autorizzato a chiamare. Le vere distribuzioni zero trust combinano comunque questo con policy di minimo privilegio (certificati stretti e limitati a servizi specifici, certificati di breve durata ruotati di frequente, spesso tramite qualcosa come SPIFFE/SPIRE per l'emissione automatizzata delle identità) e difesa in profondità agli altri livelli.</DeepDive>
+
+## Perché questo non è solo «più firewall»
+
+Il modello tradizionale chiede «questo traffico arriva da dentro o da fuori?» – una domanda sulla topologia. Lo zero trust chiede «ho una prova crittografica di chi sta chiedendo, e gli è consentito chiedere esattamente questo?» – una domanda su identità e policy, valutata ex novo a ogni connessione. È questo spostamento che permette alle architetture zero trust di restare significative anche quando «dentro la rete» non significa più nulla in modo affidabile – quando i servizi si estendono su più cloud, quando i dipendenti lavorano da qualsiasi luogo e quando il vecchio perimetro, per la maggior parte delle organizzazioni, è già di fatto scomparso.
+
+<Warning title="La gestione dei certificati è il costo operativo che ti stai assumendo">mTLS ovunque significa emettere, ruotare e revocare certificati per ogni servizio, su larga scala, senza che l'intervento umano tenga insieme tutto. Sottovalutare questo carico operativo è la ragione più comune per cui i rollout zero trust si bloccano – pianifica la gestione automatizzata del ciclo di vita dei certificati fin dall'inizio, non come ripensamento.</Warning>
+
+## Domande frequenti
+
+**Se una richiesta arriva dall'intervallo IP del nostro datacenter, non dimostra già che è affidabile?**
+No, e quell'assunzione è esattamente ciò che lo zero trust rifiuta. Un indirizzo IP di origine è banalmente falsificabile e non ti dice nulla su quale specifico servizio o identità sia davvero dall'altra parte – è un fatto sulla topologia, non su chi sta chiedendo. È per questo che la funzione `handler` nell'esempio di questo capitolo non guarda mai l'indirizzo del chiamante; legge invece `r.TLS.PeerCertificates[0].Subject.CommonName`, un'identità verificata crittograficamente.
+
+**Perché il server ha bisogno di `tls.RequireAndVerifyClientCert` invece del normale HTTPS?**
+L'HTTPS ordinario è solo autenticazione del server – il client verifica il certificato del server, ma il server non ha idea di chi sia davvero il client al di là di «qualcuno che si è connesso». Impostare `ClientAuth: tls.RequireAndVerifyClientCert` e popolare `ClientCAs` lo trasforma in mutual TLS, dove l'handshake fallisce del tutto a meno che il client non presenti a sua volta un certificato firmato da una CA fidata, che è il meccanismo che rende «verifica esplicitamente, ogni volta» qualcosa che il livello di rete applica davvero, e non solo un'affermazione di policy.
+
+**Il solo mTLS ferma un attaccante che ha già compromesso uno dei miei servizi?**
+Non da solo, e il DeepDive qui sopra lo dice chiaramente: il mTLS dimostra chi sta chiamando, ma se un attaccante ruba la chiave privata di un servizio legittimo, ogni chiamata che fa sembrerà perfettamente autentica. È per questo che le distribuzioni reali lo abbinano al minimo privilegio – certificati stretti e limitati a servizi specifici, certificati di breve durata ruotati di frequente, spesso tramite SPIFFE/SPIRE – invece di trattare la verifica dell'identità come l'intera soluzione.
+
+**Il nostro rollout zero trust continua a bloccarsi – è strano?**
+Nient'affatto; l'avvertimento alla fine di questo capitolo lo definisce la modalità di fallimento più comune. mTLS ovunque significa emettere, ruotare e revocare certificati per ogni servizio, su larga scala, di continuo, e i team che trattano la gestione del ciclo di vita dei certificati come un ripensamento invece di pianificarne l'automazione dal primo giorno sono quelli che si bloccano.
+
+**In cosa la microsegmentazione è diversa dal semplice eseguire un firewall più severo?**
+Un firewall tradizionale applica la policy a una manciata di punti di controllo, come il bordo della rete o il confine tra due zone principali, e si fida per impostazione predefinita di tutto ciò che sta dentro una zona. La microsegmentazione spinge lo stesso enforcement giù fino ai singoli workload, così ogni servizio è il proprio confine di segmento e compromettere un host non consegna all'attaccante un percorso pulito verso tutto il resto – ed è anche per questo che service mesh come Istio e Linkerd, con i loro proxy sidecar per servizio, vengono così spesso citate insieme allo zero trust.
+
+## Punti chiave
+
+- Lo zero trust sostituisce «fidarsi in base alla posizione di rete» con «verifica esplicitamente, ogni volta», valutando ogni richiesta per quello che è, indipendentemente da dove provenga.
+- La microsegmentazione applica quella filosofia alla topologia: l'enforcement si sposta da una manciata di punti di controllo giù fino a ogni singolo workload.
+- Il mutual TLS è il meccanismo che rende reale la verifica esplicita – entrambi i lati presentano e verificano un certificato, dimostrando l'identità crittograficamente invece che tramite indirizzo IP.
+- Il mTLS dimostra chi sta chiamando, non che il chiamante non sia stato compromesso; le distribuzioni reali lo abbinano al minimo privilegio e a certificati di breve durata, ruotati automaticamente.
+- La gestione del ciclo di vita dei certificati su larga scala è il costo operativo dello zero trust, e sottovalutarla è la ragione più comune per cui i rollout si bloccano.

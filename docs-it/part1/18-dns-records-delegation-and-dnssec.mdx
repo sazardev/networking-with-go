@@ -1,0 +1,110 @@
+---
+id: "[1.18.0]"
+title: "Record DNS, delega e DNSSEC"
+---
+
+# Record DNS, delega e DNSSEC
+
+> "L'obiettivo primario è uno spazio dei nomi coerente che verrà usato per riferirsi alle risorse."
+> — RFC 1034, *Domain Names — Concepts and Facilities* (1987)
+
+Il capitolo 1.9 ha introdotto il DNS come la rubrica telefonica di internet: entra un nome, esce un indirizzo. È il giusto primo modello mentale, ma un pessimo modello finale. Il DNS è un database distribuito con delega, caching e un modello di sicurezza tutto suo. La rubrica non si limita a mappare nomi su numeri: decide chi è autorizzato a rispondere per un nome, per quanto tempo la risposta può stare in cache e — se DNSSEC è in uso — se la risposta è autentica.
+
+Il capitolo parla di questi meccanismi. È lo strato in cui un singolo record sbagliato può abbattere la posta elettronica, un TTL scaduto può tenerla giù e una firma mancante può permettere a un attaccante di rispondere al tuo posto. Alla fine dovresti essere in grado di seguire una query dalla radice a un server autoritativo, leggere un file di zona, spiegare perché un CNAME all'apex rompe la posta e descrivere cosa DNSSEC protegge e cosa no.
+
+### Zone e autorità
+
+I dati DNS sono organizzati in **zone**. Una zona è una porzione dello spazio dei nomi di cui un'organizzazione è responsabile — `example.com`, per esempio, compreso tutto ciò che sta sotto, a meno che un sottodominio non sia delegato altrove. I server che custodiscono la copia autoritativa di una zona sono i suoi **server dei nomi autoritativi**.
+
+Il record **SOA** in cima a ogni zona è la carta d'identità della zona: il server primario, la casella di posta del responsabile, un numero di serie e i timer per refresh, retry, expire e caching negativo. Il numero di serie è come i server secondari capiscono che una zona è cambiata — spesso una data come `2026111701`. I timer sono come i resolver che fanno caching sanno per quanto tempo ricordare una risposta "nome inesistente".
+
+L'autorità si delega verso il basso. La zona radice non contiene un record per `www.example.com`; contiene una delega ai server `.com`. La zona `.com` contiene una delega ai server dei nomi di `example.com`. Quei server custodiscono i record veri.
+
+```
+Root (.)
+  └── NS for .com  →  a.gtld-servers.net
+        └── NS for example.com  →  ns1.example.com
+              └── A  www.example.com  →  203.0.113.10
+```
+
+Un **record NS** nomina un server delegato. Quando il nome del server delegato sta dentro la zona che serve — `ns1.example.com` per `example.com` — il genitore deve fornire anche un **glue record**: l'indirizzo A/AAAA di quel server. Senza glue, il resolver dovrebbe risolvere il nome del server che sta cercando di raggiungere, che è una dipendenza circolare.
+
+<DeepDive title="Perché la delega è ciò che rende scalabile il DNS">Un unico database centrale con tutti i nomi sarebbe impossibile da tenere aggiornato e impossibile da servire alla scala di internet. La delega spinge l'autorità verso il bordo: la radice deve sapere solo chi gestisce `.com`, `.com` deve sapere solo chi gestisce `example.com`, e `example.com` deve sapere solo dei propri host. Il caching elimina poi gran parte del cammino. Un resolver può rispondere a milioni di query toccando la radice raramente, perché la risposta a "chi gestisce `.com`" resta in cache finché il suo TTL lo consente.</DeepDive>
+
+### I record che contano
+
+I tipi di record comuni non sono intercambiabili, e alcune regole fanno inciampare le persone di continuo:
+
+| Record | Scopo | Trappola |
+|---|---|---|
+| `A` | Nome verso indirizzo IPv4 | Più record A bilanciano il carico |
+| `AAAA` | Nome verso indirizzo IPv6 | L'assenza non significa "niente IPv6" |
+| `CNAME` | Alias verso un altro nome | Non può coesistere con altri record sullo stesso nome; non è ammesso all'apex della zona |
+| `MX` | Server di posta, con una preferenza | Vince la preferenza più bassa |
+| `TXT` | Testo arbitrario | Usato per SPF, DKIM, DMARC e verifica del dominio |
+| `NS` | Delega | Deve puntare a un nome, non a un IP |
+| `SRV` | Posizione del servizio con porta e priorità | Usato da SIP, XMPP e da una parte del service discovery |
+| `CAA` | Quali CA possono emettere certificati | Se CAA manca, qualsiasi CA può farlo |
+| `PTR` | Ricerca inversa (IP verso nome) | Vive in `in-addr.arpa` o `ip6.arpa` |
+| `SVCB`/`HTTPS` | Binding dei servizi e suggerimenti | Come i client moderni scoprono HTTP/3 e endpoint alternativi ([RFC 9460](https://www.rfc-editor.org/rfc/rfc9460)) |
+
+La regola del CNAME all'apex merita un avvertimento a parte. Un CNAME dice "questo intero nome è un alias; guarda là per tutto". Se `example.com` fosse un CNAME, non potrebbe avere anche record MX o NS, perché quelli verrebbero oscurati. Il rimedio abituale è un record ALIAS/ANAME specifico del provider, che risolve al momento della query e restituisce un record A/AAAA invece di un CNAME.
+
+<Warning title="Un CNAME all'apex rompe posta e delega">Mettere un CNAME su `example.com` invece che su `www.example.com` è un classico disastro. Va in conflitto con i record MX che instradano la posta e con i record NS che definiscono la zona, e molti provider rifiuteranno la zona di netto. Se un provider di hosting ti dice di puntare la radice a lui, usa la sua funzione ALIAS/ANAME, non un CNAME.</Warning>
+
+### TTL, caching e risposte negative
+
+Ogni record porta un **TTL**. I resolver possono mettere in cache la risposta per quel numero di secondi. Un TTL lungo riduce carico e latenza; un TTL corto ti permette di cambiare un indirizzo in fretta. È per questo compromesso che le migrazioni spesso iniziano abbassando il TTL con un giorno di anticipo: non puoi forzare le cache a scadere prima, ma puoi farle scadere prima una volta che si aggiornano.
+
+Anche le risposte negative finiscono in cache. Il TTL minimo del SOA controlla per quanto tempo un resolver ricorda "questo nome non esiste". Ecco perché un record appena creato può sembrare morto per un po' anche dopo che l'hai aggiunto: i resolver stanno ancora tenendo la risposta negativa.
+
+Due dettagli di protocollo rendono utilizzabile il DNS moderno. **EDNS0** ([RFC 6891](https://www.rfc-editor.org/rfc/rfc6891)) estende il limite originale di 512 byte dell'UDP, annuncia la dimensione del buffer del resolver e trasporta i dati DNSSEC. Senza, una risposta grande viene marcata come troncata e il resolver riprova su TCP. I **trasferimenti di zona** — AXFR per una copia completa e IXFR per una incrementale — sono come i server secondari restano sincronizzati; girano su TCP e andrebbero limitati ai secondari conosciuti.
+
+### DNSSEC: firme, non cifratura
+
+Il DNS è stato progettato senza autenticazione. Un attaccante che riesce a rispondere prima del server vero — su un Wi-Fi condiviso, presso un resolver compromesso o tramite cache poisoning — può restituire qualsiasi indirizzo voglia. **DNSSEC** ([RFC 4033](https://www.rfc-editor.org/rfc/rfc4033), [4034](https://www.rfc-editor.org/rfc/rfc4034), [4035](https://www.rfc-editor.org/rfc/rfc4035)) aggiunge firme crittografiche ai record, così un resolver che valida può capire se una risposta è davvero arrivata dalla zona che possiede il nome.
+
+Il meccanismo è una catena di fiducia:
+
+- Ogni zona firma i propri record con una chiave privata e pubblica le firme come record **RRSIG**.
+- La chiave pubblica è pubblicata come record **DNSKEY**.
+- La zona genitore pubblica un record **DS** che contiene un hash di quella chiave.
+- La chiave della radice è il trust anchor, distribuito fuori banda ai resolver.
+
+Un resolver che valida percorre la catena dalla radice in giù, controllando ogni coppia DS/DNSKEY. Se una firma manca o è sbagliata, la risposta viene marcata come bogus e rifiutata. Se una zona non è firmata, il resolver può dimostrarlo, usando i record **NSEC** che enumerano quali nomi non esistono. **NSEC3** ([RFC 5155](https://www.rfc-editor.org/rfc/rfc5155)) invece calcola l'hash dei nomi, così la prova di inesistenza non rivela il contenuto della zona.
+
+DNSSEC offre **integrità e autenticità**, non riservatezza. Non cifra le query; chiunque sul percorso può ancora vedere quale nome hai chiesto. È quello che affrontano **DNS over TLS** (DoT, porta 853, [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)), **DNS over HTTPS** (DoH, porta 443, [RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)) e DNS over QUIC (DoQ, UDP 853, [RFC 9250](https://www.rfc-editor.org/rfc/rfc9250)), cifrando il trasporto tra client e resolver. Sono complementari: DoT/DoH proteggono la conversazione, DNSSEC protegge la risposta stessa.
+
+<DeepDive title="Perché DNSSEC non è ancora dappertutto">DNSSEC è impegnativo da gestire. Le chiavi ruotano, le firme scadono e una configurazione sbagliata può rendere un intero dominio irrisolvibile per i resolver che validano. Inoltre non nasconde le query, quindi risolve solo una minaccia. L'adozione è più alta alla radice, nei TLD e presso i grandi provider; molti domini comuni girano ancora non firmati. Il risultato è un internet misto in cui la validazione è utile ma non garantita: ecco perché le applicazioni continuano a fidarsi dei certificati TLS anche quando DNSSEC c'è.</DeepDive>
+
+<Axiom>Il DNS senza DNSSEC ti dice cosa ha detto qualcuno. DNSSEC ti dice se la zona che possiede il nome lo ha detto davvero.</Axiom>
+
+## Domande frequenti
+
+**DNSSEC cifra le mie query DNS?**
+No. Firma le risposte così non possono essere falsificate. Per nascondere la query alla rete, usa DNS over TLS o DNS over HTTPS verso un resolver di cui ti fidi. I due meccanismi risolvono problemi diversi.
+
+**Perché un CNAME non funziona alla radice del mio dominio?**
+Perché un CNAME rivendica l'intero nome come alias, e la radice deve portare anche i record NS e SOA. Questi non possono coesistere con un CNAME. Usa un record ALIAS/ANAME se il tuo provider lo supporta.
+
+**Quanto deve essere lungo un TTL?**
+Abbastanza lungo da ridurre volume di query e latenza, abbastanza corto che una modifica si propaghi in un tempo ragionevole. Da cinque minuti a un'ora è comune per i record che cambiano; un giorno è comune per infrastrutture stabili. Abbassalo prima di una migrazione pianificata.
+
+**Qual è la differenza tra un server autoritativo e un resolver?**
+Un server autoritativo custodisce i record veri di una zona e risponde da essi. Un resolver interroga altri server, mette in cache le risposte e le restituisce ai client. La maggior parte dei client parla con un resolver; il resolver parla con i server autoritativi.
+
+### Per approfondire
+
+- [RFC 1034 — Domain Names: Concepts and Facilities](https://www.rfc-editor.org/rfc/rfc1034) e [RFC 1035 — Domain Names: Implementation and Specification](https://www.rfc-editor.org/rfc/rfc1035)
+- [RFC 4033](https://www.rfc-editor.org/rfc/rfc4033), [RFC 4034](https://www.rfc-editor.org/rfc/rfc4034) e [RFC 4035](https://www.rfc-editor.org/rfc/rfc4035) — DNSSEC
+- [RFC 5155 — DNSSEC Hashed Authenticated Denial of Existence (NSEC3)](https://www.rfc-editor.org/rfc/rfc5155)
+- [RFC 6891 — Extension Mechanisms for DNS (EDNS0)](https://www.rfc-editor.org/rfc/rfc6891)
+- [RFC 7858 — DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858) e [RFC 8484 — DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484)
+- Cricket Liu e Paul Albitz, *DNS and BIND* (O'Reilly), per i file di zona e la pratica operativa.
+
+### Curiosità e note
+
+- La zona radice è servita da 13 identità server nominate, ma ognuna è anycast in molte sedi fisiche. Ci sono molte più di 13 macchine.
+- La sola zona `.com` contiene ben più di cento milioni di nomi, ed è per questo che i server TLD sono costruiti per il volume di query più che per conservare l'intero internet.
+- Il DNS usa la porta UDP 53 per la maggior parte delle query e la porta TCP 53 per le risposte grandi e i trasferimenti di zona. DoT usa la 853; DoH si nasconde dentro HTTPS sulla 443.
+- Il numero di serie del `SOA` è spesso una data come `2026111701`, una convenzione che rende ovvio quando la zona è cambiata l'ultima volta.

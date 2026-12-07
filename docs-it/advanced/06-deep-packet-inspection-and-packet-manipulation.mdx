@@ -1,0 +1,149 @@
+---
+id: "[4.6.0]"
+title: "Deep Packet Inspection e manipolazione dei pacchetti"
+---
+
+# Deep Packet Inspection e manipolazione dei pacchetti
+
+> "Un centro di smistamento postale di solito legge solo l'indirizzo sulla busta e la instrada di conseguenza -- non apre mai la lettera che c'è dentro. La deep packet inspection è quello che succede quando il centro di smistamento inizia ad aprire ogni busta, a leggere la lettera vera e propria e a decidere cosa fare in base al contenuto, non solo all'indirizzo. Può servire a scoprire una vera minaccia nascosta all'interno, oppure può essere un'invasione indebita, a seconda interamente di chi la fa e perché."
+
+Ogni strumento di rete che hai costruito finora in questo libro -- server TCP, proxy, client HTTP -- ha operato al livello che il protocollo intende: leggere gli header che dovresti leggere, agire sul payload che la tua applicazione ha prodotto o si aspetta. La deep packet inspection (DPI) è diversa per natura: significa esaminare pacchetti che il tuo programma non ha originato e di cui non era necessariamente il destinatario finale previsto, guardando oltre gli header che un router userebbe normalmente per l'inoltro e dentro il payload stesso, spesso ricostruendo intere conversazioni a livello applicativo da frame grezzi.
+
+## Perché esiste la DPI
+
+I firewall che guardano solo indirizzi IP e numeri di porta non distinguono il traffico HTTPS legittimo da un tunnel che contrabbanda qualcos'altro sulla porta 443. I sistemi di rilevamento delle intrusioni devono confrontare il contenuto del traffico con le firme di attacchi noti, non solo sorgente e destinazione. Gli operatori di rete che fanno traffic shaping devono identificare *che tipo* di traffico sta congestionando un collegamento, non solo quanto ce n'è. Tutte e tre le esigenze tornano allo stesso requisito: guardare dentro il pacchetto, oltre le informazioni di indirizzamento, ai byte che vengono davvero trasportati.
+
+<Warning title="Questo è un vero confine etico e legale, non una nota a piè di pagina">Ispezionare traffico che non possiedi o che non sei autorizzato a monitorare è illegale nella maggior parte delle giurisdizioni ed è una grave violazione della fiducia anche dove è tecnicamente legale (per esempio, ispezionare il traffico del tuo laboratorio domestico o con il consenso esplicito e informato di tutte le parti). Tutto in questo capitolo presume che tu stia lavorando con traffico che hai chiara autorità di catturare -- la tua rete di test, il traffico della tua applicazione o un ambiente in cui hai un'autorizzazione documentata.</Warning>
+
+## Lo strumento Go per questo: gopacket
+
+Il pacchetto `net` della libreria standard opera deliberatamente sopra questo livello -- ti dà uno stream TCP o il payload di un datagramma UDP, non frame grezzi dal filo. Catturare e dissezionare pacchetti grezzi è il compito di [gopacket](https://github.com/google/gopacket), i binding Go di Google attorno a `libpcap` (lo stesso motore di cattura dietro Wireshark e `tcpdump`), affiancato da `gopacket/layers`, che comprende il layout in byte di dozzine di protocolli così non devi decodificare a mano header Ethernet o IP.
+
+## Implementazione Go: catturare e ispezionare il traffico in tempo reale
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcap"
+)
+
+func main() {
+	const device = "eth0"
+	const snapshotLen int32 = 1600
+	const promiscuous = false
+
+	handle, err := pcap.OpenLive(
+		device, snapshotLen, promiscuous, pcap.BlockForever,
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer handle.Close()
+
+	// A BPF filter narrows capture to traffic we actually care about,
+	// pushing the filtering into the kernel instead of userspace.
+	if err := handle.SetBPFFilter("tcp port 80"); err != nil {
+		log.Fatal(err)
+	}
+
+	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
+	for packet := range packetSource.Packets() {
+		inspect(packet)
+	}
+}
+
+func inspect(packet gopacket.Packet) {
+	ipLayer := packet.Layer(layers.LayerTypeIPv4)
+	tcpLayer := packet.Layer(layers.LayerTypeTCP)
+	if ipLayer == nil || tcpLayer == nil {
+		return
+	}
+
+	ip, _ := ipLayer.(*layers.IPv4)
+	tcp, _ := tcpLayer.(*layers.TCP)
+
+	fmt.Printf("%s:%d -> %s:%d [seq=%d]\n",
+		ip.SrcIP, tcp.SrcPort, ip.DstIP, tcp.DstPort, tcp.Seq)
+
+	appLayer := packet.ApplicationLayer()
+	if appLayer != nil {
+		payload := appLayer.Payload()
+		fmt.Printf("  payload (%d bytes): %q\n",
+			len(payload), truncate(payload, 80))
+	}
+}
+
+func truncate(b []byte, n int) []byte {
+	if len(b) > n {
+		return b[:n]
+	}
+	return b
+}
+```
+
+Questa è l'essenza della DPI: `packet.Layer(layers.LayerTypeTCP)` ti dà l'header su cui un router si fermerebbe normalmente, ma `packet.ApplicationLayer().Payload()` lo supera e arriva a qualunque byte abbia davvero inviato l'applicazione -- una riga di richiesta HTTP, un pezzo di un trasferimento di file, qualsiasi cosa. Il filtro BPF (`SetBPFFilter`) conta più che per comodità: gira nel kernel prima che i pacchetti raggiungano il tuo processo Go, così non paghi il costo CPU in userspace per ispezionare e scartare traffico che non volevi fin dall'inizio.
+
+## Riassemblare una conversazione
+
+Un singolo pacchetto raramente è l'unità che vuoi davvero ispezionare -- una richiesta HTTP è di solito divisa su diversi segmenti TCP. Il sottopacchetto `tcpassembly` (o il più recente `reassembly`) di `gopacket` ricostruisce stream di byte ordinati e senza buchi da una sequenza di segmenti catturati, gestendo ritrasmissioni e consegna fuori ordine come farebbe lo stack TCP del kernel stesso, così il tuo codice di ispezione può lavorare su uno stream coerente invece che su frammenti grezzi, magari riordinati.
+
+## Manipolazione dei pacchetti: l'altra direzione
+
+Tutto quanto sopra legge pacchetti dal filo. `gopacket` supporta anche costruirli e inviarli, ed è così che implementeresti un generatore di traffico personalizzato, un fuzzer di protocolli o uno strumento che deve confezionare pacchetti che una normale chiamata `net.Dial` non potrebbe mai produrre (un echo ICMP grezzo, un SYN TCP con flag insoliti per uno strumento di scansione, e così via):
+
+```go
+buf := gopacket.NewSerializeBuffer()
+opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+
+eth := &layers.Ethernet{ /* ... */ }
+ipLayer := &layers.IPv4{Version: 4, Protocol: layers.IPProtocolTCP /* ... */}
+tcpLayer := &layers.TCP{SrcPort: 12345, DstPort: 80 /* ... */}
+tcpLayer.SetNetworkLayerForChecksum(ipLayer)
+
+if err := gopacket.SerializeLayers(buf, opts, eth, ipLayer, tcpLayer); err != nil {
+	log.Fatal(err)
+}
+
+if err := handle.WritePacketData(buf.Bytes()); err != nil {
+	log.Fatal(err)
+}
+```
+
+`SerializeLayers` scrive in ordine l'header di ogni livello nel buffer, e `FixLengths`/`ComputeChecksums` riempiono i campi di lunghezza e checksum che altrimenti sarebbero noiosi e soggetti a errori da calcolare a mano -- esattamente il tipo di correttezza di basso livello che rende rischioso confezionare pacchetti a mano senza una libreria come questa.
+
+<DeepDive title="Privilegi di root e configurazione della piattaforma">La cattura di pacchetti grezzi richiede privilegi elevati su ogni piattaforma -- `CAP_NET_RAW` (o root) su Linux, Administrator su Windows con Npcap installato e root su macOS -- perché leggere traffico non indirizzato al tuo processo è proprio la capacità che un sistema operativo limita per impostazione predefinita. `gopacket/pcap` è un binding cgo a `libpcap`/`Npcap`, quindi quelle librerie native e gli header devono essere installati sia sulla macchina di build sia su quella di destinazione.</DeepDive>
+
+## Dove questo trova posto in un sistema reale
+
+L'ispezione in stile DPI è il meccanismo dietro i sistemi di rilevamento delle intrusioni (confronto dei payload con firme di attacchi noti), i load balancer consapevoli dell'applicazione (routing basato sul protocollo reale dentro uno stream terminato TLS) e gli strumenti di troubleshooting di rete che devono vedere cosa contiene davvero un file di cattura `tcpdump`, in modo programmatico, invece di guardarlo a occhio. Usata entro i suoi limiti legali ed etici, è uno dei pochi strumenti che ti permette di verificare cosa sta succedendo davvero sul filo, invece di fidarti di ciò che gli header di un protocollo dichiarano.
+
+## Domande frequenti
+
+**Perché `net.Dial` non vede mai da solo questo tipo di traffico grezzo?**
+Perché la libreria standard è costruita deliberatamente per tenerti fuori dalla mischia -- ti consegna uno stream TCP già riassemblato o il payload di un datagramma UDP, proprio perché tu non debba mai pensare a frame Ethernet, header IP o checksum per scrivere un normale client o server. `gopacket` esiste come livello separato e opt-in proprio perché la maggior parte del codice di rete Go non dovrebbe mai aver bisogno di socket grezzi; la DPI è l'eccezione, non la regola.
+
+**Serve root o Administrator solo per leggere il traffico inviato dal mio programma?**
+Sì, ed è per progettazione, non una svista. Leggere pacchetti da un'interfaccia significa leggere traffico non necessariamente indirizzato al tuo processo, quindi ogni grande sistema operativo protegge questa possibilità dietro `CAP_NET_RAW`/root su Linux, Administrator più Npcap su Windows e root su macOS. Se `pcap.OpenLive` fallisce con un errore di permessi, è la piattaforma che fa esattamente ciò che deve fare.
+
+**Cosa succede se salto il filtro BPF e ispeziono tutto in `packetSource.Packets()`?**
+Funzionerà comunque, ma brucerai cicli CPU copiando ogni singolo frame sul filo nello userspace del tuo processo Go solo per buttare via la maggior parte. `SetBPFFilter("tcp port 80")` spinge quella decisione di scarto giù nel kernel, prima che il pacchetto arrivi al tuo codice -- su un'interfaccia molto trafficata quella differenza è il divario tra uno strumento che scala e uno che crolla.
+
+**Il mio codice di ispezione vede una richiesta HTTP tagliata a metà tra due chiamate a `inspect` -- è un bug?**
+No, è TCP che funziona come previsto: i segmenti possono arrivare spezzati a confini arbitrari tra byte, e un singolo pacchetto catturato non è la stessa cosa di un singolo messaggio a livello applicativo. È esattamente il problema che risolve il sottopacchetto `tcpassembly`/`reassembly` di `gopacket`, ricostruendo uno stream di byte ordinato e senza buchi da segmenti catturati singolarmente, come farebbe lo stack TCP del kernel.
+
+**Creare da solo i miei pacchetti con `SerializeLayers` è la stessa abilità dei protocolli personalizzati del prossimo capitolo?**
+Correlata, ma non è lo stesso livello dello stack. Qui stai assemblando a mano header Ethernet, IP e TCP sotto il trasporto che il tuo sistema operativo gestirebbe normalmente per te -- utile per scanner, fuzzer o generatori che hanno bisogno di frame che un semplice `net.Dial` non potrebbe mai produrre. Il lavoro di progettazione di protocolli personalizzati del prossimo capitolo avviene sopra un trasporto che esiste già, definendo il tuo formato di messaggio sopra una connessione TCP o UDP che non hai dovuto costruire byte per byte.
+
+## Punti chiave
+
+- La deep packet inspection significa guardare oltre gli header su cui un router si fermerebbe normalmente, dentro il payload reale a livello applicativo -- potente, e un vero confine legale ed etico.
+- `gopacket` (i binding Go di Google attorno a `libpcap`) è lo strumento standard per catturare e dissezionare pacchetti grezzi; il pacchetto `net` della libreria standard resta deliberatamente sopra questo livello.
+- Un filtro BPF spinge le decisioni di scarto nel kernel prima che i pacchetti raggiungano il tuo processo Go, il che conta enormemente su un'interfaccia molto trafficata.
+- Un singolo pacchetto catturato non è la stessa cosa di un singolo messaggio applicativo; `tcpassembly`/`reassembly` ricostruisce stream ordinati e senza buchi dai segmenti.
+- La cattura e l'iniezione di pacchetti grezzi richiedono privilegi elevati su ogni piattaforma, per progettazione -- leggere traffico non indirizzato al tuo processo è una capacità riservata.

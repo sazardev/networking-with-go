@@ -1,0 +1,235 @@
+---
+id: "[4.14.0]"
+title: "Reti mesh e routing dinamico"
+---
+
+# Reti mesh e routing dinamico
+
+> "Un aeroporto a stella è elegante finché l'hub non chiude per il maltempo: allora ogni volo resta a terra. Una mesh assomiglia più a un passamano durante un incendio: nessuno porta l'acqua per tutto il tragitto, ma tutti la passano al vicino, e la fila si ridisegna attorno a chiunque esca. Le reti mesh barattano un singolo punto di guasto con una responsabilità condivisa e adattiva."
+
+## Cosa rende una rete una mesh
+
+In una rete tradizionale a stella o gerarchica, il traffico scorre attraverso punti centrali: un router, una stazione base, un access point. In una **rete mesh**, ogni nodo può sia originare traffico sia inoltrarlo per conto degli altri, e non esiste un singolo nodo la cui caduta partizioni la rete. Ne derivano direttamente due proprietà:
+
+- **Percorsi ridondanti.** Se un collegamento o un nodo sparisce, il traffico si reindirizza attraverso i vicini ancora raggiungibili.
+- **Routing dinamico.** Dato che la topologia può cambiare (un nodo si sposta, un collegamento peggiora, un dispositivo si aggiunge o se ne va), la rete non può affidarsi a una tabella di routing fissa. I nodi devono scoprire continuamente i propri vicini e ricalcolare le rotte.
+
+È lo stesso problema che i router centrali di internet risolvono con protocolli come OSPF e BGP, solo su scala più piccola e spesso con collegamenti molto meno stabili (pensa alle reti mobile ad-hoc, alle mesh di sensori IoT o al Wi-Fi mesh comunale).
+
+## Distance-vector e link-state, in breve
+
+I protocolli di routing mesh reali (AODV, OLSR, B.A.T.M.A.N.) sono varianti di due strategie classiche:
+
+- **Distance-vector**: ogni nodo dice ai vicini «ecco il costo migliore che conosco per raggiungere ogni destinazione di cui sono a conoscenza». I vicini lo usano per aggiornare le proprie tabelle (un rilassamento in stile Bellman-Ford). Semplice da implementare, può essere lento a convergere dopo un cambio di topologia.
+- **Link-state**: ogni nodo inonda l'intera rete con «ecco i miei vicini diretti e i costi dei collegamenti», e ogni nodo calcola indipendentemente i percorsi più brevi partendo dal quadro completo (Dijkstra). Converge più in fretta, costa più banda e memoria per nodo.
+
+Per una mesh di dimensioni modeste, uno schema distance-vector semplificato è semplice da costruire e un buon modo per interiorizzare come si comportano questi protocolli: è quello che implementeremo.
+
+## Implementazione in Go: un nodo mesh minimale a distance-vector
+
+Ogni nodo pubblicizza periodicamente la propria tabella di routing via UDP ai vicini, e unisce gli annunci in arrivo usando la regola distance-vector standard: adotta una rotta se è più economica di quella che hai già, o se arriva dal vicino attraverso cui stai già instradando (così si propagano anche gli aumenti di costo, non solo le diminuzioni).
+
+### La tabella di routing
+
+```go
+package main
+
+import (
+	"sync"
+	"time"
+)
+
+type Route struct {
+	NextHop string
+	Cost    int
+	Updated time.Time
+}
+
+type RoutingTable struct {
+	mu     sync.Mutex
+	routes map[string]Route // destination -> best known route
+}
+
+func NewRoutingTable() *RoutingTable {
+	return &RoutingTable{routes: make(map[string]Route)}
+}
+
+// Update applies one advertised route and reports whether it changed anything.
+func (rt *RoutingTable) Update(dest, viaNeighbor string, advertisedCost int) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	newCost := advertisedCost + 1 // one more hop to reach the neighbor itself
+	current, exists := rt.routes[dest]
+
+	// Adopt the route if it's better, new, or a refresh from our current
+	// next hop (so a neighbor's own cost increases propagate to us too).
+	if !exists || newCost < current.Cost || current.NextHop == viaNeighbor {
+		sameNextHop := exists && current.NextHop == viaNeighbor
+		if sameNextHop && newCost == current.Cost {
+			rt.routes[dest] = Route{
+				NextHop: viaNeighbor,
+				Cost:    newCost,
+				Updated: time.Now(),
+			}
+			return false // refreshed, but no meaningful change
+		}
+		rt.routes[dest] = Route{
+			NextHop: viaNeighbor,
+			Cost:    newCost,
+			Updated: time.Now(),
+		}
+		return true
+	}
+	return false
+}
+
+func (rt *RoutingTable) Snapshot() map[string]Route {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make(map[string]Route, len(rt.routes))
+	for k, v := range rt.routes {
+		out[k] = v
+	}
+	return out
+}
+```
+
+### Annunciare via UDP
+
+Ogni nodo trasmette la propria tabella corrente ai vicini conosciuti a intervallo fisso. Usare UDP è deliberato: i collegamenti mesh sono spesso soggetti a perdite, e un annuncio perso viene corretto dal successivo qualche secondo dopo: pagare il costo di ritrasmissione e riordinamento di TCP per un messaggio che verrà superato a breve non compra nulla.
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"time"
+)
+
+type Advertisement struct {
+	From   string
+	Routes map[string]int // destination -> this node's cost to reach it
+}
+
+func advertiseLoop(
+	nodeName string,
+	rt *RoutingTable,
+	neighbors []string,
+	interval time.Duration,
+) {
+	conn, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		fmt.Println("advertise listen error:", err)
+		return
+	}
+	defer conn.Close()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		snap := rt.Snapshot()
+		ad := Advertisement{
+			From:   nodeName,
+			Routes: map[string]int{nodeName: 0},
+		}
+		for dest, r := range snap {
+			ad.Routes[dest] = r.Cost
+		}
+
+		payload, err := json.Marshal(ad)
+		if err != nil {
+			continue
+		}
+		for _, neighbor := range neighbors {
+			addr, err := net.ResolveUDPAddr("udp", neighbor)
+			if err != nil {
+				continue
+			}
+			conn.WriteTo(payload, addr)
+		}
+	}
+}
+```
+
+### Ricevere e inoltrare
+
+Il loop di ricezione unisce gli annunci in arrivo nella tabella locale. Un vero percorso di inoltro (che inoltri un pacchetto dati reale, non un annuncio di routing) ha bisogno anche di un controllo di hop-count o TTL per prevenire loop durante le brevi finestre in cui la tabella non è ancora convergente:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net"
+)
+
+func listenLoop(nodeName string, rt *RoutingTable, listenAddr string) error {
+	conn, err := net.ListenPacket("udp", listenAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 4096)
+	for {
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			continue
+		}
+
+		var ad Advertisement
+		if err := json.Unmarshal(buf[:n], &ad); err != nil {
+			continue
+		}
+		if ad.From == nodeName {
+			continue // ignore our own advertisement bounced back
+		}
+
+		for dest, cost := range ad.Routes {
+			if dest == nodeName {
+				continue // no need to route to ourselves
+			}
+			rt.Update(dest, from.String(), cost)
+		}
+	}
+}
+```
+
+<Warning title="La prevenzione dei loop richiede più di questo abbozzo">Questo esempio semplificato omette la gestione dello split-horizon e dell'hop-limit, entrambe necessarie ai veri protocolli distance-vector per evitare loop di routing e problemi di «count-to-infinity» quando una rotta sparisce. Le implementazioni di produzione (come lo split-horizon-with-poison-reverse di RIP) le aggiungono esplicitamente; non mettere in produzione l'abbozzo qui sopra senza modificarlo.</Warning>
+
+## Mesh networking reale in Go
+
+Non hai bisogno di costruire il routing mesh da zero per usarlo in produzione: valgono la pena di essere conosciuti due progetti Go reali e ampiamente diffusi:
+
+- **Tailscale**, scritto in gran parte in Go, costruisce una VPN mesh sopra WireGuard, gestendo la scoperta dei peer e il NAT traversal così che ogni dispositivo ottenga un percorso cifrato diretto (o inoltrato, quando necessario) verso ogni altro dispositivo.
+- **Yggdrasil Network**, anch'esso scritto in Go, implementa una mesh indipendente dai nomi e globalmente instradabile usando uno schema di routing distribuito basato su spanning tree, progettato per scalare a un numero di nodi delle dimensioni di internet senza coordinamento centrale.
+
+Entrambi meritano di essere letti come codice sorgente una volta che i fondamenti di sopra ti sembrano solidi: risolvono gli stessi problemi in stile distance-vector di cui tratta questo capitolo, a una scala e con un livello di robustezza a cui vale la pena aspirare.
+
+## Domande frequenti
+
+**Perché `RoutingTable.Update` adotta una rotta «dal vicino attraverso cui stiamo già instradando» anche quando il nuovo costo è peggiore?**
+È la parte che manda in crisi: sembra che dovrebbe accettare solo rotte migliori, ma i protocolli distance-vector hanno bisogno che si propaghino anche le cattive notizie, non solo quelle buone. Se un collegamento peggiora e il tuo next hop attuale riporta un costo più alto, devi aggiornare anche tu a quel costo più alto; altrimenti la tua tabella continua a credere che una rotta che non esiste più sia ancora quella economica, ed è esattamente così che inizia il classico problema del «count-to-infinity».
+
+**Perché UDP invece di TCP per il loop degli annunci, dato che TCP garantisce la consegna?**
+Perché quella garanzia qui è fatica sprecata. Un annuncio di routing descrive un'istantanea dei «miei costi in questo momento», e viene comunque superato dall'annuncio successivo pochi secondi dopo: pagare la macchina di ritrasmissione e ordinamento di TCP per consegnare in modo affidabile un messaggio che sta comunque per diventare obsoleto non compra nulla. La natura di UDP, soggetta a perdite ma economica, si sposa in realtà con il design autocorrettivo del protocollo: un pacchetto perso viene semplicemente corretto all'intervallo successivo.
+
+**L'abbozzo distance-vector di questo capitolo è sicuro da eseguire in produzione così com'è?**
+No, e il riquadro Warning lo dice esplicitamente: omette la gestione di split-horizon e hop-limit, di cui veri protocolli come RIP hanno bisogno per evitare loop di routing quando una rotta sparisce. Questa implementazione è deliberatamente un veicolo di apprendimento per interiorizzare come si comporta la convergenza distance-vector, non un router mesh deployabile: il codice di produzione ha bisogno della macchina di prevenzione dei loop stratificata sopra.
+
+**Perché questo capitolo sceglie distance-vector invece di link-state per l'esempio pratico?**
+Soprattutto perché è più semplice da costruire e da ragionare alla scala di un esercizio di apprendimento: ogni nodo deve solo conoscere il «costo verso la destinazione tramite questo vicino», non l'intera topologia della rete. I protocolli link-state convergono più in fretta e sono ciò che le vere mesh su scala internet spesso preferiscono, ma richiedono di inondare ogni nodo con l'intera topologia ed eseguire Dijkstra in locale, il che è più macchinario di quanto serva a una prima implementazione di routing mesh.
+
+**Come si collega tutto questo a Tailscale o Yggdrasil: sono solo versioni più grandi di questo codice?**
+Concettualmente sì, nel senso che risolvono lo stesso problema di fondo: scoprire i vicini e calcolare le rotte su una topologia che cambia. Ma aggiungono interi strati che questo capitolo non tocca: Tailscale sovrappone una mesh a WireGuard con NAT traversal e scoperta dei peer, e Yggdrasil usa uno schema indipendente dai nomi basato su spanning tree, costruito per scalare a reti delle dimensioni di internet senza coordinamento centrale. Leggere il loro codice sorgente una volta che i fondamenti distance-vector ti sembrano solidi è il passo successivo naturale verso cui questo capitolo punta.
+
+## Punti chiave
+
+- Le reti mesh barattano un punto di guasto centrale con percorsi ridondanti e rotte ricalcolate continuamente.
+- Il routing distance-vector, in cui ogni nodo comunica ai vicini i costi migliori che conosce, è semplice da implementare ed è un buon veicolo di apprendimento, anche se per la produzione servono meccanismi di prevenzione dei loop.
+- UDP è il trasporto giusto per gli annunci periodici di routing: soggetto a perdite per design, ma autocorrettivo all'intervallo successivo.
+- Tailscale e Yggdrasil sono codebase Go reali e di produzione che risolvono esattamente questo problema su larga scala.

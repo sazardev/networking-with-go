@@ -1,0 +1,115 @@
+---
+id: "[1.21.0]"
+title: "Dalla NIC a Go: come i pacchetti raggiungono il tuo programma"
+---
+
+# Dalla NIC a Go: come i pacchetti raggiungono il tuo programma
+
+> "Dovremmo dimenticarci delle piccole efficienze, diciamo per il 97% del tempo: l'ottimizzazione prematura è la radice di tutti i mali."
+> — Donald Knuth, *Structured Programming with go to Statements* (1974)
+
+Tra il filo e il tuo `conn.Read` c'è una quantità sorprendente di meccanismi: una network interface card, un motore DMA, anelli di descrittori, transazioni PCIe, interrupt, uno stack di rete nel kernel, socket buffer e il network poller del runtime di Go. Ogni livello può essere il motivo per cui un servizio è veloce, lento o inspiegabilmente irregolare sotto carico. Non devi leggere il datasheet di una NIC per scrivere un buon server, ma ti serve un modello mentale di dove il pacchetto passa il suo tempo.
+
+Questo capitolo segue un pacchetto dalla PHY a una goroutine di Go e poi di nuovo fuori. Lungo la strada spiega gli offload hardware che cambiano ciò che il tuo codice vede davvero, le code del kernel che decidono quale CPU gestisce una connessione e il comportamento del runtime di Go che determina se una read bloccante costa uno slot dello scheduler o un thread.
+
+### La NIC è un piccolo computer
+
+Una network interface card moderna non è un connettore stupido. Ha una **PHY** che parla il livello fisico, un **MAC** che gestisce framing e indirizzamento e un motore DMA che sposta i pacchetti tra il filo e la memoria dell'host senza che la CPU copi ogni byte.
+
+La struttura usuale è una coppia di **anelli di descrittori**:
+
+```
+RX ring: [desc 0][desc 1][desc 2] ...  →  DMA writes packet buffers
+TX ring: [desc 0][desc 1][desc 2] ...  →  DMA reads packet buffers
+```
+
+Ogni descrittore punta a un buffer nella memoria dell'host e porta con sé flag di stato. La NIC scrive i frame ricevuti nei buffer e aggiorna il descrittore; il driver consegna i descrittori completati al kernel. In trasmissione, il driver riempie i buffer, aggiorna la coda dell'anello e la NIC li legge. Gli anelli sono l'interfaccia tra hardware e software, e la loro dimensione è un compromesso tra latenza e throughput: un anello più profondo assorbe le raffiche ma aggiunge ritardo di accodamento.
+
+Le NIC moderne hanno molti anelli e molte code. **RSS** (Receive Side Scaling) calcola l'hash della 4-tupla del pacchetto — IP e porta di origine e destinazione — per scegliere una coda, così connessioni diverse finiscono su CPU diverse e la loro elaborazione scala tra i core. **MSI-X** dà a ogni coda il proprio vettore di interrupt, il che evita che un singolo handler di interrupt diventi il collo di bottiglia. Sul lato trasmissione, **XPS** può indirizzare un flusso verso una coda associata alla CPU che lo sta inviando, migliorando la località della cache.
+
+### Interrupt, NAPI e il costo dell'essere cortesi
+
+Il design ingenuo è un interrupt per pacchetto. A 10 Gbps e con frame piccoli, sono milioni di interrupt al secondo, e la CPU passa tutto il tempo a entrare e uscire dal contesto di interrupt. Linux usa **NAPI**: il primo pacchetto scatena un interrupt, il driver disabilita gli interrupt successivi per quella coda e il kernel fa polling dell'anello in una softirq con un budget limitato. Quando il budget si esaurisce, la coda viene ripianificata, così un flood non può affamare il resto del sistema.
+
+Ecco perché esiste l'**interrupt coalescing**: la NIC aspetta qualche microsecondo o accumula qualche pacchetto prima di alzare un interrupt. Migliora drasticamente il throughput e riduce l'uso della CPU, al prezzo di latenza aggiuntiva. Un servizio sensibile alla latenza può volere il coalescing ridotto o disabilitato; un servizio di trasferimento massivo lo vuole attivo.
+
+Il kernel poi fa passare il pacchetto attraverso lo stack di rete: valida il frame, applica **GRO** (Generic Receive Offload) per unire pacchetti correlati, esegue netfilter e il routing e mette il payload nel buffer di ricezione del socket. Il risveglio del socket è ciò che alla fine fa tornare una `Read` bloccata.
+
+### Offload: cosa fa l'hardware per te
+
+Diversi offload cambiano il rapporto tra il tuo codice e il filo:
+
+- **Checksum offload** permette alla NIC di calcolare o verificare i checksum TCP/UDP, così il kernel non deve farlo.
+- **TSO/GSO** (TCP Segmentation Offload / Generic Segmentation Offload) permette al kernel di passare alla NIC un buffer grande e di farlo dividere in segmenti della dimensione MSS, invece di far fare la suddivisione allo stack.
+- **LRO** (Large Receive Offload) unisce i pacchetti in arrivo; è meno comune di GRO perché può confondere il forwarding e le misurazioni di latenza.
+- **SR-IOV** espone le virtual function di una NIC direttamente alle macchine virtuali, aggirando lo stack di rete dell'host.
+- **AF_XDP** e **DPDK** vanno oltre: permettono a un programma in user space di fare polling direttamente della NIC, aggirando gran parte dello stack del kernel. Possono raggiungere milioni di pacchetti al secondo, al prezzo di dedicare core, gestire la memoria e rinunciare alla maggior parte delle funzionalità di rete del kernel.
+
+Gli offload non sono gratis sul piano della latenza. Una grande raffica TSO può restare nella coda della NIC; il coalescing ritarda gli interrupt; un anello profondo aggiunge accodamento. La configurazione giusta dipende dal fatto che il carico sia limitato dal throughput o dalla latenza, e questi due spesso vogliono impostazioni opposte.
+
+### Il lato del runtime di Go
+
+Go non espone la NIC direttamente. Usa i socket del kernel e il proprio **network poller**, che si basa su `epoll` su Linux, `kqueue` su BSD/macOS e IOCP su Windows. Quando una goroutine chiama `conn.Read` e non ci sono dati disponibili, il runtime registra il file descriptor nel poller e parcheggia la goroutine. Il thread del sistema operativo è libero di eseguire altre goroutine. Quando il poller segnala che è pronta, la goroutine torna eseguibile.
+
+È questo design che permette a un server Go di tenere decine di migliaia di connessioni inattive senza un thread per connessione. È anche il motivo per cui il costo di una syscall conta: ogni `Read`/`Write` che sposta davvero dati entra nel kernel, e raggruppare queste chiamate è spesso la differenza tra un server veloce e uno occupato. `bufio.Reader`/`bufio.Writer` riducono il numero di syscall; `io.Copy` può usare `sendfile` per i trasferimenti da file a socket, evitando una copia attraverso lo user space.
+
+Alcuni parametri specifici di Go contano in pratica:
+
+- **`GOMAXPROCS`** controlla quanti thread del sistema operativo possono eseguire codice Go contemporaneamente; non limita le goroutine e di solito dovrebbe corrispondere alle CPU disponibili per il processo.
+- **`SO_REUSEPORT`** permette a più listener di fare bind sulla stessa porta, così il kernel può distribuire le connessioni in arrivo tra loro. È un modo comune per scalare gli accept loop senza un singolo lock.
+- **`TCP_NODELAY`** disabilita l'algoritmo di Nagle per le scritture piccole sensibili alla latenza; è un compromesso, non un miglioramento predefinito.
+- Le **deadline** (`SetReadDeadline`, `SetWriteDeadline`) sono il modo in cui un server Go evita che un peer bloccato tenga una goroutine per sempre.
+- Le **dimensioni dei buffer** dovrebbero corrispondere al carico. Un buffer di lettura da 4 KB su un flusso a 10 Gbps crea molti più syscall di un buffer da 64 KB; un buffer da 1 MB per connessione inattiva spreca memoria.
+
+<DeepDive title="Perché una connessione veloce può comunque essere lenta">Una singola connessione TCP è limitata dalla congestion window e dalla receive window, non solo dalla velocità del link. Su un percorso lungo, il prodotto banda-ritardo può richiedere megabyte in volo per riempire il tubo, e una window piccola limita il throughput indipendentemente da quanto sia veloce la NIC. È lo stesso limite del capitolo sulle prestazioni, ora visibile nei socket buffer del kernel e nell'anello della NIC. Più banda non lo risolve; lo fanno il window scaling, un buffer di ricezione più grande ed evitare copie inutili.</DeepDive>
+
+<Warning title="Gli offload possono nascondere il pacchetto che stai cercando di misurare">Una cattura di pacchetti fatta sull'host può mostrare "pacchetti" grandi che non sono mai stati sul filo, perché TSO/GSO non li aveva ancora segmentati. Il coalescing lato ricezione può unire pacchetti arrivati separatamente. Quando contano le misurazioni di latenza o di dimensione dei pacchetti, disabilita gli offload pertinenti sull'interfaccia o cattura alla NIC/tap fisico, e di' da quale punto di osservazione vengono i numeri.</Warning>
+
+### Cosa misurare
+
+Quando un servizio di rete Go è più lento del previsto, misura i livelli in ordine:
+
+- **NIC e driver:** `ethtool -S` per drop, errori e statistiche delle code; `ethtool -k` per lo stato degli offload; dimensioni degli anelli con `ethtool -g`.
+- **Kernel:** `/proc/net/softnet_stat` per pacchetti scartati e tempo passato senza budget; `ss -ti` per le code dei socket, le ritrasmissioni e la congestion window; `nstat`/`netstat -s` per i contatori di protocollo.
+- **Go:** profili CPU e heap con `pprof`; `runtime/metrics` per goroutine e GC; `GODEBUG=gctrace=1` quando il sospetto è l'allocazione.
+- **Hardware:** `perf` per cache miss e cicli; un tap fisico o una porta mirror quando la cattura sull'host non concorda con il filo.
+
+Il risultato più comune non è un misterioso bug del kernel. È un buffer troppo piccolo, una syscall per byte, una goroutine bloccata senza deadline o una coda fissata a una sola CPU.
+
+### Le formule dietro i numeri
+
+- **Packet rate:** `line rate / ((frame bytes + 20) × 8)`. I 20 byte coprono preambolo, SFD e inter-frame gap. A 10 Gbps con frame da 64 byte, sono circa 14,88 milioni di pacchetti al secondo.
+- **Legge di Little:** `L = λW`. A 100.000 richieste al secondo e 20 ms di tempo medio nel sistema, in media 2.000 richieste sono in volo.
+- **Tetto per flusso:** `window / RTT`, lo stesso limite del capitolo sul trasporto. Più banda non aiuta un flusso la cui window è troppo piccola.
+- **Budget di pacchetti per core:** `packets per second / cores`. Confrontalo con il costo di una syscall e con il lavoro per pacchetto del driver prima di dare per scontato che il kernel sia il collo di bottiglia.
+
+<Axiom>Un pacchetto è veloce solo quanto la coda più lenta che attraversa. Misura la coda, non la media.</Axiom>
+
+## Domande frequenti
+
+**Go usa un thread per connessione?**
+No. Le goroutine sono multiplexate sugli thread del sistema operativo dallo scheduler, e le read di rete bloccate sono gestite dal network poller del runtime. Una goroutine in attesa su un socket non tiene occupato un thread.
+
+**Perché `GOMAXPROCS` non risolve il mio problema di throughput?**
+Controlla l'esecuzione parallela di Go, non l'elaborazione per coda del kernel né la capacità della NIC. Se una coda RSS o un socket è il collo di bottiglia, aggiungere P non aiuta. Controlla prima la distribuzione delle code e le window dei socket.
+
+**Dovrei disabilitare l'algoritmo di Nagle?**
+Solo per scritture piccole sensibili alla latenza. Per i trasferimenti massivi, lasciarlo attivo riduce il numero di pacchetti. Misura entrambi; non dare per scontato che `TCP_NODELAY` sia sempre più veloce.
+
+**DPDK o AF_XDP valgono la pena per un normale server API in Go?**
+Quasi mai. Sono per carichi che hanno bisogno di milioni di pacchetti al secondo e che possono dedicare core e gestire il proprio stack di protocollo. Un normale server `net/http` trae molto più beneficio da meno allocazioni, buffer più grandi e timeout adeguati.
+
+### Per approfondire
+
+- Documentazione del kernel Linux: sezioni *Networking* (NAPI, GRO, RSS, XDP) e *Scaling*.
+- Documentazione di [DPDK — Data Plane Development Kit](https://www.dpdk.org/), per l'architettura kernel-bypass.
+- Datasheet dei controller Ethernet Intel (anelli di descrittori RX/TX, MSI-X, RSS).
+- La documentazione del pacchetto `net` di Go e il sorgente del runtime per `netpoll` (`runtime/netpoll.go`).
+- Brendan Gregg, *Systems Performance*, capitoli sull'analisi di rete e CPU.
+
+### Curiosità e note
+
+- Con frame da 64 byte, un link 10GbE arriva al massimo a circa 14,88 milioni di pacchetti al secondo. Spesso il vero limite è il frame rate, non il bit rate.
+- L'interrupt coalescing può ridurre drasticamente l'uso della CPU e aggiungere centinaia di microsecondi di latenza. L'impostazione giusta dipende dal carico, non da un valore predefinito universale.
+- `io.Copy` da un file a una connessione TCP può usare `sendfile`, tenendo i dati nel kernel ed evitando una copia in user space.
+- Una cattura di pacchetti sull'host non equivale a una cattura sul filo: gli offload cambiano ciò che l'host vede prima e dopo la NIC.

@@ -1,0 +1,168 @@
+---
+id: "[4.13.0]"
+title: "Reti wireless e Go"
+---
+
+# Reti wireless e Go
+
+> "Una connessione cablata è una conversazione attraverso un tubo: dici qualcosa a un'estremità e arriva all'altra. Il wireless è gridare in una stanza affollata sperando che la persona giusta ti senta mentre tutti gli altri gridano. La fisica è più disordinata, e lo è anche tutto ciò che si costruisce sopra."
+
+## Cosa cambia davvero con il wireless
+
+Tutto quello che hai imparato su TCP, UDP e socket vale ancora una volta che un collegamento wireless è attivo: il pacchetto `net` di Go non sa né si cura se i byte hanno viaggiato su rame o via radio. Quello che cambia è tutto ciò che sta *sotto*: una radio Wi-Fi (802.11) deve negoziare un mezzo condiviso e rumoroso, gestire le collisioni, amministrare la potenza del segnale e il roaming tra access point, e ritrasmettere con un'aggressività molto maggiore di quanto Ethernet abbia mai bisogno.
+
+Quel livello (costruzione dei frame 802.11, accesso al canale, ritrasmissione) vive nel firmware e nello stack dei driver wireless del sistema operativo. Non è qualcosa in cui un programma Go portabile e multipiattaforma possa entrare direttamente. Non esiste un pacchetto della standard library per il framing 802.11 grezzo, e non dovrebbe esserci: i dettagli sono radicalmente diversi tra `nl80211`/`mac80211` su Linux, la Native Wifi API su Windows e CoreWLAN su macOS, e sbagliarli rischia di destabilizzare lo stack di rete del sistema operativo stesso.
+
+<Warning title="L'iniezione di 802.11 grezzo non è portabile">L'iniezione di frame e la cattura in monitor mode sono possibili su Linux con supporto del driver, privilegi di root e o binding cgo a `libnl`/`libpcap` o chiamate a strumenti come `iw`. Non esiste un'API Go multipiattaforma per questo, e il codice di produzione non dovrebbe dipenderne.</Warning>
+
+## Cosa può fare davvero Go con il wireless
+
+La risposta onesta e pratica è: Go automatizza e monitora il networking wireless nello stesso modo in cui automatizza qualsiasi altra cosa sul sistema operativo, cioè chiamando le API di rete standard una volta che il collegamento esiste, e ricorrendo a strumenti di piattaforma o leggendo statistiche esposte dal kernel per tutto ciò che richiede visibilità a livello radio. Tre approcci coprono quasi ogni caso d'uso reale:
+
+- **Tratta l'interfaccia wireless come qualsiasi altra interfaccia di rete.** Una volta associata, un adattatore Wi-Fi è solo un'altra interfaccia con un indirizzo IP; `net.Interfaces()` e `net.Dial` funzionano allo stesso modo.
+- **Invoca gli strumenti del sistema operativo per le informazioni a livello radio.** SSID, potenza del segnale (RSSI) e canale non sono esposti tramite `net`, ma `nmcli`/`iw` (Linux), `netsh wlan` (Windows) e `airport`/`wdutil` (macOS) li espongono come testo che puoi analizzare con `os/exec`.
+- **Gestisci l'infrastruttura wireless via SNMP.** Gli access point e i controller enterprise espongono il loro stato via SNMP, che è un protocollo di rete che Go può parlare direttamente: nessuno strumento del sistema operativo necessario.
+
+### Enumerare e ispezionare le interfacce
+
+`net.Interfaces()` (standard library) funziona allo stesso modo per adattatori cablati e wireless, ed è il primo passo giusto per qualsiasi strumento che debba sapere cosa è disponibile prima di decidere come arrivare ai dettagli specifici della radio:
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+	"strings"
+)
+
+func listWirelessCandidates() ([]net.Interface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("listing interfaces: %w", err)
+	}
+
+	var wireless []net.Interface
+	for _, iface := range ifaces {
+		// A naming convention heuristic (wlan0, wlp2s0, en0 on macOS
+		// Wi-Fi, etc.). Not authoritative—use OS tools below for a
+		// definitive answer.
+		name := strings.ToLower(iface.Name)
+		if strings.HasPrefix(name, "wl") || strings.HasPrefix(name, "wi") {
+			wireless = append(wireless, iface)
+		}
+	}
+	return wireless, nil
+}
+```
+
+### Leggere lo stato radio tramite gli strumenti del sistema operativo
+
+Per potenza del segnale reale, SSID e canale, la strada onesta è `os/exec` verso lo strumento della piattaforma, analizzando l'output strutturato che offre. La CLI di NetworkManager su Linux (`nmcli`) può emettere un output conciso e adatto agli script, il che la rende un buon bersaglio:
+
+```go
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+type WifiNetwork struct {
+	SSID    string
+	Signal  int // percentage, per nmcli
+	Channel string
+}
+
+// scanWifi shells out to `nmcli` (Linux) to list nearby networks.
+// This is inherently platform-specific; a real tool would branch on runtime.GOOS.
+func scanWifi() ([]WifiNetwork, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "nmcli",
+		"-t", "-f", "SSID,SIGNAL,CHAN", "dev", "wifi", "list")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("nmcli: %w", err)
+	}
+
+	var networks []WifiNetwork
+	scanner := bufio.NewScanner(strings.NewReader(string(out)))
+	for scanner.Scan() {
+		fields := strings.Split(scanner.Text(), ":")
+		if len(fields) < 3 {
+			continue
+		}
+		var signal int
+		fmt.Sscanf(fields[1], "%d", &signal)
+		networks = append(networks, WifiNetwork{
+			SSID: fields[0], Signal: signal, Channel: fields[2],
+		})
+	}
+	return networks, scanner.Err()
+}
+```
+
+Il flag `-t` chiede a `nmcli` un output specificamente analizzabile dalla macchina, separato da due punti, così che gli script non debbano combattere con l'allineamento delle colonne: preferisci sempre la modalità di output orientata agli script di uno strumento rispetto a quella per gli umani, quando esiste.
+
+### Gestire gli access point via SNMP
+
+I controller wireless enterprise e gli access point espongono tipicamente il loro stato operativo (numero di client, utilizzo del canale, potenza della radio) via SNMP, che a differenza del framing 802.11 *è* un normale protocollo di rete che Go può parlare nativamente su UDP. Un client SNMP puro Go reale e ampiamente usato è `github.com/gosnmp/gosnmp`; la forma di una query è questa:
+
+```go
+// Illustrative: querying an AP's client count via SNMP GET.
+// Requires the gosnmp module and the vendor's actual OID for the counter.
+params := &gosnmp.GoSNMP{
+	Target:    "10.0.0.5",
+	Port:      161,
+	Community: "public",
+	Version:   gosnmp.Version2c,
+	Timeout:   time.Duration(2) * time.Second,
+}
+if err := params.Connect(); err != nil {
+	log.Fatal(err)
+}
+defer params.Conn.Close()
+
+// OID below is vendor-specific.
+result, err := params.Get([]string{".1.3.6.1.4.1.9.9.618.1.8.1.0"})
+```
+
+Questa è una forma reale e corretta per una query SNMP: l'OID specifico viene sempre dal MIB del produttore dell'access point, ed è per questo che gli strumenti di produzione spediscono una tabella di OID invece di codificarne uno a mano.
+
+## Preoccupazioni wireless pratiche da modellare
+
+Anche senza toccare i frame 802.11, un programma Go che gestisce client wireless dovrebbe tenere conto di comportamenti di cui il codice cablato di solito non si preoccupa:
+
+- **Roaming.** La connessione a livello IP di un client può sopravvivere al passaggio tra access point, ma durante l'handoff c'è spesso un breve blackout: progetta retry e timeout di conseguenza.
+- **Latenza e perdita variabili.** L'interferenza radio significa che la logica di retry che funziona bene su Ethernet può essere troppo aggressiva o troppo indulgente su Wi-Fi; testala in condizioni realistiche.
+- **Captive portal.** Il Wi-Fi pubblico spesso intercetta la prima richiesta HTTP per mostrare una pagina di login. Un client robusto dovrebbe rilevare un captive portal (tipicamente un redirect inatteso o un mismatch di certificato TLS) invece di trattarlo come un guasto di rete.
+
+## Domande frequenti
+
+**Perché la standard library di Go non include semplicemente un pacchetto per l'iniezione di frame 802.11 grezzi?**
+Perché non esiste un modo portabile per costruirlo onestamente. La logica di costruzione dei frame, accesso al canale e ritrasmissione vive nello stack dei driver del sistema operativo stesso (`nl80211`/`mac80211` su Linux, la Native Wifi API su Windows, CoreWLAN su macOS), e quei tre mondi non condividono una forma comune. Un pacchetto della standard library dovrebbe o scegliere una piattaforma e fingere che le altre non esistano, o avvolgere qualcosa che rischia di destabilizzare lo stack di rete del sistema operativo stesso, che è esattamente il motivo per cui questo capitolo tratta l'iniezione in monitor mode come una faccenda specifica di Linux, root e cgo, piuttosto che come un'API portabile.
+
+**Se `net.Interfaces()` non mi sa dire l'SSID o la potenza del segnale, perché usarlo comunque per il lavoro wireless?**
+Perché risponde a una domanda diversa, ma comunque necessaria: quali interfacce di forma wireless esistono su questa macchina prima ancora di cercare i dettagli radio. L'euristica sui nomi in `listWirelessCandidates` (che corrisponde ai prefissi `wl`/`wi`) è deliberatamente non autorevole: è un primo filtro, e lo strumento del sistema operativo che invochi dopo è quello che ti dà SSID e canale reali e definitivi.
+
+**Perché preferire l'output di `nmcli -t` invece di analizzare quello che `nmcli` stampa di default?**
+Perché l'output predefinito, rivolto agli umani, è allineato a colonne per un terminale, e l'allineamento a colonne è esattamente il tipo di formattazione che rompe un parser nel momento in cui un nome di rete è insolitamente lungo o corto. Il flag `-t` mette `nmcli` in un output conciso, separato da due punti e adatto agli script: lo stesso principio del preferire NETCONF/gNMI allo screen-scraping nel capitolo sull'automazione: cerca la modalità orientata alla macchina di uno strumento ogni volta che esiste.
+
+**La connessione del mio client wireless sopravvive al roaming tra access point, allora perché la mia richiesta a volte si blocca o fallisce?**
+È il blackout da roaming che questo capitolo menziona esplicitamente: spesso c'è un breve intervallo senza connettività durante l'handoff vero e proprio tra access point, anche se la connessione a livello IP nominalmente sopravvive. Se la tua logica di retry e timeout assume una continuità da Ethernet, quell'intervallo viene letto come un guasto di rete; la soluzione è sintonizzare retry e timeout sul comportamento specifico del wireless invece di riusare i default del cablato.
+
+**In cosa è diverso SNMP dall'approccio con gli strumenti del sistema operativo usato per `nmcli`/`netsh wlan`?**
+SNMP è un vero protocollo di rete che Go parla nativamente su UDP: nessun ricorso alla shell, nessuna analisi di testo per umani; è per questo che è lo strumento giusto per gestire access point e controller enterprise invece dell'adattatore Wi-Fi di un singolo laptop. Il compromesso è che i contatori e le impostazioni reali stanno dietro OID specifici del produttore, dal MIB dell'AP, quindi uno strumento di produzione ha bisogno di una tabella di OID invece di una singola stringa codificata a mano come nell'esempio illustrativo qui.
+
+## Punti chiave
+
+- Il pacchetto `net` di Go funziona allo stesso modo su collegamenti cablati e wireless una volta stabilita una connessione; la differenza vive interamente sotto quel livello.
+- Non esiste un'API Go portabile per il framing 802.11 grezzo: automazione e monitoraggio invocano invece gli strumenti del sistema operativo (`nmcli`, `netsh wlan`, `airport`) via `os/exec`.
+- SNMP è un vero protocollo di rete che Go può parlare nativamente, ed è il modo standard per gestire access point e controller enterprise.
+- Progetta tenendo conto delle realtà specifiche del wireless (blackout da roaming, latenza variabile, captive portal) che il codice di networking cablato raramente deve considerare.

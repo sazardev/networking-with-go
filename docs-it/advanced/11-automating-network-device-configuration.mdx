@@ -1,0 +1,202 @@
+---
+id: "[4.11.0]"
+title: "Automazione della configurazione dei dispositivi di rete"
+---
+
+# Automazione della configurazione dei dispositivi di rete
+
+> "Un amanuense medievale copiava i libri a mano, una lettera alla volta, e ogni copia rischiava un nuovo errore di battitura. La stampa a caratteri mobili non rese solo la copia più veloce: rese ogni copia identica. Automatizzare la configurazione di rete è la tua stampa a caratteri mobili: invece di un ingegnere che ribatte lo stesso cambio di VLAN su quattrocento switch alle 2 di notte, un programma lo applica ovunque, nello stesso modo, ogni volta."
+
+## Perché la configurazione manuale non scala
+
+Ogni ingegnere di rete ha una storia su un singolo `no shutdown` digitato male che ha mandato giù una filiale. La configurazione manuale e interattiva — fai SSH, digiti comandi, speri di ricordarteli tutti — funziona bene per un dispositivo. Crolla su scala per motivi che non hanno nulla a che vedere con l'abilità:
+
+- **Config drift.** I dispositivi configurati a mano divergono lentamente gli uni dagli altri e da qualunque cosa sia scritta nel runbook.
+- **Nessuna traccia di audit.** "Chi ha cambiato la ACL martedì?" è difficile da rispondere quando la risposta vive nella cronologia del terminale di qualcuno.
+- **L'errore umano si accumula.** Un errore di battitura in un dispositivo è un errore di battitura. Un errore di battitura copiato e incollato in duecento dispositivi è un'interruzione del servizio.
+- **Velocità dei cambiamenti.** Gli ambienti cloud-native riconfigurano le reti di continuo; gli umani che digitano comandi CLI non riescono a stare al passo.
+
+L'automazione sostituisce "un ingegnere si ricorda di farlo correttamente" con "un programma lo fa allo stesso modo ogni volta e ti dice quando non può".
+
+## Due filosofie: screen-scraping vs. API strutturate
+
+I dispositivi di rete espongono la configurazione attraverso due grandi stili, e conta contro quale dei due stai automatizzando.
+
+**Lo screen-scraping della CLI** tratta il dispositivo come farebbe un umano: apri una sessione SSH, invii comandi testuali (`show version`, `configure terminal`, `interface GigabitEthernet0/1`) e analizzi il testo che torna indietro. Funziona su quasi qualsiasi dispositivo mai costruito, perché quasi ogni dispositivo ha una CLI. La sua debolezza è che il formato di output è pensato per gli occhi umani, non per le macchine: i vendor cambiano la formulazione tra una versione di firmware e l'altra, e il tuo parser si rompe.
+
+**Le API model-driven** — NETCONF e il suo fratello minore gNMI — scambiano dati strutturati (XML per NETCONF, protobuf per gNMI) invece di testo libero, validati contro uno schema formale (YANG). Chiedi "lo stato operativo dell'interfaccia 3" e ricevi indietro una struttura tipizzata, non un paragrafo su cui devi fare regex. Sono la risposta giusta a lungo termine, ma non ogni dispositivo in una rete reale le supporta ancora, ed è per questo che l'automazione via screen-scraping resta una parte ampia e legittima del lavoro.
+
+<DeepDive title="NETCONF e gNMI, in breve">NETCONF (RFC 6241) gira su SSH e scambia "configuration datastore" XML. gNMI è l'equivalente più recente di Google, basato su gRPC, che scambia messaggi protobuf e supporta anche la telemetria in streaming oltre alla configurazione. Entrambi sono modellati su schemi YANG definiti dal progetto OpenConfig o dal vendor. Go ha librerie client vere per entrambi gli ecosistemi (per esempio `openconfig/gnmic` per gNMI), ma i concetti — non una specifica API — sono ciò che devi saper riconoscere quando li incontri in una rete reale.</DeepDive>
+
+## Implementazione in Go
+
+La libreria standard di Go non include un pacchetto per l'automazione di rete, ma ti dà tutto il necessario per costruirne uno: `golang.org/x/crypto/ssh` per il trasporto, `text/template` per generare configurazioni corrette e ripetibili, e le goroutine per farlo su tutta una flotta di dispositivi insieme.
+
+### Parlare con un dispositivo via SSH
+
+`golang.org/x/crypto/ssh` è il client SSH reale e ampiamente usato per Go. Ecco una funzione minima che apre una sessione, esegue un singolo comando e restituisce l'output — il mattone di base di qualsiasi strumento di automazione via screen-scraping:
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// runCommand opens an SSH session to a device and runs a single command.
+func runCommand(addr, user, password, cmd string) (string, error) {
+	config := &ssh.ClientConfig{
+		User: user,
+		Auth: []ssh.AuthMethod{ssh.Password(password)},
+		// demo only: verify real host keys in production
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}
+
+	client, err := ssh.Dial("tcp", addr, config)
+	if err != nil {
+		return "", fmt.Errorf("dial %s: %w", addr, err)
+	}
+	defer client.Close()
+
+	session, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("session: %w", err)
+	}
+	defer session.Close()
+
+	out, err := session.CombinedOutput(cmd)
+	if err != nil {
+		return "", fmt.Errorf("run %q: %w", cmd, err)
+	}
+	return string(out), nil
+}
+```
+
+<Warning title="Non distribuire mai InsecureIgnoreHostKey">`ssh.InsecureIgnoreHostKey()` accetta qualsiasi host key, il che significa che non può rilevare un attacco man-in-the-middle. Gli strumenti di automazione reali verificano la host key contro un file known-hosts con `ssh.FixedHostKey` o un `HostKeyCallback` personalizzato.</Warning>
+
+### Generare la configurazione da un template
+
+Il modo più sicuro per evitare errori di battitura è non digitare mai la configurazione a mano. `text/template` (libreria standard) ti permette di definire una volta uno scheletro di configurazione e riempirlo da una struct Go — lo stesso approccio usato da strumenti come Ansible, meno lo YAML:
+
+```go
+package main
+
+import (
+	"os"
+	"text/template"
+)
+
+type Interface struct {
+	Name  string
+	VLAN  int
+	Descr string
+}
+
+const vlanTemplate = `interface {{.Name}}
+ description {{.Descr}}
+ switchport access vlan {{.VLAN}}
+ no shutdown
+!
+`
+
+func renderConfig(iface Interface) error {
+	tmpl, err := template.New("vlan").Parse(vlanTemplate)
+	if err != nil {
+		return err
+	}
+	return tmpl.Execute(os.Stdout, iface)
+}
+```
+
+Poiché il template è dato, non codice, la stessa funzione di rendering produce un output corretto e coerente sia che tu stia configurando una interfaccia sia diecimila — e puoi fare unit test della stringa renderizzata prima che tocchi mai un dispositivo.
+
+### Distribuire su una flotta
+
+Le distribuzioni reali toccano molti dispositivi, e farlo uno alla volta vanifica lo scopo. Le goroutine rendono semplice il rollout concorrente, purché tu limiti la concorrenza così da non aprire migliaia di sessioni SSH insieme e purché registri quali dispositivi hanno fallito invece di interrompere l'intera esecuzione:
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+type Result struct {
+	Device string
+	Err    error
+}
+
+func applyToFleet(devices []string, cmd string, concurrency int) []Result {
+	results := make([]Result, len(devices))
+	sem := make(chan struct{}, concurrency) // bound concurrent SSH sessions
+	var wg sync.WaitGroup
+
+	for i, d := range devices {
+		wg.Add(1)
+		go func(i int, device string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			_, err := runCommand(device+":22", "admin", "changeme", cmd)
+			results[i] = Result{Device: device, Err: err}
+		}(i, d)
+	}
+	wg.Wait()
+	return results
+}
+
+func main() {
+	devices := []string{"switch1.lab", "switch2.lab", "switch3.lab"}
+	for _, r := range applyToFleet(devices, "show version", 10) {
+		if r.Err != nil {
+			fmt.Printf("FAILED %s: %v\n", r.Device, r.Err)
+			continue
+		}
+		fmt.Printf("OK %s\n", r.Device)
+	}
+}
+```
+
+Il channel con buffer `sem` agisce da semaforo: solo `concurrency` goroutine possono tenere un token insieme, così ottieni parallelismo senza sovraccaricare i dispositivi o i file descriptor della tua macchina.
+
+## Reti di sicurezza: dry run e rollback
+
+Un'automazione che applica i cambiamenti all'istante e in modo irreversibile è un'automazione che trasforma un piccolo errore in un'interruzione estesa a tutta la flotta. Gli strumenti di livello produzione aggiungono sempre uno strato che il codice qui sopra non mostra:
+
+- **Prima il dry run.** Renderizza la configurazione e fai il diff con lo stato attuale del dispositivo prima di applicare qualcosa.
+- **Dispositivi canary.** Applica a uno o due dispositivi non critici, verifica, poi distribuisci sul resto.
+- **Piano di rollback.** Salva la configurazione precedente prima di cambiarla, e abbi un percorso automatizzato per tornarci.
+- **Idempotenza.** Eseguire due volte la stessa automazione dovrebbe produrre lo stesso stato finale, non impilare cambiamenti duplicati.
+
+Nessuna di queste cose è esotica — le tecniche di simulazione di rete e laboratorio virtuale del capitolo precedente sono esattamente dove dovresti testare questo tipo di automazione prima che tocchi mai hardware di produzione.
+
+## Domande frequenti
+
+**Perché non automatizzare semplicemente la CLI ovunque — perché preoccuparsi di NETCONF o gNMI?**
+Perché lo screen-scraping è fondamentalmente un indovinare. Quando analizzi l'output testuale di `show version`, ti affidi a una formulazione che un vendor è libero di cambiare nella prossima release di firmware, e la tua regex non ha idea che sia successo finché non restituisce silenziosamente spazzatura. NETCONF e gNMI scambiano dati validati contro uno schema YANG, così ricevi indietro una struttura tipizzata invece di un paragrafo da decifrare a ritroso. La risposta onesta è che entrambi gli approcci contano oggi: le API strutturate sono la direzione in cui va il settore, ma lo screen-scraping è ancora come molto hardware reale e più vecchio viene automatizzato.
+
+**`ssh.InsecureIgnoreHostKey()` è mai accettabile da usare?**
+Solo in laboratorio, e solo perché sai già esattamente con quale dispositivo stai parlando. In produzione vanifica l'intero scopo della verifica delle host key — passerà allegramente le tue credenziali e i comandi di configurazione a un attaccante piazzato in mezzo alla connessione, e non ti dirà mai che qualcosa è andato storto. Sostituiscilo con `ssh.FixedHostKey` o con una callback che controlla un file known-hosts prima che questo codice si avvicini a infrastruttura reale.
+
+**Perché generare la configurazione da un `text/template` invece di costruire semplicemente la stringa con `fmt.Sprintf`?**
+`fmt.Sprintf` funziona finché la configurazione non diventa abbastanza complicata che stai concatenando condizionali e cicli in una stringa a mano — esattamente le condizioni che producono un errore di battitura che nessuno nota finché non è in produzione su quattrocento switch. Un template separa la forma della configurazione dai dati che la riempiono, così lo stesso scheletro testato produce output corretto sia che tu stia renderizzando una interfaccia sia diecimila, e puoi fare diff o unit test del testo renderizzato prima che raggiunga mai un dispositivo.
+
+**Cosa succede se `applyToFleet` incontra un dispositivo spento o che rifiuta la connessione SSH?**
+La goroutine di quel dispositivo registra il proprio `Result{Device: device, Err: err}` e va avanti — il fallimento è isolato per dispositivo invece di interrompere l'intera esecuzione. È deliberato: un rollout su tutta la flotta in cui uno switch irraggiungibile blocca il progresso sugli altri trecento dispositivi è peggio di un rollout che riporta "questi cinque sono falliti, ecco perché" e continua. È anche il motivo per cui le conclusioni richiamano dispositivi canary e un piano di rollback — un programma che applica cambiamenti in modo uniforme è sicuro solo se esiste un modo ben testato di annullarli.
+
+**Devo aver seguito il capitolo sulla simulazione di rete prima di provare qualcosa di tutto questo?**
+Aiuta molto. La sezione sulle reti di sicurezza si appoggia direttamente alle tecniche di laboratorio virtuale del capitolo precedente — dry run, rollout canary e piani di rollback sono cose che vuoi provare su dispositivi simulati, non scoprire per la prima volta su hardware di produzione alle 2 di notte.
+
+## Punti chiave
+
+- La configurazione manuale via CLI non scala; drift, errore umano e mancanza di tracce di audit sono problemi strutturali, non problemi di abilità.
+- Lo screen-scraping (SSH + parsing) funziona quasi ovunque; le API model-driven (NETCONF, gNMI) sono più robuste ma richiedono supporto da parte del dispositivo.
+- `golang.org/x/crypto/ssh` ti dà un trasporto SSH reale, adatto alla produzione, per l'automazione della CLI.
+- `text/template` trasforma la configurazione in dati, eliminando un'intera classe di errori di battitura.
+- Pool di goroutine con limite ti permettono di distribuire cambiamenti su una flotta in fretta e in sicurezza, con segnalazione degli errori per dispositivo invece di un fallimento tutto-o-niente.

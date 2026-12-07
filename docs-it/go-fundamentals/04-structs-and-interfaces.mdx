@@ -1,0 +1,259 @@
+---
+id: "[2.4.0]"
+title: "Struct e interfacce"
+---
+
+# Struct e interfacce
+
+Chiedi a un programmatore che viene da Java, C++ o Python cosa gli manca di più quando inizia a usare Go, e gli onesti di solito diranno la stessa cosa: le classi. Nessuna parola chiave `class`, nessun `extends`, nessuna catena di ereditarietà da risalire quando cerchi di capire dove vive davvero un metodo. All'inizio sembra una lacuna. Non lo è: è una scommessa deliberata che due strumenti più piccoli e indipendenti, usati insieme, battono uno grande e fuso. Questo capitolo parla di quei due strumenti.
+
+> Una struct è un insieme di cassetti etichettati: ogni cassetto contiene un dato con un nome. Un'interfaccia, al contrario, non descrive nessun cassetto: è un contratto che dice «qualsiasi cosa mi venga passata deve saper fare queste cose specifiche», senza alcuna opinione su ciò di cui è fatta dentro.
+
+Go non ha classi né una parola chiave per l'ereditarietà. Costruisce invece un comportamento simile a quello degli oggetti a partire da due pezzi indipendenti e componibili: le **struct**, che raggruppano dati correlati, e le **interfacce**, che descrivono comportamento senza nominare un tipo concreto. Questo capitolo copre entrambe, più uno sguardo breve e pratico ai generics, uno strumento più recente per i casi in cui un'interfaccia non è proprio l'adattamento giusto.
+
+## Definire e usare le struct
+
+Una struct raggruppa campi con un nome sotto un unico tipo:
+
+```go
+type Point struct {
+	X, Y int
+}
+```
+
+I valori si creano con un literal di struct, meglio se usando i nomi dei campi per chiarezza:
+
+```go
+p := Point{X: 3, Y: 4}
+fmt.Println(p.X, p.Y) // 3 4
+```
+
+I campi si possono impostare anche per posizione (`Point{3, 4}`), ma quella forma si rompe in silenzio se l'ordine dei campi della struct cambia: nominare i campi è la scelta predefinita più sicura, specialmente per struct con più di due campi.
+
+I valori di struct si confrontano con `==` quando ogni campo è a sua volta confrontabile, e vengono copiati per valore all'assegnazione o quando passati a una funzione, esattamente come i tipi di base del capitolo precedente:
+
+```go
+a := Point{1, 2}
+b := Point{1, 2}
+fmt.Println(a == b) // true
+
+c := a
+c.X = 99
+fmt.Println(a.X, c.X) // 1 99 — c is an independent copy
+```
+
+<Warning title="L'uguaglianza tra struct funziona solo quando ogni campo è confrontabile">Una struct che contiene un campo slice, map o funzione non può essere confrontata con `==`: il compilatore la rifiuta in fase di compilazione con «invalid operation: struct containing []int cannot be compared». Ricorri a `reflect.DeepEqual` o a un metodo `Equal` personalizzato quando una struct ha un campo così e devi comunque confrontare le istanze.</Warning>
+
+## Embedding delle struct
+
+Go ottiene il riuso del codice tra struct tramite l'**embedding**: includere una struct (o un'interfaccia) dentro un'altra senza un nome di campo, il che promuove i suoi campi e metodi al tipo esterno:
+
+```go
+type Animal struct {
+	Name string
+}
+
+func (a Animal) Describe() string {
+	return "an animal named " + a.Name
+}
+
+type Dog struct {
+	Animal
+	Breed string
+}
+```
+
+```go
+d := Dog{Animal: Animal{Name: "Rex"}, Breed: "Labrador"}
+fmt.Println(d.Name)        // Rex — promoted field
+fmt.Println(d.Describe())   // an animal named Rex — promoted method
+```
+
+`Dog` non eredita da `Animal` nel senso delle classi: contiene semplicemente un valore `Animal` come campo anonimo, e le regole di risoluzione di campi e metodi di Go inoltrano automaticamente `d.Name` e `d.Describe()` al valore incorporato quando `Dog` stesso non ha un campo o un metodo con quel nome. `Dog` può definire il proprio `Describe()` per sovrascrivere quello promosso, e può sempre raggiungere l'originale esplicitamente tramite `d.Animal.Describe()`.
+
+<DeepDive title="Composizione invece dell'ereditarietà, concretamente">L'ereditarietà lega permanentemente un sottotipo all'implementazione del genitore. L'embedding è solo un campo di struct con una sintassi di risoluzione speciale: puoi incorporare più tipi, incorporare interfacce per soddisfarle tramite delega, e sostituire un campo incorporato con un'implementazione diversa al momento della costruzione, tutto senza toccare la definizione del tipo esterno. È per questo che il consiglio della community Go è «accetta interfacce, incorpora struct»: la composizione ti dà il riuso senza la gerarchia rigida.</DeepDive>
+
+## Interfacce: soddisfacimento implicito
+
+Questa è la parte del design di Go che tende a sorprendere davvero le persone la prima volta che la capiscono, ed è probabilmente l'idea più importante di questo capitolo. Un'interfaccia elenca un insieme di firme di metodi. Qualsiasi tipo che abbia metodi corrispondenti a quell'insieme soddisfa automaticamente l'interfaccia: non c'è nessuna parola chiave `implements` e nessuna dichiarazione esplicita di intenti vicino alla definizione del tipo:
+
+```go
+type Shaper interface {
+	Area() float64
+}
+
+type Rectangle struct {
+	Width, Height float64
+}
+
+func (r Rectangle) Area() float64 {
+	return r.Width * r.Height
+}
+```
+
+`Rectangle` soddisfa `Shaper` nel momento in cui ha un metodo `Area() float64`: non serve cambiare nient'altro, e `Rectangle` non menziona mai `Shaper` per nome:
+
+```go
+func printArea(s Shaper) {
+	fmt.Println("area:", s.Area())
+}
+
+printArea(Rectangle{Width: 3, Height: 4}) // area: 12
+```
+
+<Axiom>Il soddisfacimento implicito significa che un'interfaccia può essere definita *dopo* i tipi che la implementeranno, persino in un package che non ha mai sentito parlare di quei tipi. È questo che permette al codice Go di dipendere dal comportamento invece che da implementazioni concrete, senza alcuna coordinazione tra il package che definisce l'interfaccia e il package che definisce il tipo.</Axiom>
+
+È esattamente il pattern che `io.Reader` e `io.Writer` della libreria standard usano in tutto il codice di networking più avanti nel libro: un `net.Conn`, un `os.File` e un `bytes.Buffer` soddisfano tutti `io.Writer` semplicemente avendo un metodo `Write` corrispondente, senza alcuna discendenza condivisa tra loro. Una volta che quest'idea scatta, gran parte della libreria standard di Go smette di sembrare un mucchio di package non correlati e inizia a sembrare la stessa manciata di piccoli contratti, riusati ovunque.
+
+<Warning title="Confrontare valori di interfaccia può andare in panic a runtime">Due valori di interfaccia sono uguali solo se i loro tipi dinamici sono uguali e i loro valori dinamici sono uguali, ma se il tipo dinamico stesso non è confrontabile (una slice o una map, per esempio), confrontare due valori di interfaccia così con `==` compila senza problemi e poi va in panic a runtime: «comparing uncomparable type». Questo è uno dei pochi punti in cui il type checker statico di Go non può salvarti, proprio perché il tipo concreto è noto solo a runtime.</Warning>
+
+## Comporre interfacce tramite embedding
+
+Le interfacce possono incorporare altre interfacce, costruendo un contratto più grande a partire da quelli più piccoli: la stessa filosofia «componi, non ereditare» dell'embedding delle struct, applicata al comportamento invece che ai dati:
+
+```go
+type Reader interface {
+	Read(p []byte) (n int, err error)
+}
+
+type Writer interface {
+	Write(p []byte) (n int, err error)
+}
+
+type ReadWriter interface {
+	Reader
+	Writer
+}
+```
+
+Qualsiasi tipo che abbia sia un metodo `Read` corrispondente sia un metodo `Write` corrispondente soddisfa automaticamente `ReadWriter`: nessuno deve riferirsi a `ReadWriter` per nome. È precisamente così che è costruito il package `io` della libreria standard: `io.Reader` e `io.Writer` sono due delle interfacce più piccole e riusate di tutto Go, e `io.ReadWriter` si limita a comporle, esattamente come mostrato sopra.
+
+<DeepDive title="Le interfacce piccole sono un idioma Go deliberato">La libreria standard di Go favorisce fortemente le interfacce piccole con un solo metodo (`io.Reader`, `io.Writer`, `io.Closer`) rispetto a quelle grandi che fanno tutto. Una funzione che ha solo bisogno di leggere dovrebbe accettare un `io.Reader`, non un `*os.File` concreto o un'interfaccia gonfia con una dozzina di metodi che non chiama mai: più piccola è l'interfaccia da cui dipende una funzione, più tipi concreti possono soddisfarla, e più facile è testare quella funzione con un'implementazione sostitutiva.</DeepDive>
+
+## L'interfaccia vuota e any
+
+`interface{}`, alias dal Go 1.18 della più leggibile `any`, è l'interfaccia con zero metodi richiesti, quindi *ogni* tipo la soddisfa. È la via di fuga di Go per «accetta letteralmente qualsiasi cosa»:
+
+```go
+func describe(v any) {
+	fmt.Printf("value: %v, type: %T\n", v, v)
+}
+
+describe(42)         // value: 42, type: int
+describe("hello")     // value: hello, type: string
+describe(Rectangle{3, 4}) // value: {3 4}, type: main.Rectangle
+```
+
+Per tirar fuori di nuovo un valore concreto da un `any` serve una **type assertion**, che quasi sempre dovrebbe usare la forma a due valori, così un tipo non corrispondente produce `ok = false` invece di un panic:
+
+```go
+var v any = "hello"
+s, ok := v.(string)
+if !ok {
+	fmt.Println("not a string")
+	return
+}
+fmt.Println(s)
+```
+
+Un **type switch** gestisce in modo pulito diversi tipi concreti possibili:
+
+```go
+func describeType(v any) string {
+	switch x := v.(type) {
+	case int:
+		return fmt.Sprintf("int: %d", x)
+	case string:
+		return fmt.Sprintf("string: %q", x)
+	default:
+		return fmt.Sprintf("other: %v", x)
+	}
+}
+```
+
+<Warning title="any cancella la sicurezza dei tipi finché non la riasserisci">Accettare `any` rinuncia a ogni controllo in fase di compilazione su quel valore: un errore di battitura che passa il tipo sbagliato compila senza problemi e fallisce solo a runtime, alla type assertion. Usa `any` ai confini veri (decodificare JSON di forma sconosciuta, un contenitore generico), non come scorciatoia per evitare di scrivere un tipo o un'interfaccia adeguati.</Warning>
+
+## Una breve introduzione ai generics
+
+Go 1.18 ha aggiunto i **generics**: funzioni e tipi parametrizzati da un tipo, controllati in fase di compilazione, una via di mezzo tra un tipo concreto (troppo rigido) e `any` (troppo permissivo, senza sicurezza in fase di compilazione). Una funzione generica dichiara i parametri di tipo tra parentesi quadre prima dei suoi parametri normali:
+
+```go
+func Sum[T int | float64](nums []T) T {
+	var total T
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+```
+
+```go
+fmt.Println(Sum([]int{1, 2, 3}))       // 6
+fmt.Println(Sum([]float64{1.5, 2.5}))   // 4
+```
+
+`[T int | float64]` dichiara un parametro di tipo `T` vincolato a `int` oppure `float64`: il compilatore controlla ogni chiamata in fase di compilazione e rifiuta `Sum([]string{...})` senza appello, cosa che una versione di `Sum` scritta per accettare `[]any` non potrebbe mai fare. I package `slices` e `maps` della libreria standard (Go 1.21+) sono interamente costruiti sui generics, e di solito sono il primo posto a cui ricorrere per un comportamento generico invece di scriverlo da te.
+
+| Approccio | Sicurezza in fase di compilazione | Usalo quando |
+|---|---|---|
+| Tipo concreto | Completa | La funzione deve lavorare sempre e solo con un tipo |
+| `any` | Nessuna: controllato a runtime tramite asserzioni | Dati davvero arbitrari o di forma sconosciuta |
+| Generics (`[T ...]`) | Completa, su un insieme vincolato di tipi | La stessa logica si applica uniformemente a diversi tipi noti |
+
+<DeepDive title="Generics contro interfacce: non una sostituzione">Generics e interfacce risolvono problemi diversi e vengono spesso usati insieme. Un'interfaccia descrive il *comportamento* che un valore deve avere (uno `Shaper` deve calcolare un'area). Un parametro di tipo vincola *con quali tipi concreti* una funzione o una struct può essere istanziata, lasciando comunque al compilatore la possibilità di specializzare il codice per quel tipo. Non ricorrere ai generics per sostituire ogni interfaccia: la maggior parte del codice di networking di Go in questo libro usa interfacce semplici (`io.Reader`, `net.Conn`) senza alcun generics coinvolto.</DeepDive>
+
+### Prova tu stesso
+
+Costruisci una piccola gerarchia di forme usando embedding, interfacce e un helper generico:
+
+```go
+type Shaper interface {
+	Area() float64
+}
+
+type Circle struct {
+	Radius float64
+}
+
+func (c Circle) Area() float64 {
+	return math.Pi * c.Radius * c.Radius
+}
+
+func TotalArea[T Shaper](shapes []T) float64 {
+	var total float64
+	for _, s := range shapes {
+		total += s.Area()
+	}
+	return total
+}
+```
+
+1. Aggiungi `Circle` e il suo metodo `Area` (importa `"math"`), verificando che soddisfi `Shaper` insieme a `Rectangle` visto prima in questo capitolo.
+2. Scrivi `TotalArea` come mostrato, e chiamala una volta con `[]Rectangle` e una volta con `[]Circle`: nota che la stessa funzione generica funziona per entrambi senza alcuna type assertion.
+3. Aggiungi una struct `Named` che incorpora `Circle` e aggiunge un campo `Label string`; verifica che `named.Area()` funzioni ancora tramite promozione.
+4. **Bonus:** prova a chiamare `TotalArea` con una slice `[]Shaper` mista che contiene sia un valore `Rectangle` sia un valore `Circle`, e spiega perché funziona anche se `TotalArea[T Shaper]` e una semplice `func TotalArea(shapes []Shaper)` qui si comportano quasi allo stesso modo: poi considera cosa si romperebbe se `Shaper` richiedesse un receiver puntatore.
+
+<Axiom>Le interfacce rispondono a «cosa può fare questo valore?». I generics rispondono a «con quali tipi questo codice è autorizzato a lavorare?». Confondere le due domande è il modo più rapido per arrivare allo strumento sbagliato.</Axiom>
+
+## Domande frequenti
+
+**Devo scrivere qualcosa come `class Dog implements Animal` da qualche parte perché `Dog` incorpori `Animal` correttamente?**
+No, ed è proprio il punto: l'embedding è solo `Animal` che sta dentro `Dog` come campo anonimo, e le regole di risoluzione di Go promuovono automaticamente i campi e i metodi di `Animal` fino a `Dog`. Non c'è nessuna parola chiave di ereditarietà e nessuna dichiarazione di intenti vicino alla definizione del tipo; `d.Name` e `d.Describe()` funzionano semplicemente perché Go guarda dentro il valore incorporato quando `Dog` stesso non ha un campo o un metodo con quel nome.
+
+**Il mio tipo ha un metodo `Area() float64` ma il compilatore dice che non soddisfa la mia interfaccia `Shaper`: cosa mi sfugge?**
+Il colpevole più comune è la distinzione tra method set che questo capitolo segnala: il method set di un tipo puntatore include sia i metodi con receiver valore sia quelli con receiver puntatore, ma un tipo valore semplice include solo quelli con receiver valore. Se `Area` è definita con un receiver puntatore, solo `*Rectangle` soddisfa `Shaper`, non `Rectangle` nudo: ricontrolla quale tipo di receiver hai usato e quale stai passando alla funzione che si aspetta l'interfaccia.
+
+**Perché Go permette di definire un'interfaccia in un package completamente diverso dai tipi che la soddisfano?**
+Perché il soddisfacimento è implicito e strutturale, non dichiarato. Un tipo non menziona mai l'interfaccia per nome, quindi l'interfaccia può essere scritta dopo che il tipo esiste, in un package che non l'ha mai sentita nominare. È esattamente per questo che `io.Reader` e `io.Writer` funzionano con `net.Conn`, `os.File` e `bytes.Buffer` senza alcuna discendenza condivisa tra loro: ognuno semplicemente ha un metodo corrispondente.
+
+**Devo ricorrere ai generics o a un'interfaccia semplice quando scrivo qualcosa come `TotalArea`?**
+Chiediti a quale domanda stai davvero rispondendo. Un'interfaccia risponde a «cosa può fare questo valore?»: usala quando hai bisogno che una funzione accetti qualsiasi cosa con un certo comportamento, come `Shaper`. I generics rispondono a «con quali tipi questo codice è autorizzato a lavorare?» e sono lo strumento giusto quando vuoi che il compilatore specializzi la stessa logica su un insieme vincolato di tipi concreti, come fa `Sum[T int | float64]`. La maggior parte del codice di networking di questo libro resta su interfacce semplici; i generics compaiono molto meno spesso.
+
+**`any` è solo una scorciatoia per «non voglio scrivere un tipo adeguato»?**
+Trattalo come una via di fuga, non come una scorciatoia. `any` cancella ogni controllo in fase di compilazione su quel valore finché non lo riasserisci a qualcosa di concreto, quindi un errore di battitura che passa il tipo sbagliato compilerà senza problemi e fallirà solo a runtime, alla type assertion. Si guadagna il suo posto ai confini veri (decodificare JSON di forma sconosciuta, un contenitore davvero generico), non come modo per evitare di scrivere un'interfaccia o un parametro di tipo.
+
+### Da qui in poi
+
+Prenditi un momento per notare cosa hai appena imparato a fare senza una parola chiave `class` in vista: raggruppare dati (struct), riusarli senza una gerarchia rigida (embedding), descrivere comportamento senza nominare un tipo concreto (interfacce) e scrivere logica che funziona uniformemente attraverso una famiglia di tipi (generics). Questo è l'intero toolkit che Go offre al posto dell'orientamento agli oggetti, e a questo punto hai tutti e quattro i pezzi.
+
+C'è un altro pezzo di Go quotidiano su cui ti sei appoggiato silenziosamente in ogni esempio di codice di questo capitolo, senza che venisse mai nominato direttamente: le slice come `[]Rectangle` e `[]T`, e le map su cui ti appoggerai costantemente da qui in avanti, meritano uno sguardo molto più ravvicinato di quello che «sembra un array» concede loro. Il capitolo 2.6 le smonta come si deve, subito dopo lo sguardo del prossimo capitolo a `io.Reader` e `io.Writer`, perché un numero sorprendente di famosi bug di Go (e famose domande da colloquio su Go) vive interamente dentro quei due tipi.

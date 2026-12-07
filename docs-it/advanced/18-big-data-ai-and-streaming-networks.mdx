@@ -1,0 +1,185 @@
+---
+id: "[4.18.0]"
+title: "Big Data, AI e reti di streaming"
+---
+
+# Big Data, AI e reti di streaming
+
+> "Un sistema di smistamento bagagli in aeroporto non aspetta che arrivi ogni valigia da ogni volo prima di iniziare a smistare: è un flusso continuo di nastri, scanner e deviatori, costruito per restare in movimento anche quando un volo scarica dieci volte il carico abituale. I sistemi di streaming dei dati sono costruiti allo stesso modo: pensati per un flusso continuo e per raffiche irregolari, non per un singolo batch che arriva tutto in una volta."
+
+## Batch vs. stream, e perché il design della rete è diverso
+
+L'elaborazione tradizionale dei big data (pensa a un job notturno che legge i log di una giornata) è un **batch**: limitato, di dimensione nota, elaborato una volta. I sistemi **streaming** elaborano i dati man mano che arrivano, all'infinito, senza un punto finale naturale: eventi di log, letture di sensori, clickstream o token di un modello AI che genera una risposta un pezzo alla volta. Questa differenza cambia i requisiti di rete:
+
+- **Backpressure** diventa essenziale: se i consumer sono più lenti dei producer, qualcosa deve assorbire o respingere l'eccesso, altrimenti la memoria cresce senza limite.
+- Le **semantiche di consegna** contano esplicitamente: at-most-once, at-least-once o exactly-once, perché uno stream non ha il fallback "rielabora l'intero batch".
+- Il **fan-out** è comune: molti consumer leggono lo stesso stream in modo indipendente (analytics, alerting e una pipeline di feature per l'ML potrebbero leggere tutti lo stesso stream di eventi).
+
+## Il ruolo di Go: librerie client vere e veloci
+
+Go non ha bisogno di reinventare Kafka o NATS: deve parlarci bene, e l'ecosistema ha librerie client mature, molto usate e vere, esattamente per questo. Due che vale la pena conoscere:
+
+- **`segmentio/kafka-go`** — un client Kafka in puro Go (niente cgo, nessuna dipendenza da `librdkafka`), che lo rende facile da distribuire e cross-compilare.
+- **`nats-io/nats.go`** — il client Go ufficiale per NATS, un sistema di messaggistica pub/sub leggero con un core at-most-once e una modalità persistente opzionale (JetStream) per la consegna at-least-once/exactly-once.
+
+### Un consumer Kafka con kafka-go
+
+```go
+// Illustrative use of a real package: github.com/segmentio/kafka-go
+package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/segmentio/kafka-go"
+)
+
+func consume(ctx context.Context, brokers []string, topic, groupID string) {
+	reader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers: brokers,
+		Topic:   topic,
+		// consumer group: partitions are load-balanced across members
+		GroupID: groupID,
+	})
+	defer reader.Close()
+
+	for {
+		msg, err := reader.ReadMessage(ctx)
+		if err != nil {
+			log.Println("read error:", err)
+			return
+		}
+		log.Printf("partition=%d offset=%d value=%s",
+			msg.Partition, msg.Offset, msg.Value)
+	}
+}
+```
+
+`kafka.ReaderConfig.GroupID` è ciò che trasforma questo in un vero membro di un consumer group: Kafka gli assegna automaticamente un sottoinsieme delle partizioni del topic e ribilancia se altri consumer si uniscono o se ne vanno — lo stesso comportamento di fan-out e condivisione del carico che un sistema fatto a mano dovrebbe costruire da zero.
+
+## Backpressure con channel bufferizzati e rate limiting
+
+Che tu stia consumando da Kafka o costruendo una pipeline interna, vale lo stesso principio: un producer veloce che alimenta un consumer lento ha bisogno di un posto dove mandare l'eccesso, in modo intenzionale e non per caso. I channel bufferizzati di Go ti danno una coda limitata gratis, e `golang.org/x/time/rate` (il vero rate limiter della libreria estesa standard) ti permette di limitare esplicitamente il throughput:
+
+```go
+package main
+
+import (
+	"context"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+// process applies a hard cap on how fast events are handled, so a burst
+// upstream doesn't overwhelm a downstream system (a database, an API, a GPU).
+func process(ctx context.Context, events <-chan []byte, limiter *rate.Limiter) {
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			if err := limiter.Wait(ctx); err != nil {
+				return // context canceled while waiting for a token
+			}
+			handle(ev)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func handle(ev []byte) {
+	_ = ev // real processing goes here
+}
+
+func main() {
+	// 500 events/sec, burst of 100
+	limiter := rate.NewLimiter(rate.Limit(500), 100)
+	// bounded buffer absorbs short bursts
+	events := make(chan []byte, 1000)
+	go process(context.Background(), events, limiter)
+	time.Sleep(time.Second) // placeholder for real producer lifetime
+}
+```
+
+Il channel bufferizzato assorbe le raffiche brevi senza bloccare subito il producer; il rate limiter impone un tetto rigido, così una raffica sostenuta degrada con grazia (i producer si bloccano su un channel pieno, oppure scarti) invece di esaurire le risorse a valle.
+
+## Streaming dell'output AI sulla rete
+
+Le moderne API di inferenza AI — inclusa, in un certo senso, la materia di questo stesso libro — di solito trasmettono in streaming i token generati al client man mano che vengono prodotti, invece di aspettare la risposta completa. La standard library ti dà due modi veri e ben supportati per farlo su HTTP:
+
+- **Server-Sent Events (SSE)** — un semplice stream di testo unidirezionale su una normale risposta HTTP, adatto a un output token per token.
+- **gRPC server-streaming** (trattato in profondità prima in questa sezione) — una buona scelta quando il client è un altro servizio invece di un browser.
+
+### Un endpoint SSE minimale
+
+`http.Flusher` (standard library, parte di `net/http`) è ciò che rende possibile tutto questo: permette a un handler di inviare subito l'output parziale al client invece di bufferizzare l'intera risposta.
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"time"
+)
+
+func streamTokens(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w,
+			"streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	tokens := []string{"The", " quick", " brown", " fox", " jumps."}
+	for _, tok := range tokens {
+		// SSE message framing: "data: ...\n\n"
+		fmt.Fprintf(w, "data: %s\n\n", tok)
+		flusher.Flush() // push this chunk to the client now
+		// simulate token generation latency
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func main() {
+	http.HandleFunc("/stream", streamTokens)
+	http.ListenAndServe(":8090", nil)
+}
+```
+
+Un client browser (o qualsiasi client HTTP che legge il corpo della risposta in modo incrementale) vede ogni token appena viene chiamato `flusher.Flush()`, invece di aspettare che l'handler ritorni — lo stesso meccanismo che fa sembrare reattive le interfacce AI in stile chat invece di bloccarsi finché l'intera risposta non è pronta.
+
+<DeepDive title="SSE vs. WebSocket per lo streaming">SSE è unidirezionale (dal server al client) e viaggia su semplice HTTP, il che significa che funziona attraverso gli stessi proxy, load balancer e infrastruttura di qualsiasi altro endpoint HTTP, e nei browser si riconnette automaticamente. I WebSocket (trattati prima nella Parte 2) sono bidirezionali e hanno meno overhead per messaggio, ma richiedono un proprio handshake di upgrade e non sempre attraversano la vecchia infrastruttura in modo trasparente. Per lo streaming unidirezionale — come l'output dei token AI o un feed di log dal vivo — SSE è spesso la scelta più semplice e più compatibile.</DeepDive>
+
+## Domande frequenti
+
+**Perché uno stream ha bisogno di backpressure mentre un job batch non ne ha mai bisogno?**
+Un job batch ha una dimensione nota e limitata, quindi un consumer lento semplicemente impiega più tempo a finire. Uno stream non ha un punto finale naturale: se il producer continua a inviare più velocemente di quanto il consumer riesca a stare dietro, qualcosa deve assorbire o respingere l'eccesso, altrimenti la memoria cresce senza limite. È esattamente ciò che fanno insieme il channel bufferizzato e `rate.Limiter` nella funzione `process` di questo capitolo: uno assorbe le raffiche brevi, l'altro impone un tetto rigido.
+
+**Devo eseguire Kafka o NATS da solo per seguire questo capitolo?**
+No: il punto del capitolo è che Go non ha bisogno di reimplementare il broker, solo di parlarci bene attraverso librerie client mature come `segmentio/kafka-go` e `nats-io/nats.go`. Capire `kafka.ReaderConfig.GroupID` e come i consumer group ricevono le partizioni conta più qui che tirar su un cluster Kafka da solo.
+
+**Qual è la differenza tra at-most-once, at-least-once ed exactly-once, e perché conta per uno stream?**
+Riguarda cosa succede quando qualcosa va storto a metà consegna: at-most-once può scartare silenziosamente un messaggio, at-least-once può riconsegnare due volte lo stesso messaggio, ed exactly-once non garantisce né l'uno né l'altro. Uno stream non può semplicemente "rielaborare l'intero batch" come può fare un job batch, quindi scegliere la semantica sbagliata per il tuo caso d'uso (eventi di fatturazione rispetto a una dashboard live, per dire) ha conseguenze reali che emergono solo in caso di guasto.
+
+**Perché usare Server-Sent Events invece dei WebSocket per lo streaming dei token AI?**
+Perché l'output AI token per token è intrinsecamente unidirezionale — il client non manda nulla indietro durante la risposta — e SSE viaggia su semplice HTTP, quindi funziona attraverso gli stessi proxy e load balancer di qualsiasi altro endpoint e si riconnette automaticamente nei browser. I WebSocket sono bidirezionali e hanno meno overhead per messaggio, ma qui quella flessibilità non serve, ed è per questo che il `DeepDive` di questo capitolo definisce SSE la scelta più semplice e più compatibile per gli stream unidirezionali.
+
+**Cosa fa davvero `http.Flusher`, e perché l'handler lo verifica con una type assertion?**
+`flusher.Flush()` è ciò che invia subito al client un pezzo parziale della risposta invece di lasciarlo in un buffer finché l'handler non ritorna: è l'intero meccanismo dietro la sensazione che `streamTokens` sia reattivo token per token. La type assertion (`w.(http.Flusher)`) esiste perché non tutte le implementazioni di `http.ResponseWriter` supportano il flushing, quindi l'handler deve fallire con garbo invece di andare in panico se non lo fanno.
+
+## Punti chiave
+
+- I sistemi di streaming sono pensati per un flusso continuo e illimitato, il che rende backpressure e semantiche di consegna preoccupazioni di rete di primo livello.
+- `segmentio/kafka-go` e `nats-io/nats.go` sono client veri, in puro Go e molto usati per piattaforme di streaming in produzione: Go non ha bisogno di reimplementare il broker.
+- I channel bufferizzati assorbono le raffiche brevi; `golang.org/x/time/rate` impone un tetto rigido di throughput per il carico sostenuto.
+- `http.Flusher` (standard library) è il vero meccanismo dietro Server-Sent Events, ed è esattamente così che funzionano le risposte AI in streaming token per token su semplice HTTP.
+- SSE scambia la bidirezionalità per semplicità e compatibilità con l'infrastruttura: il compromesso giusto per stream unidirezionali come l'output AI o i feed di log.

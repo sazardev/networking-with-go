@@ -1,0 +1,172 @@
+---
+id: "[4.10.0]"
+title: "Simulazione di rete e laboratori virtuali"
+---
+
+# Simulazione di rete e laboratori virtuali
+
+> "Un simulatore di volo permette a un pilota di esercitarsi su un guasto al motore a diecimila piedi senza mai rischiare un aereo reale o un passeggero reale. Un simulatore di rete offre lo stesso patto agli ingegneri di rete e agli sviluppatori di protocolli: prova il guasto, la configurazione errata, la raffica ostile di traffico, in un ambiente dove il peggior esito è un processo riavviato, non un'interruzione che colpisce utenti reali."
+
+Ogni esempio di questo libro finora è girato su una singola macchina, di solito contro `localhost`, il che nasconde un'intera categoria di problemi: le reti reali hanno latenza che varia, collegamenti che scartano pacchetti, topologie con più di due nodi e guasti che capitano a metà conversazione invece che comodamente all'inizio. La simulazione di rete e i laboratori virtuali esistono per reintrodurre queste realtà in modo controllato, ripetibile e usa e getta — permettendoti di testare come si comporta il tuo codice di rete in Go in condizioni che l'interfaccia di loopback del tuo laptop di sviluppo non produrrà mai da sola.
+
+## Il panorama degli strumenti
+
+Questo è un ambito in cui esistono già strumenti dedicati e maturi, e vale la pena essere onesti: nessuno dei grandi nomi — GNS3, Mininet, Containerlab, ns-3 — è un progetto Go. GNS3 orchestra immagini reali di router e switch (incluso il firmware vero dei produttori) in macchine virtuali; Mininet usa i network namespace di Linux per costruire vaste topologie virtuali su un unico kernel; Containerlab fa qualcosa di simile ma incentrato su sistemi operativi di rete containerizzati; ns-3 è un simulatore di rete a eventi discreti molto usato nella ricerca sui protocolli. Il ruolo di Go qui non è sostituire questi strumenti, ma **pilotarli** e, per i test a livello di protocollo su scala più piccola, costruire direttamente simulazioni leggere.
+
+## Implementazione in Go: un simulatore di protocollo in Go puro
+
+Per testare come si comporta il tuo protocollo o la tua applicazione sotto latenza e perdita di pacchetti — invece di simulare un'intera rete di router — non hai affatto bisogno di strumenti esterni. Le goroutine e i channel possono modellare direttamente un collegamento con perdite e ritardi, il che è sia più semplice sia più sicuro che dipendere da un simulatore esterno per questa specifica domanda:
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand"
+	"time"
+)
+
+// link simulates a network path with configurable latency and loss,
+// sitting between a sender and a receiver channel.
+type link struct {
+	latency time.Duration
+	lossPct float64
+}
+
+func (l link) carry(in <-chan string, out chan<- string) {
+	for msg := range in {
+		if rand.Float64() < l.lossPct {
+			continue // simulated packet loss: silently drop
+		}
+		time.Sleep(l.latency) // simulated propagation + queuing delay
+		out <- msg
+	}
+}
+
+func main() {
+	sender := make(chan string)
+	receiver := make(chan string)
+
+	lossyLink := link{latency: 50 * time.Millisecond, lossPct: 0.1}
+	go lossyLink.carry(sender, receiver)
+
+	go func() {
+		for i := 0; i < 10; i++ {
+			sender <- fmt.Sprintf("message %d", i)
+		}
+		close(sender)
+	}()
+
+	for msg := range receiver {
+		fmt.Println("received:", msg)
+	}
+}
+```
+
+Questa è una tecnica autentica e utile, non un giocattolo: è lo stesso modello mentale usato da librerie come `toxiproxy` (un vero proxy TCP che inietta latenza, limiti di banda e guasti tra un client e un server), solo implementato direttamente a livello di messaggio con nient'altro che la libreria standard. È lo strumento giusto quando la domanda è "la mia logica di retry gestisce correttamente il 10% di perdita di pacchetti", e lo strumento sbagliato quando la domanda è "come si comporta la mia configurazione BGP su cinque router" — per quello ti serve la fedeltà a livello di rete che offrono i simulatori di topologia dedicati.
+
+## Implementazione in Go: orchestrare un laboratorio basato su container
+
+Per i test a livello di topologia — più host, routing reale tra loro — l'approccio pratico in Go è pilotare Docker (o uno strumento costruito apposta come Containerlab, che a sua volta orchestra container) invece di reimplementare tu stesso la gestione dei network namespace. Invocare la CLI di Docker tramite `os/exec` mantiene l'approccio onesto: è esattamente ciò che digiterebbe un operatore umano, solo automatizzato e reso ripetibile.
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"os/exec"
+)
+
+type virtualLab struct {
+	networkName string
+}
+
+func (lab *virtualLab) up() error {
+	createCmd := exec.Command("docker", "network", "create", lab.networkName)
+	if out, err := createCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("create network: %w (%s)", err, out)
+	}
+
+	nodes := []string{"host-a", "host-b", "router"}
+	for _, name := range nodes {
+		cmd := exec.Command("docker", "run", "-d",
+			"--name", name,
+			"--network", lab.networkName,
+			"--cap-add", "NET_ADMIN", // for routing/iptables
+			"alpine", "sleep", "infinity",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("start node %s: %w (%s)", name, err, out)
+		}
+		log.Println("started node:", name)
+	}
+	return nil
+}
+
+func (lab *virtualLab) exec(node string, args ...string) ([]byte, error) {
+	cmdArgs := append([]string{"exec", node}, args...)
+	return exec.Command("docker", cmdArgs...).CombinedOutput()
+}
+
+func (lab *virtualLab) down() error {
+	nodes := []string{"host-a", "host-b", "router"}
+	for _, name := range nodes {
+		exec.Command("docker", "rm", "-f", name).Run()
+	}
+	rmCmd := exec.Command("docker", "network", "rm", lab.networkName)
+	_, err := rmCmd.CombinedOutput()
+	return err
+}
+
+func main() {
+	lab := &virtualLab{networkName: "vlab-net"}
+	if err := lab.up(); err != nil {
+		log.Fatal(err)
+	}
+	defer lab.down()
+
+	// Run a command inside a node exactly as you would over SSH,
+	// except there is no SSH daemon or network hop involved at all.
+	out, err := lab.exec("host-a", "ping", "-c", "3", "host-b")
+	if err != nil {
+		log.Println("ping failed:", err)
+	}
+	fmt.Println(string(out))
+}
+```
+
+Qui `exec()` svolge lo stesso compito che `docker exec` fa sempre — eseguire un comando nel namespace di un container già in esecuzione — il che significa che questo piccolo orchestratore può gestire una configurazione arbitrariamente complessa dentro ogni nodo (configurare rotte, installare regole di traffic control con `tc` per iniettare latenza, eseguire il tuo binario Go come workload in prova) senza che questo libro debba reimplementare nessuno di quei meccanismi.
+
+<DeepDive title="Perché non chiamare direttamente l'SDK Go di Docker?">`github.com/docker/docker/client` è un'opzione reale e mantenuta ufficialmente, e gli strumenti di produzione (Containerlab incluso) la usano davvero. Questo capitolo preferisce invece `os/exec` contro la CLI `docker` perché il comportamento della CLI è stabile e facile da verificare a mano, mentre l'API dell'SDK client cambia tra le versioni di Docker Engine — per un esempio didattico, un approccio più breve e verificabilmente corretto batte uno più lungo che rischia di divergere da una specifica versione dell'SDK.</DeepDive>
+
+## Scegliere il giusto livello di fedeltà
+
+Lo strumento di simulazione giusto dipende interamente dalla domanda che stai ponendo. Per testare la resilienza del tuo protocollo a perdite e jitter: un simulatore in Go puro basato su channel, come mostrato sopra, è più veloce da scrivere e da eseguire rispetto ad avviare container. Per testare topologie multi-host, protocolli di routing reali, o come si comporta il tuo servizio accanto a veri sistemi operativi di rete: affidati a Containerlab o GNS3, con Go (o uno script shell) come livello di orchestrazione che avvia e smonta il laboratorio. Per testare su scala davvero grande, centinaia di nodi simulati, con fedeltà statistica al comportamento delle reti reali: quello è inequivocabilmente il territorio di ns-3, e nessuna quantità di strumenti Go può sostituire un simulatore a eventi discreti costruito apposta.
+
+<Axiom>Un laboratorio che puoi smontare e ricostruire in pochi secondi è un laboratorio che userai davvero prima di ogni modifica, non solo dopo che qualcosa si è rotto.</Axiom>
+
+## Domande frequenti
+
+**La mia logica di retry funziona benissimo su `localhost` — perché preoccuparsi di simulare latenza e perdite?**
+Perché `localhost` nasconde esattamente le condizioni che rompono la logica di retry in produzione: latenza variabile, pacchetti scartati e guasti che capitano a metà conversazione invece che comodamente all'inizio. Il tipo `link` nel simulatore basato su channel di questo capitolo esiste proprio per rispondere in modo ripetibile a "la mia logica di retry gestisce correttamente il 10% di perdita di pacchetti", cosa che la tua interfaccia di loopback semplicemente non può produrre da sola.
+
+**Meglio il simulatore di channel in Go puro o avviare una topologia Containerlab?**
+Dipende interamente da quale domanda stai ponendo. Se stai testando la resilienza del tuo protocollo a jitter e perdite, il simulatore `link` a base di goroutine e channel è più veloce da scrivere e da eseguire di qualsiasi configurazione con container. Se la domanda coinvolge più host e routing reale tra loro, ti serve la fedeltà a livello di rete che Containerlab, GNS3 o Mininet offrono davvero: nessuna quantità di simulazione con channel in-process sostituisce una topologia reale quando ciò che stai testando è il routing stesso.
+
+**Perché l'esempio del laboratorio con container invoca la CLI `docker` con `os/exec` invece di usare l'SDK Go ufficiale di Docker?**
+Il DeepDive lo affronta direttamente: `github.com/docker/docker/client` è una scelta legittima e mantenuta ufficialmente, che strumenti reali come Containerlab usano davvero, ma la sua API cambia tra le versioni di Docker Engine. Il comportamento della CLI è stabile e facile da verificare a mano, il che per un esempio didattico conta più che risparmiare qualche riga di codice che potrebbe divergere da una specifica release dell'SDK.
+
+**Questo capitolo suggerisce che Go possa sostituire strumenti come ns-3 o GNS3?**
+No, anzi il contrario. Nessuno dei principali strumenti di simulazione (GNS3, Mininet, Containerlab, ns-3) è un progetto Go, e il ruolo di Go qui è pilotarli, non sostituirli: invocare Docker o un orchestratore costruito apposta per i test a livello di topologia, riservando la simulazione scritta a mano in Go alle domande più ristrette, a livello di protocollo, per cui gli strumenti più pesanti sarebbero eccessivi.
+
+**Che cosa fa davvero `lab.exec` quando esegue `ping` dentro `host-a`?**
+Fa esattamente ciò che farebbe digitare `docker exec host-a ping -c 3 host-b` in un terminale: eseguire un comando nel namespace di un container già in esecuzione, senza alcun demone SSH né salto di rete aggiuntivo. È questo che permette a un orchestratore così piccolo di gestire una configurazione arbitrariamente complessa dentro ogni nodo, dalla configurazione delle rotte all'installazione di regole di traffic control con `tc`, senza che il libro debba reimplementare da sé nessuno di quei meccanismi dei container.
+
+## Punti chiave
+
+- La simulazione di rete reintroduce la latenza, le perdite e la topologia multi-nodo che l'interfaccia di loopback di un laptop di sviluppo nasconde del tutto.
+- Nessuno dei principali strumenti di topologia — GNS3, Mininet, Containerlab, ns-3 — è un progetto Go; il ruolo di Go è pilotarli, non sostituirli.
+- Le goroutine e i channel possono modellare direttamente un collegamento con perdite e ritardi, che è lo strumento giusto per testare la resilienza del tuo protocollo, non per testare il routing reale.
+- Invocare la CLI di Docker per orchestrare un laboratorio basato su container è un approccio legittimo e verificabile, anche se esiste anche un SDK Go.
+- Adatta la fedeltà della simulazione alla domanda che stai ponendo: le domande a livello di protocollo vogliono un simulatore in Go puro, le domande a livello di topologia vogliono Containerlab o GNS3, e le domande su scala internet appartengono a ns-3.
