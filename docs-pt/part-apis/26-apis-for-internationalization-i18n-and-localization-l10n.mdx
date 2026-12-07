@@ -1,0 +1,166 @@
+---
+id: "[6.26.0]"
+title: "APIs para Internacionalização (i18n) e Localização (l10n)"
+---
+
+# APIs para Internacionalização (i18n) e Localização (l10n)
+
+Internacionalização (i18n — dezoito letras entre o "i" e o "n") é o trabalho de projetar sua API para que ela *possa* dar suporte a múltiplos idiomas, moedas e formatos regionais. Localização (l10n) é de fato produzir esse conteúdo para um locale específico. Uma API que retorna `"error": "Invalid email address"` como uma string fixa no código não fez nenhuma das duas; no momento em que um cliente francês ou japonês precisa de uma mensagem traduzida, essa string tem que ir para algum lugar de onde a API consiga selecioná-la, com base no que o cliente pediu.
+
+## Negociando o locale
+
+O cliente informa à sua API qual idioma quer através do header padrão `Accept-Language`, e o trabalho do servidor é casar isso com os locales que ele de fato suporta — não simplesmente pegar a primeira tag que o cliente enviou, já que um cliente que pede `fr-CA` ainda deveria receber francês mesmo que você só ofereça um `fr` genérico. O pacote `golang.org/x/text/language` do Go (do time do Go, a ferramenta padrão para isso em Go) implementa exatamente essa lógica de casamento:
+
+```go
+package main
+
+import (
+	"golang.org/x/text/language"
+)
+
+var supported = []language.Tag{
+	language.English,
+	language.French,
+	language.Spanish,
+	language.Japanese,
+}
+
+var matcher = language.NewMatcher(supported)
+
+func resolveLocale(acceptLanguage string) language.Tag {
+	tags, _, err := language.ParseAcceptLanguage(acceptLanguage)
+	if err != nil || len(tags) == 0 {
+		return supported[0] // fall back to your default locale
+	}
+	tag, _, _ := matcher.Match(tags...)
+	return tag
+}
+```
+
+`matcher.Match` faz casamento de fallback de verdade — `fr-CA` casa com o seu `fr` registrado, `zh-Hant` recai de forma sensata em vez de dar erro, e um idioma não suportado cai para a melhor correspondência ranqueada por confiança em vez de simplesmente falhar. Isso é consideravelmente mais correto do que dividir manualmente a string do header e fazer uma comparação exata de strings, o que quebra no momento em que um cliente envia uma variante regional que você não previu.
+
+## Traduzindo o conteúdo da resposta
+
+Depois que você tem um locale resolvido, `golang.org/x/text/message` fornece um printer que seleciona a string traduzida certa e trata formatação específica de locale (plurais, agrupamento de números) na mesma chamada:
+
+```go
+import (
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+)
+
+func init() {
+	message.SetString(language.French, "item_count",
+		"%d article(s) dans le panier")
+	message.SetString(language.English, "item_count", "%d item(s) in cart")
+}
+
+func cartSummaryHandler(w http.ResponseWriter, r *http.Request) {
+	locale := resolveLocale(r.Header.Get("Accept-Language"))
+	p := message.NewPrinter(locale)
+
+	count := getCartItemCount(r)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"summary": p.Sprintf("item_count", count),
+	})
+}
+```
+
+Para qualquer coisa além de um punhado de strings, chamadas de `message.SetString` espalhadas por funções `init()` se tornam impossíveis de gerenciar — projetos reais extraem as strings traduzíveis para arquivos de catálogo `.gotext.json` (usando a ferramenta de linha de comando `gotext` que acompanha este pacote) e os carregam por locale na inicialização, mantendo o conteúdo da tradução totalmente fora do código Go para que os tradutores possam trabalhar nele sem tocar no código.
+
+<DeepDive title="Não localize códigos de erro, apenas suas mensagens">Uma API consumida por outros programas, e não apenas por humanos em um navegador, ainda deveria retornar um código de erro estável e legível por máquina (`"code": "invalid_email"`) junto da mensagem localizada (`"message": "Adresse e-mail invalide"`). O código cliente deveria ramificar pelo código, nunca pelo texto traduzido — caso contrário, uma atualização de tradução quebra silenciosamente todo cliente que fazia pattern matching contra a string em inglês.</DeepDive>
+
+## Formatando números, datas e moedas
+
+O locale afeta muito mais do que a escolha de palavras: `1,234.56` nos EUA é `1.234,56` na Alemanha, e datas ordenadas como mês-dia-ano nos EUA são dia-mês-ano em quase todos os outros lugares. `golang.org/x/text/number` e `golang.org/x/text/currency` tratam essa formatação corretamente por locale:
+
+```go
+import (
+	"golang.org/x/text/currency"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+)
+
+func formatPrice(amount float64, locale language.Tag) string {
+	p := message.NewPrinter(locale)
+	return p.Sprintf("%v", currency.NarrowSymbol(currency.USD.Amount(amount)))
+}
+```
+
+Para datas, prefira enviar timestamps parseáveis por máquina (RFC 3339, sempre em UTC) da sua API e deixar o cliente formatá-los para exibição no locale e no fuso horário do usuário, em vez de tentar pré-formatar datas no servidor para todo locale de cliente possível. Isso mantém o contrato de dados da sua API simples e empurra as preocupações de apresentação para a camada que de fato conhece o fuso horário do usuário.
+
+<Warning title="Fusos horários são um problema de dados, não de exibição">Armazenar e transmitir hora local sem um offset de fuso horário (`2026-07-14 15:00:00` sem `Z` nem offset) é um bug esperando para aparecer na primeira vez que um cliente em outro fuso horário ler isso. Armazene e transmita sempre UTC com um offset explícito (`2026-07-14T15:00:00Z`), e localize apenas na etapa final de renderização.</Warning>
+
+## Estruturando a API em torno do locale desde o início
+
+O momento mais barato para projetar para i18n é antes de você ter enviado uma única string em inglês fixa no código para dentro de uma resposta JSON. Encaminhe a resolução de locale por uma única peça compartilhada de middleware (espelhando o padrão de resolução de tenant do capítulo anterior), anexe o `language.Tag` resolvido ao contexto da requisição, e faça todo handler que produz texto voltado ao usuário lê-lo dali em vez de fazer o parsing dos headers por conta própria:
+
+```go
+func localeMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		locale := resolveLocale(r.Header.Get("Accept-Language"))
+		ctx := context.WithValue(r.Context(), localeContextKey, locale)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+## Pluralização é mais difícil do que "acrescentar um s"
+
+O inglês tem exatamente duas formas de plural, o que torna fácil esquecer que a maioria dos idiomas não funciona assim. O árabe tem seis categorias gramaticais de número; o polonês tem três, dependendo do último dígito da contagem; o japonês não tem nenhuma, então "1 item" e "5 items" são escritos de forma idêntica. Uma verificação ingênua como `count == 1 ? "item" : "items"` embute a gramática do inglês na sua API e produz saída errada no momento em que uma string traduzida precisa de regras de pluralização diferentes. `golang.org/x/text/message` trata isso corretamente através de suas entradas de catálogo `Plural`, cientes de plural, em vez de uma única string de formato:
+
+```go
+import "golang.org/x/text/feature/plural"
+
+func init() {
+	message.Set(language.English, "cart_items",
+		plural.Selectf(1, "%d",
+			plural.One, "%d item in cart",
+			plural.Other, "%d items in cart"),
+	)
+	message.Set(language.Polish, "cart_items",
+		plural.Selectf(1, "%d",
+			plural.One, "%d przedmiot w koszyku",
+			plural.Few, "%d przedmioty w koszyku",
+			plural.Many, "%d przedmiotów w koszyku",
+		),
+	)
+}
+```
+
+`plural.Selectf` escolhe a categoria certa (`One`, `Few`, `Many`, `Other`) para a contagem dada de acordo com as regras de pluralização CLDR de cada idioma, e não de acordo com a regra que o desenvolvedor por acaso conhecia — a mesma entrada de catálogo produz saída gramaticalmente correta em inglês, polonês ou árabe sem que o código do seu handler ramifique por idioma nenhum.
+
+## Conteúdo da direita para a esquerda e respostas estruturadas
+
+Árabe, hebraico e um punhado de outros idiomas são lidos da direita para a esquerda, o que é puramente uma preocupação de renderização para o cliente — o trabalho da sua API se limita a informar ao cliente qual direção se aplica, e não a tentar reformatar o texto no servidor. Inclua a direcionalidade do locale resolvido junto do conteúdo traduzido, em vez de deixar o cliente adivinhar a partir do código do idioma:
+
+```go
+func directionForLocale(tag language.Tag) string {
+	base, _ := tag.Base()
+	if base.String() == "ar" || base.String() == "he" {
+		return "rtl"
+	}
+	return "ltr"
+}
+```
+
+Esse sinal pequeno e explícito (`"direction": "rtl"` em uma resposta JSON) é muito mais confiável para um cliente do que derivá-lo de uma lista fixa de códigos de idioma espalhada pelo código do frontend — centralizá-lo na API significa que todo cliente que consome sua API o recebe de forma consistente.
+
+## Perguntas Frequentes
+
+**Por que se preocupar com `language.NewMatcher` em vez de simplesmente verificar se o header `Accept-Language` contém um dos códigos de idioma que eu suporto?**
+Porque headers `Accept-Language` reais são mais bagunçados do que um único código — um cliente pode enviar `fr-CA`, `zh-Hant` ou uma lista ranqueada de vários idiomas com valores de qualidade, e uma verificação simples de substring ou de correspondência exata quebra na primeira variante regional que você não previu. `matcher.Match` faz casamento de fallback ranqueado por confiança, então `fr-CA` ainda resolve para o seu `fr` registrado em vez de cair no seu locale padrão.
+
+**Por que o capítulo recomenda enviar códigos de erro crus como `invalid_email` junto da mensagem localizada em vez de simplesmente localizar tudo?**
+Porque o código cliente — especialmente outros programas consumindo sua API, e não humanos lendo um navegador — precisa de algo estável para ramificar. Se um cliente faz pattern matching contra o texto da mensagem em inglês e um tradutor depois ajusta essa string, toda integração que depende dela quebra silenciosamente. O código legível por máquina nunca muda, mesmo quando a mensagem legível por humanos muda.
+
+**Por que o capítulo empurra o tratamento de pluralização para `golang.org/x/text/message` em vez de uma verificação simples `count == 1 ? "item" : "items"`?**
+Porque esse ternário embute a gramática do inglês, e a maioria dos idiomas não segue o padrão de duas formas do inglês — o polonês tem três categorias de plural dependendo do último dígito da contagem, o árabe tem seis, e o japonês não tem nenhuma. `plural.Selectf` escolhe a categoria certa por idioma de acordo com as regras CLDR, então a mesma entrada de catálogo produz gramática correta em todo locale sem que seu handler jamais ramifique por idioma.
+
+**Por que a API envia apenas um campo `"direction": "rtl"` em vez de de fato reformatar a resposta para idiomas da direita para a esquerda?**
+Porque a direção do texto é uma preocupação de renderização que pertence a quem estiver desenhando a UI, não à API que retorna JSON — seu servidor não tem ideia de como o cliente organiza sua interface. Enviar um sinal explícito derivado do locale (como `directionForLocale` faz) é mais confiável do que cada cliente manter independentemente sua própria lista fixa de códigos de idioma RTL.
+
+**Devo formatar datas e moedas no servidor antes de enviá-las ao cliente?**
+Para moedas, sim — `golang.org/x/text/currency` formata corretamente por locale em uma única chamada, e fazer isso centralmente na API evita que cada cliente reimplemente a formatação de moeda ciente de locale. Para datas, o capítulo recomenda o oposto: envie timestamps UTC em RFC 3339 e deixe o cliente localizá-los, já que só o cliente de fato conhece o fuso horário do usuário.
+
+<Axiom>i18n é uma decisão arquitetural tomada uma vez, cedo; l10n é trabalho de conteúdo que nunca termina de verdade — acerte a primeira e a segunda continua tratável.</Axiom>

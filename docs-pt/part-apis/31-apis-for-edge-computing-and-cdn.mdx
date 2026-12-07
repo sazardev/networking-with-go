@@ -1,0 +1,142 @@
+---
+id: "[6.31.0]"
+title: "APIs para computação de borda e CDN"
+---
+
+# APIs para computação de borda e CDN
+
+Uma API tradicional roda em uma região (ou em algumas poucas) e todo cliente, não importa onde esteja no mundo, paga a latência de rede para alcançá-la. A computação de borda inverte isso: seu código roda em dezenas ou centenas de pontos de presença espalhados pelo planeta, fisicamente perto do usuário que faz a requisição, e a camada de roteamento de uma rede de entrega de conteúdo (CDN) envia cada requisição ao ponto mais próximo. Este capítulo examina o que muda quando seu código Go roda na borda em vez de em um único data center, usando a plataforma Compute da Fastly — que executa WebAssembly e tem um SDK Go oficial — como exemplo concreto.
+
+## Por que a borda é um modelo de execução diferente
+
+Um nó de borda de CDN não é uma versão menor do seu servidor normal; é um runtime fundamentalmente diferente, geralmente um sandbox WebAssembly com limites rígidos de tempo de execução (de poucos milissegundos a poucos segundos, não o tempo de vida aberto de um handler HTTP comum) e sem disco local persistente. A plataforma Compute da Fastly compila Go para WebAssembly via TinyGo e executa o código exatamente nesse tipo de ambiente isolado e de vida curta, usando o pacote `github.com/fastly/compute-sdk-go` em vez de `net/http` diretamente:
+
+```go
+package main
+
+import (
+	"context"
+	"io"
+
+	"github.com/fastly/compute-sdk-go/fsthttp"
+)
+
+func main() {
+	fsthttp.ServeFunc(func(
+		ctx context.Context, w fsthttp.ResponseWriter, r *fsthttp.Request,
+	) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(fsthttp.StatusOK)
+			io.WriteString(w, "ok")
+			return
+		}
+
+		backendResp, err := r.Send(ctx, "origin")
+		if err != nil {
+			w.WriteHeader(fsthttp.StatusBadGateway)
+			return
+		}
+		defer backendResp.Body.Close()
+
+		w.Header().Set("X-Served-By", "edge")
+		w.WriteHeader(backendResp.StatusCode)
+		io.Copy(w, backendResp.Body)
+	})
+}
+```
+
+`fsthttp.ServeFunc` substitui `http.ListenAndServe` por completo — não há porta para vincular, nem listener, porque a própria plataforma é o servidor e invoca sua função compilada a cada requisição. `r.Send(ctx, "origin")` encaminha a requisição para um backend nomeado configurado fora do seu código (na configuração de serviço da Fastly), que é como o código de borda normalmente conversa com seu servidor de origem real quando precisa de dados que não consegue responder sozinho.
+
+<Warning title="Isto não é um substituto direto de net/http">`fsthttp` espelha a forma de `net/http` o suficiente para ser legível, mas o modelo de execução por baixo (WebAssembly, sem escalonador de goroutines no sentido usual, orçamentos rígidos de tempo de CPU) faz com que código que dispara goroutines em segundo plano ou espera continuar rodando depois que a resposta foi enviada não se comporte como em um servidor normal. Funções de borda devem fazer uma coisa focada por requisição e retornar.</Warning>
+
+## Para que o código de borda é realmente bom
+
+Funções de borda se destacam em transformações de requisição/resposta que não precisam da sua aplicação inteira: reescrever uma URL antes que ela chegue à origem, adicionar headers de segurança, servir uma resposta em cache inteiramente a partir da borda sem nenhuma ida e volta à origem, executar a atribuição de buckets de teste A/B com base em um cookie, ou rejeitar requisições obviamente maliciosas antes que elas custem qualquer coisa à sua origem. Todas compartilham uma propriedade: precisam de pouco ou nenhum estado além do que está na própria requisição, e se beneficiam enormemente por rodar fisicamente perto do usuário em vez de em uma região central.
+
+```go
+fsthttp.ServeFunc(func(
+	ctx context.Context, w fsthttp.ResponseWriter, r *fsthttp.Request,
+) {
+	bucket := abTestBucket(r.Header.Get("Cookie"))
+	r.Header.Set("X-AB-Bucket", bucket)
+
+	resp, err := r.Send(ctx, "origin")
+	if err != nil {
+		w.WriteHeader(fsthttp.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	w.Header().Set("Set-Cookie", "ab_bucket="+bucket)
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+})
+```
+
+Isso atribui e persiste um bucket de teste A/B inteiramente na borda, sem que seu servidor de origem precise saber que o mecanismo existe — a origem apenas recebe um header dizendo qual variante renderizar.
+
+## Cache na borda
+
+CDNs sempre fizeram cache de ativos estáticos; a computação de borda permite fazer cache de respostas dinâmicas de API de forma inteligente, usando os headers de cache HTTP padrão que sua origem Go já emite:
+
+```go
+func productHandler(w http.ResponseWriter, r *http.Request) {
+	product := fetchProduct(r.PathValue("id"))
+	w.Header().Set("Cache-Control",
+		"public, max-age=60, stale-while-revalidate=300")
+	writeJSON(w, http.StatusOK, product)
+}
+```
+
+`stale-while-revalidate` diz à CDN que ela pode servir imediatamente uma resposta em cache levemente desatualizada enquanto revalida com a origem em segundo plano — um ganho de latência significativo para dados que não precisam estar perfeitamente atualizados a cada requisição, como uma listagem de produtos que muda raramente. A camada de borda respeita esses headers sem que sua função de borda precise de lógica de cache personalizada, desde que sua origem os defina corretamente.
+
+<DeepDive title="Chaves de cache precisam corresponder à sua variação real, nem menos nem mais">Se sua API retorna conteúdo diferente por usuário (recomendações personalizadas) mas faz cache apenas pela URL, você vai servir os dados personalizados de um usuário para outro. Se ela retorna conteúdo idêntico para todos mas inclui `Vary: Cookie` desnecessariamente, você fragmenta o cache em uma entrada por sessão e fica com quase nenhuma taxa de acerto de cache. Faça o header `Vary` (ou a configuração equivalente de chave de cache da CDN) corresponder exatamente ao que realmente varia na resposta.</DeepDive>
+
+## Onde a origem ainda importa
+
+A computação de borda não substitui sua API Go rodando em um data center — ela fica na frente dele, tratando as requisições que não precisam da lógica completa da sua aplicação e encaminhando todo o resto à origem exatamente como o primeiro exemplo deste capítulo faz. A habilidade de design está em decidir qual fatia do seu tráfego se beneficia de verdade de rodar na borda (leituras cacheáveis, reescrita de headers, validação de requisições, atribuição A/B) versus o que ainda precisa do contexto completo que só seu servidor de origem tem (uma transação de banco de dados, lógica de negócio complexa, qualquer coisa que exija consistência forte).
+
+## Rejeitando requisições ruins antes que cheguem à origem
+
+Funções de borda também são o lugar mais barato para rejeitar tráfego que sua origem nunca deveria precisar processar — requisições malformadas, padrões obviamente abusivos ou requisições sem um header obrigatório que sua API sempre precisa. Fazer isso na borda significa que a rejeição acontece perto do atacante ou do cliente com mau comportamento, e não depois de uma ida e volta pelo mundo até sua origem:
+
+```go
+fsthttp.ServeFunc(func(
+	ctx context.Context, w fsthttp.ResponseWriter, r *fsthttp.Request,
+) {
+	if r.Header.Get("X-Api-Key") == "" {
+		w.WriteHeader(fsthttp.StatusUnauthorized)
+		io.WriteString(w, `{"error":"missing api key"}`)
+		return
+	}
+
+	resp, err := r.Send(ctx, "origin")
+	if err != nil {
+		w.WriteHeader(fsthttp.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+})
+```
+
+Este é um pequeno exemplo de um princípio mais amplo: qualquer verificação que não exija o banco de dados ou a lógica de negócio da sua origem — presença de header de autenticação, validação básica do formato da entrada, restrições geográficas — é candidata a ser levada para a borda, liberando a capacidade da sua origem para as requisições que realmente precisam dela.
+
+<Axiom>A borda não é uma versão mais rápida do seu servidor — é um lugar diferente e mais limitado para rodar uma fatia pequena e bem escolhida da sua lógica mais perto do usuário, com todo o resto ainda recorrendo à origem.</Axiom>
+
+## Perguntas frequentes
+
+**Posso simplesmente pegar meus handlers `net/http` existentes e rodá-los no Fastly Compute?**
+Não diretamente — `fsthttp` espelha a forma de `net/http` o suficiente para parecer familiar, mas o modelo de execução por baixo é um sandbox WebAssembly com orçamentos rígidos de tempo de CPU e sem escalonador de goroutines no sentido usual, como o Warning acima detalha. Código que dispara goroutines em segundo plano ou assume que pode continuar rodando depois que a resposta é enviada precisa ser redesenhado em torno de "faça uma coisa focada por requisição e retorne", não apenas recompilado.
+
+**Por que a função de borda chama `r.Send(ctx, "origin")` em vez de fazer uma requisição HTTP de saída comum?**
+Porque `"origin"` se refere a um backend configurado fora do seu código, na configuração de serviço da Fastly, e `r.Send` é a forma do SDK de rotear por essa configuração em vez de abrir uma conexão arbitrária de dentro do sandbox. É isso também que mantém o mecanismo funcionando dentro dos limites apertados de tempo de execução da plataforma — o backend já é conhecido e pré-configurado, em vez de ser resolvido e discado do zero a cada requisição.
+
+**Se minha API retorna conteúdo personalizado por usuário, é seguro simplesmente adicionar cache na borda para ganhar latência?**
+Não sem fazer sua chave de cache corresponder ao que realmente varia — essa é exatamente a armadilha que o DeepDive sobre chaves de cache descreve. Fazer cache de recomendações personalizadas apenas pela URL vai servir os dados de um usuário para outro, enquanto variar demais (digamos, por um cookie que não afeta de fato a resposta) fragmenta o cache até quase zero de taxa de acerto; o header `Vary` precisa refletir a variação real, nem mais nem menos.
+
+**Rejeitar requisições na borda não duplica a validação que eu já faço na API de origem?**
+Duplica a verificação, mas de propósito, porque o perfil de custo é diferente — uma requisição sem API key ou que corresponde a um padrão obviamente abusivo é mais barata de rejeitar perto do cliente, antes de custar uma ida e volta pelo mundo até a origem. O capítulo enquadra isso como qualquer verificação que não precise do banco de dados ou da lógica de negócio da origem sendo candidata a ir para a borda, liberando a capacidade da origem para requisições que realmente precisam do contexto completo dela.
+
+**Como `stale-while-revalidate` é diferente de um `max-age` simples?**
+`max-age=60` sozinho apenas diz que a resposta é fresca por 60 segundos e depois precisa ser buscada novamente na origem antes de ser servida de novo. Adicionar `stale-while-revalidate=300` permite que a CDN continue servindo imediatamente aquela resposta agora desatualizada por até 300 segundos a mais enquanto busca novamente na origem em segundo plano, o que é um ganho de latência significativo para dados como uma listagem de produtos que não precisa estar perfeitamente atualizada a cada requisição.

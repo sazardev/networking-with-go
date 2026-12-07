@@ -1,0 +1,146 @@
+---
+id: "[6.24.0]"
+title: "APIs para OAuth2, SSO, SAML e OpenID Connect"
+---
+
+# APIs para OAuth2, SSO, SAML e OpenID Connect
+
+Botões de "Sign in with Google", portais corporativos de single sign-on e tokens de acesso de API repousam todos sobre um pequeno conjunto de padrões que são frequentemente confundidos entre si. OAuth2 é um framework de **autorização** — ele permite que um usuário conceda a um app de terceiros acesso limitado aos seus dados sem entregar a senha. OpenID Connect é uma camada fina de **autenticação** construída em cima do OAuth2 — ela responde "quem é este usuário", não apenas "o que este app pode acessar". SAML é um padrão de single sign-on mais antigo, baseado em XML, ainda comum em ambientes corporativos. Este capítulo constrói código Go funcional contra os dois que você vai encontrar com mais frequência — OAuth2 e OpenID Connect — e explica onde o SAML se encaixa sem se afogar no XML dele.
+
+## OAuth2: autorização delegada
+
+O fluxo OAuth2 central que sua API vai implementar com mais frequência é o **authorization code flow**: seu app redireciona o usuário para um provedor (Google, GitHub), o usuário aprova o acesso, o provedor redireciona de volta com um código de curta duração, e seu servidor troca esse código por um access token. O pacote `golang.org/x/oauth2` do Go (mantido pelo time do Go) cuida da mecânica de troca de token:
+
+```go
+package main
+
+import (
+	"context"
+	"net/http"
+	"os"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
+)
+
+var oauthConfig = &oauth2.Config{
+	ClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
+	ClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
+	RedirectURL:  "https://myapp.com/auth/callback",
+	Scopes:       []string{"openid", "email", "profile"},
+	Endpoint:     google.Endpoint,
+}
+
+func loginHandler(w http.ResponseWriter, r *http.Request) {
+	state := generateRandomState()
+	setStateCookie(w, state)
+	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline)
+	http.Redirect(w, r, url, http.StatusFound)
+}
+
+func callbackHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("state") != readStateCookie(r) {
+		http.Error(w, "state mismatch", http.StatusBadRequest)
+		return
+	}
+	clearStateCookie(w) // one-time use: never valid for a second callback
+
+	code := r.URL.Query().Get("code")
+	token, err := oauthConfig.Exchange(r.Context(), code)
+	if err != nil {
+		http.Error(w, "token exchange failed", http.StatusBadGateway)
+		return
+	}
+
+	client := oauthConfig.Client(r.Context(), token)
+	resp, err := client.Get("https://www.googleapis.com/oauth2/v3/userinfo")
+	// ... read the profile, create or find a local user, set your own session
+}
+```
+
+O parâmetro `state` não é decoração opcional — é o que impede um ataque de cross-site request forgery em que um atacante engana uma vítima para completar um fluxo OAuth iniciado pelo atacante. Sempre gere-o aleatoriamente a cada tentativa de login, armazene-o (um cookie de curta duração serve), rejeite o callback se não corresponder e limpe-o imediatamente após uma correspondência bem-sucedida, para que o mesmo valor de state nunca possa ser reproduzido contra um segundo callback.
+
+<Warning title="Um access token não é prova de identidade">O OAuth2 sozinho só prova que o app recebeu algum escopo de acesso — a chamada ao endpoint userinfo acima é o que diz quem é o usuário, e isso é uma convenção que alguns provedores suportam, não parte da própria especificação do OAuth2. Se a identidade importa (e geralmente importa para login), prefira o OpenID Connect em vez de tentar parafusar identidade no OAuth2 puro por conta própria.</Warning>
+
+<Warning title="Clientes públicos precisam de PKCE, não só de um client secret">Um app server-side consegue manter o `ClientSecret` genuinamente secreto, mas um app mobile ou uma single-page app não — qualquer coisa entregue ao dispositivo de um usuário pode ser descompilada ou inspecionada. Para esses clientes "públicos", adicione PKCE (Proof Key for Code Exchange, RFC 7636): gere um `code_verifier` aleatório, envie seu hash SHA-256 como `code_challenge` na requisição de autorização e apresente o `code_verifier` original durante a troca de token, para que o provedor possa confirmar que o app que completa a troca é o mesmo que a iniciou — mesmo sem um client secret. O pacote `golang.org/x/oauth2` do Go suporta isso via `oauth2.S256ChallengeOption` e `oauth2.VerifierOption`.</Warning>
+
+## OpenID Connect: identidade, formalmente
+
+O OpenID Connect (OIDC) adiciona um **ID token** padronizado — um JWT assinado contendo as claims de identidade do usuário — além de um documento de discovery e uma forma definida de verificar a assinatura do token. O pacote `github.com/coreos/go-oidc/v3/oidc` (amplamente usado, apesar de o nome CoreOS ser anterior à sua manutenção atual) envolve essa verificação:
+
+```go
+import "github.com/coreos/go-oidc/v3/oidc"
+
+func setupOIDC(ctx context.Context) (*oidc.IDTokenVerifier, error) {
+	provider, err := oidc.NewProvider(ctx, "https://accounts.google.com")
+	if err != nil {
+		return nil, err
+	}
+	return provider.Verifier(&oidc.Config{ClientID: oauthConfig.ClientID}), nil
+}
+
+func verifyIDToken(
+	ctx context.Context, verifier *oidc.IDTokenVerifier, rawIDToken string,
+) (*oidc.IDToken, error) {
+	return verifier.Verify(ctx, rawIDToken)
+}
+```
+
+`oidc.NewProvider` busca o documento `.well-known/openid-configuration` do provedor, que aponta para o JSON Web Key Set (JWKS) usado para verificar as assinaturas dos tokens — você nunca codifica a chave pública do provedor no código, porque ela é rotacionada. `verifier.Verify` verifica a assinatura, o issuer, a audience (seu client ID) e a expiração, tudo em uma única chamada. Uma vez verificado, `idToken.Claims(&myStruct)` decodifica o payload — tipicamente `sub` (um identificador estável de usuário), `email` e `email_verified`.
+
+<DeepDive title="sub, não email, é o identificador a armazenar">Endereços de email podem ser reutilizados ou alterados pelo provedor de identidade; a claim `sub` é um identificador estável, com escopo do provedor, feito precisamente para vincular ao seu registro local de usuário. Armazene `sub` (e de qual provedor ele veio) como sua chave estrangeira, e trate `email` como um valor de exibição que você atualiza a cada login.</DeepDive>
+
+## SAML: single sign-on corporativo
+
+O SAML é anterior ao OAuth2 e ao OIDC e ainda é o padrão em muitos provedores de identidade corporativos (Okta, Azure AD, OneLogin) para single sign-on de aplicações internas. Ele troca asserções XML assinadas em vez de JWTs, por meio de um redirecionamento do navegador (ou POST) em vez de um endpoint de token. Implementar o protocolo na mão não é algo que você queira tentar — o pacote `github.com/crewjam/saml/samlsp` é a escolha padrão em Go e cuida da troca de metadata, da verificação de assinatura das asserções e do middleware de sessão para você:
+
+```go
+import "github.com/crewjam/saml/samlsp"
+
+middleware, err := samlsp.New(samlsp.Options{
+	URL:            *rootURL,
+	Key:            privateKey,
+	Certificate:    cert,
+	IDPMetadata:    idpMetadata,
+})
+mux.Handle("/saml/", middleware)
+mux.Handle("/secure/", middleware.RequireAccount(secureHandler))
+```
+
+Para uma API Go típica, o SAML geralmente é algo que você integra na borda (via middleware do `samlsp`) em vez de algo que você implementa do zero — o valor que ele agrega sobre o OIDC na maioria das stacks modernas é a compatibilidade com provedores de identidade corporativos legados, não qualquer vantagem técnica.
+
+## Escolhendo entre eles
+
+Se você está construindo "sign in with X" para usuários finais, use OIDC — é mais simples, baseado em JSON e é o que todo provedor de identidade moderno suporta como cidadão de primeira classe. Se você está integrando com o provedor de identidade existente de um cliente corporativo e eles te entregam metadata SAML em vez de uma URL de discovery OIDC, prefira o `samlsp` a tentar convencer o departamento de TI deles a suportar outra coisa. OAuth2 puro sem uma camada de identidade é apropriado quando você genuinamente só precisa de acesso delegado a API (postar na conta do Twitter de um usuário em nome dele) e não precisa saber quem ele é além de que o acesso foi concedido.
+
+## Refresh tokens e sessões de longa duração
+
+Access tokens são deliberadamente de curta duração, o que significa que uma integração real precisa de um plano para renová-los sem forçar o usuário a passar pela tela de login de novo a cada quinze minutos. `oauth2.Config.TokenSource` envolve um refresh token armazenado e cuida da renovação de forma transparente:
+
+```go
+func clientFromStoredToken(ctx context.Context, stored *oauth2.Token) *http.Client {
+	tokenSource := oauthConfig.TokenSource(ctx, stored)
+	return oauth2.NewClient(ctx, tokenSource)
+}
+```
+
+Toda chamada feita pelo cliente retornado verifica se o access token atual expirou e, se sim, usa o refresh token para buscar um novo automaticamente antes de a requisição sair — seu código de aplicação nunca precisa checar a expiração por conta própria. A única responsabilidade operacional que isso joga em você é persistir o token renovado: `tokenSource.Token()` retorna o token atual incluindo qualquer renovação, e se seu armazenamento não for atualizado quando isso acontece, o próximo restart do processo volta ao token antigo.
+
+<Warning title="Um refresh token é mais sensível que o access token que ele renova">Um access token expira em minutos e seu raio de impacto é limitado por essa janela curta; um refresh token pode gerar novos access tokens indefinidamente e é exatamente o que um atacante quer se seu armazenamento for comprometido. Criptografe refresh tokens em repouso e trate o armazenamento deles com o mesmo cuidado que você daria a um hash de senha, não com a mesma casualidade que talvez dê a um token de sessão de curta duração.</Warning>
+
+## Perguntas frequentes
+
+**Se um usuário já está autenticado com um access token OAuth2, por que ainda preciso do OpenID Connect?**
+Porque o OAuth2 nunca foi projetado para responder "quem é este", apenas "o que este app recebeu". Um access token permite que seu servidor chame o endpoint userinfo nos termos do provedor, mas esse endpoint é uma convenção, não um contrato garantido pela especificação, e nada no token em si é uma prova assinada de identidade que você possa verificar offline. O ID token do OIDC é um JWT assinado que você mesmo pode verificar contra o JWKS do provedor, e é por isso que ele é a ferramenta certa no momento em que "faça o login deste usuário" é o objetivo real.
+
+**Por que armazenar a claim `sub` em vez do endereço de email como chave do meu usuário local?**
+Porque endereços de email são mutáveis — um usuário pode trocar de provedor, trocar de email ou tê-lo reciclado pelo empregador depois de sair — enquanto `sub` é um identificador estável que o provedor garante que não será reatribuído a outra pessoa. Basear sua chave estrangeira no email convida a um bug em que um login daqui a três anos resolve silenciosamente para a conta errada.
+
+**Meu callback handler funciona bem localmente, mas falha em produção com um erro de state mismatch — o que está errado?**
+A causa mais comum é o cookie de state não sobreviver ao redirecionamento, geralmente por causa de uma divergência nos atributos de cookie `Secure` ou `SameSite` entre seu setup HTTP local e o HTTPS de produção, ou de um load balancer roteando as requisições de login e callback para instâncias de backend diferentes que não compartilham o armazenamento de cookies. Confira que o cookie definido em `loginHandler` usa atributos compatíveis com seu domínio de produção e que o state não está sendo armazenado de um jeito que assume um único servidor fixo.
+
+**Preciso implementar SAML sozinho se um cliente corporativo pedir?**
+Não — prefira `github.com/crewjam/saml/samlsp` em vez de escrever na mão o parsing de asserções XML e a verificação de assinatura, que é exatamente o tipo de parsing crítico de segurança que você não quer errar sutilmente. Trate o SAML como algo que você integra na borda via esse middleware, do mesmo jeito que trataria o OIDC como assunto de biblioteca em vez de algo que você reimplementa começando pelo discovery document.
+
+**Posso ignorar refresh tokens por completo e simplesmente fazer o usuário logar de novo quando o access token expirar?**
+Você pode, e para uma ferramenta interna de baixo tráfego essa talvez seja até a escolha mais simples, mas para qualquer coisa voltada ao usuário isso troca um pouco de esforço de implementação por um custo real de usabilidade — access tokens são deliberadamente de curta duração (muitas vezes de quinze minutos a uma hora), então sem refresh tokens seus usuários seriam redirecionados para uma tela de login o tempo todo. O `oauth2.Config.TokenSource` cuida da renovação de forma transparente o suficiente para que raramente haja um bom motivo para ignorá-lo uma vez que você já está armazenando tokens.

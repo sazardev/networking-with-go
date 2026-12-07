@@ -1,0 +1,237 @@
+---
+id: "[6.2.0]"
+title: "Projetando URLs Limpas, Parâmetros de Consulta e Roteamento"
+---
+
+# Projetando URLs Limpas, Parâmetros de Consulta e Roteamento
+
+Bem-vindo à arte de projetar URLs limpas e intuitivas. Pense nas URLs como os endereços de rua da web: elas guiam usuários e programas até o destino certo. Uma URL também faz parte do contrato da sua API pública — uma vez que clientes começam a chamar `/v1/orders/42`, esse formato fica efetivamente congelado, então vale a pena acertar desde cedo. Nesta seção, vamos explorar como criar URLs fáceis de ler, entender e manter e, em seguida, construir um roteador de verdade em Go que lida tanto com caminhos limpos quanto com parâmetros de consulta.
+
+---
+
+## Por que URLs Limpas Importam
+
+Pense nas URLs como as placas de uma rodovia. Placas claras e concisas ajudam os motoristas — usuários e desenvolvedores igualmente — a navegar sem confusão. URLs limpas:
+
+- **Melhoram a usabilidade**: usuários e outros desenvolvedores conseguem adivinhar o que uma URL faz antes mesmo de ler a documentação.
+- **Melhoram o SEO**: mecanismos de busca ranqueiam URLs legíveis e estruturadas mais alto do que as opacas.
+- **Simplificam o debug**: quando uma linha de log mostra `GET /users/42/orders/17`, você sabe imediatamente o que foi requisitado, sem precisar cruzar com uma tabela de IDs.
+- **Melhoram o cache**: proxies, CDNs e navegadores fazem cache com base na URL. Caminhos estáveis e previsíveis são cacheados melhor do que URLs abarrotadas de estado de sessão ou de ordenação inconsistente de parâmetros.
+
+---
+
+## Princípios de Design de URLs Limpas
+
+1. **Use nomes significativos.** Evite códigos crípticos; use substantivos descritivos.
+   - Ruim: `/p123`
+   - Bom: `/products/123`
+
+2. **Mantenha curto.** URLs longas são difíceis de ler, compartilhar e digitar.
+   - Ruim: `/products/123/details/specifications/technical`
+   - Bom: `/products/123`
+
+3. **Use substantivos, não verbos.** O método HTTP já expressa a ação, então o caminho não deve repeti-la.
+   - Ruim: `/getProduct?id=123`, `/deleteProduct/123`
+   - Bom: `GET /products/123`, `DELETE /products/123`
+
+4. **Use uma estrutura hierárquica para propriedade.** Aninhe um recurso sob seu pai quando ele não puder existir sem ele.
+   - Exemplo: `/users/42/orders/123` lê-se como "o pedido 123 pertencente ao usuário 42".
+
+5. **Seja consistente quanto ao uso de maiúsculas e barras finais.** Escolha segmentos em minúsculas separados por hífen (`/order-items`, não `/orderItems` ou `/order_items`) e decida de uma vez se barras finais são permitidas — depois aplique essa regra em todos os lugares.
+
+<DeepDive title="Nomes de recurso no singular ou no plural?">A maioria das APIs REST opta por substantivos no plural para coleções — `/users`, `/products` — porque um endpoint de coleção naturalmente retorna muitos itens, e a forma singular é apenas a coleção com um ID anexado: `/users/42`. Escolha uma convenção para toda a API e nunca misture; alternar entre `/user/42` e `/products/123` dentro da mesma API é uma das fontes mais comuns de confusão para os clientes.</DeepDive>
+
+---
+
+## Parâmetros de Consulta: Os Detalhes Extras
+
+Parâmetros de consulta são as letras miúdas anexadas a uma URL — eles refinam *como* você quer ver um recurso sem mudar *qual* recurso você está pedindo. A regra prática: **segmentos de caminho identificam um recurso, parâmetros de consulta modificam uma visão de uma coleção.**
+
+Usos típicos:
+
+- **Filtragem**: `/products?category=electronics`
+- **Ordenação**: `/products?sort=price` ou, para múltiplos campos, `/products?sort=-price,name` (um `-` inicial significa ordem decrescente).
+- **Paginação**: `/products?page=2&limit=20`, ou baseada em cursor: `/products?cursor=eyJpZCI6NDJ9`.
+- **Busca**: `/products?q=wireless+mouse`.
+- **Fieldsets esparsos**: `/products?fields=id,name,price` para enxugar o payload da resposta.
+
+Um único recurso pode combinar vários destes de uma vez: `/products?category=electronics&sort=-price&page=1&limit=10`.
+
+**Uma nota sobre codificação.** Query strings só podem conter com segurança um conjunto limitado de caracteres; espaços, `&`, `=` e outros caracteres reservados precisam ser percent-encoded (um espaço vira `%20` ou `+`, um `&` vira `%26`). Nunca monte uma query string na mão com `fmt.Sprintf` — use `net/url` para que a codificação seja tratada corretamente:
+
+```go
+values := url.Values{}
+values.Set("category", "electronics")
+values.Set("sort", "-price")
+values.Set("q", "wireless mouse")
+
+full := "/products?" + values.Encode()
+// full == "/products?category=electronics&q=wireless+mouse&sort=-price"
+```
+
+`url.Values` é apenas um `map[string][]string`, então ele também te dá chaves repetidas de graça (`tag=go&tag=api`) quando um filtro aceita múltiplos valores.
+
+---
+
+## Roteamento: O GPS da Sua API
+
+O roteamento mapeia uma URL de entrada — e, em uma API REST, um método HTTP — para o código que deve tratá-la. Existem três formatos de rota que você vai usar o tempo todo:
+
+1. **Rotas estáticas**: um caminho fixo para uma ação específica. Exemplo: `/health`.
+2. **Rotas dinâmicas**: um caminho com um placeholder que captura parte da URL como dado. Exemplo: `/users/{id}`.
+3. **Rotas catch-all**: um fallback para tudo que não casar, geralmente um handler 404.
+
+### Roteamento em Go com net/http
+
+Desde o Go 1.22, o `http.ServeMux` da biblioteca padrão entende nativamente tanto métodos HTTP quanto segmentos de caminho com wildcard, o que elimina a maior parte da necessidade histórica de recorrer a um roteador de terceiros só para ter caminhos limpos. Um padrão se parece com `"GET /products/{id}"`, e o segmento capturado é lido com `r.PathValue("id")`.
+
+<Warning title="A versão do Go importa">Padrões com método e segmentos `{wildcard}` no `http.ServeMux` foram adicionados no Go 1.22 (lançado em fevereiro de 2024). Em versões mais antigas do Go, o `ServeMux` só faz correspondência por prefixo, e você precisaria de um pacote como `gorilla/mux` ou `go-chi/chi` para ter esse comportamento.</Warning>
+
+Aqui está um pequeno exemplo completo que amarra roteamento e parâmetros de consulta: um endpoint `/products` que lista e filtra produtos, e um endpoint `/products/{id}` que busca um:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"strconv"
+)
+
+type Product struct {
+	ID       int     `json:"id"`
+	Name     string  `json:"name"`
+	Category string  `json:"category"`
+	Price    float64 `json:"price"`
+}
+
+var catalog = []Product{
+	{1, "Keyboard", "electronics", 49.99},
+	{2, "Desk Lamp", "home", 19.99},
+	{3, "Wireless Mouse", "electronics", 24.99},
+}
+
+func listProducts(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	category := query.Get("category")
+
+	page, _ := strconv.Atoi(query.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	limit, _ := strconv.Atoi(query.Get("limit"))
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+
+	var filtered []Product
+	for _, p := range catalog {
+		if category == "" || p.Category == category {
+			filtered = append(filtered, p)
+		}
+	}
+
+	start := (page - 1) * limit
+	if start > len(filtered) {
+		start = len(filtered)
+	}
+	end := start + limit
+	if end > len(filtered) {
+		end = len(filtered)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(filtered[start:end])
+}
+
+func getProduct(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "invalid product id", http.StatusBadRequest)
+		return
+	}
+
+	for _, p := range catalog {
+		if p.ID == id {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(p)
+			return
+		}
+	}
+	http.Error(w, "product not found", http.StatusNotFound)
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /products", listProducts)
+	mux.HandleFunc("GET /products/{id}", getProduct)
+
+	log.Println("listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+Uma requisição como `GET /products?category=electronics&page=1&limit=10` filtra e pagina de uma vez, enquanto `GET /products/2` usa o segmento dinâmico `{id}` para buscar um único recurso. Repare que o caminho nunca codifica filtragem ou paginação — isso vive inteiramente na query string, exatamente como a regra prática anterior sugere.
+
+Para APIs maiores — grupos de rotas aninhados, cadeias de middleware compartilhadas, restrições de regex em segmentos de caminho — recorrer a um roteador como `chi` ou `gorilla/mux` ainda compensa. Vamos usar dois frameworks de alto nível diferentes, Gin e Fiber, exatamente por esse tipo de ergonomia em capítulos posteriores.
+
+---
+
+## Exemplos do Mundo Real
+
+1. **E-commerce**:
+   - `GET /products` — lista todos os produtos.
+   - `GET /products/123` — vê os detalhes do produto 123.
+   - `GET /products?category=electronics` — filtra por categoria.
+
+2. **Redes sociais**:
+   - `GET /users/42` — vê o perfil do usuário 42.
+   - `GET /users/42/posts` — vê os posts do usuário 42.
+   - `GET /users/42/posts?sort=-date` — ordena esses posts, mais recentes primeiro.
+
+3. **Blog ou CMS**:
+   - `GET /articles/2026/designing-clean-urls` — um caminho legível para humanos, com data e slug, para um único artigo.
+   - `GET /articles?tag=go&page=2` — filtra e pagina a lista de artigos.
+
+---
+
+## Visualizando o Roteamento
+
+```mermaid
+flowchart LR
+    A[Client] -- Request --> B[Router / ServeMux]
+    B -- Match path + method --> C[Handler]
+    C -- Query --> D[Database]
+    D -- Data --> C
+    C -- Response --> A
+```
+
+---
+
+## Boas Práticas para URLs Limpas
+
+- **Consistência**: escolha uma convenção de nomes (substantivos no plural, minúsculas, hífens) e aplique-a em todo lugar.
+- **Legibilidade**: uma URL deve ser compreensível sem ler a documentação.
+- **Escalabilidade**: projete caminhos que possam crescer — adicionar `/users/42/orders/123/items` deve parecer natural, não remendado.
+- **Estabilidade**: uma vez que um caminho é público, evite mudá-lo; introduza uma nova versão em vez de quebrar clientes existentes (vamos cobrir estratégias de versionamento em profundidade em um capítulo posterior).
+- **Limite a profundidade de aninhamento**: dois ou três níveis costuma ser o teto prático antes de uma URL ficar pesada demais — além disso, promova um recurso aninhado ao seu próprio caminho de nível superior com um filtro, por exemplo `/order-items?order_id=123` em vez de `/users/42/orders/123/items/7/history`.
+
+## Perguntas Frequentes
+
+**Já vi APIs usarem `/getUser?id=42` em vez de `/users/42` - por que este capítulo trata isso como um erro e não apenas como uma preferência de estilo?**
+Porque o método HTTP já te diz a ação, colocar um verbo no caminho duplica uma informação que o cliente já comunicou e faz a URL mentir sobre ser um endereço de recurso em vez de uma chamada de função. `GET /users/42` lê-se como "o recurso neste endereço", enquanto `/getUser?id=42` lê-se como "execute esta função" - e, uma vez que você começa a fazer isso, `POST`, `PUT` e `DELETE` acabam todos brigando pelo mesmo caminho no estilo `/getUser` em vez de ganharem seu próprio significado limpo e orientado pelo método.
+
+**Por que importa se algo é um segmento de caminho ou um parâmetro de consulta, desde que o servidor consiga ler os dois?**
+Porque os dois carregam garantias diferentes para tudo que fica entre o seu cliente e o seu servidor, não só para o seu código. Proxies e CDNs fazem cache com base na URL, e um caminho estável como `/products/123` tem cache previsível, enquanto filtros e paginação enfiados em parâmetros de consulta mudam a cada requisição de formas que as camadas de cache esperam e tratam corretamente - trocar os dois custa legibilidade e comportamento de cache.
+
+**Meu caminho de recurso aninhado agora tem cinco níveis, tipo `/users/42/orders/123/items/7/history` - tudo bem desde que ainda funcione?**
+Tecnicamente funciona, mas este capítulo aponta dois ou três níveis como o teto prático antes de uma URL ficar pesada demais para ler, compartilhar e depurar. A solução não é continuar aninhando - é promover o recurso profundamente aninhado ao seu próprio caminho de nível superior com um filtro, como `/order-items?order_id=123`, o que mantém o caminho raso enquanto ainda expressa a mesma relação por meio da query string.
+
+**Por que este capítulo recorreu ao `http.ServeMux` da biblioteca padrão em vez de ir direto a um roteador como chi ou gorilla/mux?**
+Porque, desde o Go 1.22, o `ServeMux` entende nativamente métodos HTTP e segmentos de caminho com wildcard, o que cobre as duas coisas - `/products/{id}` e roteamento por método - que costumavam ser o principal motivo para recorrer a um roteador de terceiros. Um roteador dedicado ainda ganha seu lugar em APIs maiores que precisam de grupos de rotas aninhados ou cadeias de middleware compartilhadas, que é exatamente por que capítulos posteriores trazem Gin e Fiber quando essas necessidades aparecem.
+
+**Agora que roteamento e URLs limpas estão resolvidos, o que determina o que realmente volta nessas rotas?**
+É exatamente aí que o próximo capítulo começa: uma vez que uma requisição foi roteada para o handler certo, esse handler ainda precisa transformar uma struct Go em bytes que um cliente consiga entender, e vice-versa - que é o problema de serialização coberto a seguir.
+
+Dominando URLs limpas, parâmetros de consulta e roteamento, você vai projetar APIs que dão gosto de usar e manter — e agora você tem um roteador `net/http` funcionando para provar. A seguir, vamos ver como moldar os dados que fluem por essas rotas com serialização JSON e XML.

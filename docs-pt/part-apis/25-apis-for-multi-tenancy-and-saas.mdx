@@ -1,0 +1,149 @@
+---
+id: "[6.25.0]"
+title: "APIs para Multi-Tenancy e SaaS"
+---
+
+# APIs para Multi-Tenancy e SaaS
+
+Uma API multi-tenant atende muitos clientes independentes ("tenants") a partir da mesma aplicação em execução e, normalmente, do mesmo banco de dados — uma ferramenta de gestão de projetos em que a Acme Corp e a Globex Inc usam o produto sem nunca ver os dados uma da outra, apoiadas no mesmo binário Go e na mesma instância de Postgres. Toda a disciplina de multi-tenancy se resume a uma pergunta feita em cada camada da pilha: como você garante que uma requisição vinculada a um tenant nunca consiga ler ou gravar os dados de outro tenant, mesmo quando um desenvolvedor comete um erro daqui a três anos.
+
+## Identificando o tenant
+
+Antes de qualquer outra coisa, toda requisição precisa estar associada de forma inequívoca a exatamente um tenant. Os três mecanismos comuns são um subdomínio (`acme.myapp.com`), um header (`X-Tenant-ID`) ou uma claim embutida no próprio token de autenticação. A abordagem baseada em token costuma ser a mais robusta, porque amarra a identidade do tenant a algo que já foi verificado criptograficamente, em vez de a um valor fornecido pelo cliente que poderia ser falsificado:
+
+```go
+type contextKey string
+
+const tenantContextKey contextKey = "tenant"
+
+func tenantMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := r.Context().Value(claimsContextKey).(*JWTClaims)
+		if !ok {
+			http.Error(w, "unauthenticated", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(
+			r.Context(), tenantContextKey, claims.TenantID,
+		)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func tenantFromContext(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(tenantContextKey).(string)
+	return id, ok
+}
+```
+
+Esse middleware roda depois da autenticação e antes de todo handler que toca dados de tenant, então `tenantFromContext` é a única fonte da verdade na qual o código a jusante confia — nenhum handler deveria jamais ler um ID de tenant de um parâmetro de query ou do corpo da requisição, porque isso deixaria um tenant simplesmente pedir o ID de outro tenant.
+
+<Warning title="Nunca confie em um ID de tenant fornecido pelo cliente">Se um identificador de tenant pode ser definido por um header ou query string que o cliente controla, ele pode ser falsificado. Derive-o de algo que o servidor verificou — uma claim de token assinada, ou uma sessão consultada no lado do servidor — nunca de entrada bruta da requisição.</Warning>
+
+## Isolando dados: três níveis de rigor
+
+**Bancos de dados separados por tenant** dão o isolamento mais forte — um bug na query de um tenant não tem como tocar o banco de outro tenant, porque não existe conexão compartilhada alguma. Também significa rodar migrações e backups por tenant, o que se torna operacionalmente caro depois de algumas dezenas de tenants.
+
+**Schemas separados, banco compartilhado** é um meio-termo comum em SaaS baseado em Postgres: cada tenant ganha seu próprio schema (`acme.orders`, `globex.orders`) dentro de um único banco, e a API seleciona o schema por requisição via search path da conexão. Isso mantém a sobrecarga operacional menor do que bancos totalmente separados, ao mesmo tempo que ainda impede que uma query sem qualificação toque por acidente as linhas de outro tenant.
+
+**Tabelas compartilhadas com uma coluna tenant_id** é a abordagem mais comum para produtos com muitos tenants, porque escala operacionalmente melhor que as outras — um schema, um caminho de migração, um conjunto de índices. Toda a segurança desse modelo repousa sobre cada query individual filtrar por `tenant_id`, sem exceções:
+
+```go
+func listOrders(ctx context.Context, db *sql.DB) ([]Order, error) {
+	tenantID, ok := tenantFromContext(ctx)
+	if !ok {
+		return nil, errors.New("no tenant in context")
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, total FROM orders WHERE tenant_id = $1`, tenantID)
+	// ...
+}
+```
+
+<DeepDive title="Row-level security do Postgres como rede de segurança">A filtragem no nível da aplicação é tão confiável quanto a disciplina de cada desenvolvedor que toca a camada de query. As políticas de row-level security (RLS) do Postgres permitem impor `tenant_id = current_setting('app.tenant_id')` no nível do banco de dados, então mesmo um handler que esquece a cláusula `WHERE` ainda não consegue ler as linhas de outro tenant — o banco rejeita o vazamento em vez de a aplicação preveni-lo. Definir `app.tenant_id` por conexão (via `SET LOCAL` dentro da transação da requisição) a partir do mesmo middleware que resolve o tenant mantém as duas camadas em sincronia.</DeepDive>
+
+## Configuração e limites por tenant
+
+Produtos SaaS comumente precisam de comportamento por tenant além do isolamento de dados: limites de taxa diferentes para um plano gratuito versus um plano enterprise, disponibilidade diferente de funcionalidades, endpoints de webhook diferentes. Em vez de espalhar verificações `if tenant.Plan == "enterprise"` pelos handlers, centralize a configuração do tenant atrás de uma consulta indexada por ID de tenant, carregada uma vez por requisição (e cacheada, já que raramente muda):
+
+```go
+type TenantConfig struct {
+	Plan            string
+	RateLimitPerMin int
+	FeatureFlags    map[string]bool
+}
+
+func loadTenantConfig(ctx context.Context, tenantID string) (TenantConfig, error) {
+	if cfg, ok := tenantConfigCache.Get(tenantID); ok {
+		return cfg.(TenantConfig), nil
+	}
+	cfg, err := fetchTenantConfigFromDB(ctx, tenantID)
+	if err == nil {
+		tenantConfigCache.Set(tenantID, cfg, 5*time.Minute)
+	}
+	return cfg, err
+}
+```
+
+Isso mantém a lógica baseada em plano em um só lugar, e significa que um cliente que faz upgrade do plano passa a valer dentro do TTL do cache em vez de exigir um deploy.
+
+## Vizinhos barulhentos
+
+Infraestrutura compartilhada significa que um pico de tráfego de um tenant pode degradar o serviço para todo mundo — o problema do "vizinho barulhento". Rate limiting por tenant (usando o ID do tenant como chave, em vez de um limite global) contém isso na camada de API:
+
+```go
+func perTenantRateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenantID, _ := tenantFromContext(r.Context())
+		// One token bucket per tenant, cached across requests.
+		limiter := limiterFor(tenantID)
+		if !limiter.Allow() {
+			http.Error(w, "rate limit exceeded",
+				http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+## Testar o isolamento entre tenants como preocupação de primeira classe
+
+Bugs de isolamento estão entre os mais caros de descobrir em produção, porque descobrir um significa que um cliente já viu os dados de outro cliente. Escreva testes que tentam especificamente quebrar o isolamento, não apenas testes que verificam que o caminho feliz funciona para um tenant de cada vez:
+
+```go
+func TestTenantIsolation(t *testing.T) {
+	acmeCtx := contextForTenant("acme")
+	globexCtx := contextForTenant("globex")
+
+	order := createOrder(acmeCtx, db, Order{Total: 100})
+
+	_, err := getOrder(globexCtx, db, order.ID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected globex to not see acme's order, got: %v", err)
+	}
+}
+```
+
+Esse teste afirma algo mais específico do que "a query funciona" — ele afirma que um tenant tentando explicitamente ler por ID o recurso de outro tenant recebe um resultado not-found, e não um erro de permissão que revelaria que o recurso existe, nem o próprio recurso. Rodar esse padrão contra cada tipo de recurso do sistema, como parte da suíte de testes normal em vez de uma checagem manual pontual, é o que de fato pega um filtro `tenant_id` faltando antes que um cliente pegue.
+
+## Perguntas Frequentes
+
+**Por que derivar o ID do tenant de uma claim do JWT em vez de simplesmente confiar em um header `X-Tenant-ID`?**
+Porque qualquer coisa que o cliente define em uma requisição pode ser falsificada por esse mesmo cliente — um header é só uma string que um usuário curioso ou malicioso pode editar antes de enviar a requisição. Uma claim dentro de um token cuja assinatura o seu servidor já verificou está amarrada a algo checado criptograficamente, e é por isso que `tenantMiddleware` a lê de `claims.TenantID` no contexto da requisição em vez de um header.
+
+**Com tabelas compartilhadas e uma coluna `tenant_id`, não é só questão de tempo até alguém esquecer a cláusula `WHERE`?**
+Sim, e essa é exatamente a lacuna que o row-level security do Postgres existe para fechar. A filtragem no nível da aplicação é tão forte quanto a disciplina de cada desenvolvedor para sempre, então combiná-la com uma política de RLS que impõe `tenant_id = current_setting('app.tenant_id')` no nível do banco significa que um filtro esquecido falha com segurança em vez de vazar uma linha.
+
+**Por que `TestTenantIsolation` verifica `ErrNotFound` em vez de um erro de permissão negada?**
+Porque um erro de permissão confirmaria para a Globex que um pedido com aquele ID existe, o que já é vazamento de informação sobre a conta da Acme — volume de pedidos, sequência de IDs ou simplesmente o fato puro da existência do recurso. Retornar not-found para um recurso que existe mas pertence a outra pessoa é o mesmo formato de resposta de um recurso que nunca existiu, então nenhum canal lateral fica disponível.
+
+**Todo tenant deveria ganhar seu próprio banco de dados, ou a abordagem de tabelas compartilhadas com `tenant_id` está sempre de bom tamanho?**
+Depende de quantos tenants você espera ter e de quão estrita precisa ser a garantia de isolamento — bancos separados por tenant dão a garantia mais forte, mas ficam caros de migrar e fazer backup passadas algumas dezenas de tenants, enquanto tabelas compartilhadas escalam melhor operacionalmente, porém colocam todo o peso do isolamento na filtragem consistente das queries (idealmente respaldada por RLS). Schemas separados em um único banco são o meio-termo que vale a pena buscar se você quer isolamento mais forte que uma tabela compartilhada sem o custo operacional de bancos totalmente separados.
+
+**Como o rate limiting por tenant difere do rate limiting geral que você adicionaria a qualquer API?**
+Um limite global de taxa protege o serviço como um todo, mas não faz nada para impedir que o pico de tráfego de um tenant esfome todos os outros que compartilham a mesma infraestrutura — o problema do "vizinho barulhento". Indexar o limiter por ID de tenant, como `perTenantRateLimit` faz, significa que um tenant batendo no seu teto afeta apenas o token bucket daquele tenant, deixando a cota de todo mundo intacta.
+
+<Axiom>Em um sistema multi-tenant, todo recurso compartilhado é um vazamento em potencial ou um gargalo em potencial — isolamento e justiça são o mesmo problema de design visto de dois ângulos.</Axiom>
+
+Acertar multi-tenancy tem menos a ver com código esperto e mais com consistência: escolha um único lugar onde a identidade do tenant é estabelecida, um único lugar onde os dados são escopados, e torne desviar desse caminho mais difícil do que segui-lo.

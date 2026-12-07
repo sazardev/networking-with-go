@@ -1,0 +1,184 @@
+---
+id: "[6.3.0]"
+title: "JSON, XML e Serialização de Dados"
+---
+
+# JSON, XML e Serialização de Dados
+
+Toda API acaba se resumindo a uma pergunta: como transformamos uma struct Go em bytes no fio, e de volta? Esse processo é a serialização, e a biblioteca padrão do Go te dá duas respostas sólidas e embutidas — `encoding/json` e `encoding/xml` — sem precisar de uma única dependência de terceiros. Este capítulo cobre as duas, como as struct tags moldam a saída, e como negociar qual formato um cliente realmente quer.
+
+Você já viu struct tags, `DisallowUnknownFields` e `MaxBytesReader` na Parte 2, Capítulo 3.11 — este capítulo vai mais fundo em preocupações específicas de API: negociação de conteúdo e as armadilhas exclusivas de payloads REST.
+
+---
+
+## Por que a Serialização Importa
+
+Uma `struct` na memória é só um bloco de campos tipados; ela não significa nada para um cliente escrito em Python, JavaScript ou outro binário Go em uma máquina diferente. A serialização define uma forma compartilhada e neutra de linguagem para esses dados — JSON ou XML — para que qualquer cliente que fale HTTP consiga decodificar o que seu servidor produz, e vice-versa.
+
+- **JSON** domina as APIs REST modernas: compacto, legível por humanos e um casamento quase 1:1 com os tipos de dados nativos do JavaScript.
+- **XML** ainda aparece em integrações corporativas, serviços baseados em SOAP e setores (bancário, saúde, governo) com contratos legados de longa duração.
+
+Conhecer os dois significa que você nunca fica travado quando um cliente — ou um backend de uma década atrás com o qual você precisa integrar — só fala um deles.
+
+---
+
+## JSON com encoding/json
+
+O pacote `encoding/json` converte entre valores Go e JSON usando struct tags para controlar nomes de campos e comportamento:
+
+```go
+type User struct {
+	ID       int    `json:"id"`
+	Name     string `json:"name"`
+	Email    string `json:"email,omitempty"`
+	Password string `json:"-"`
+}
+```
+
+- `json:"name"` renomeia o campo na saída.
+- `omitempty` descarta o campo por completo quando ele tem um valor zero (string vazia, 0, nil, false).
+- `json:"-"` exclui o campo da serialização por completo — essencial para qualquer coisa sensível, como um hash de senha.
+
+**Codificação:**
+
+```go
+u := User{ID: 1, Name: "Ada Lovelace", Email: "ada@example.com", Password: "secret"}
+data, err := json.Marshal(u)
+// data == `{"id":1,"name":"Ada Lovelace","email":"ada@example.com"}`
+```
+
+**Decodificação:**
+
+```go
+var u User
+err := json.Unmarshal(data, &u)
+```
+
+Ao escrever handlers HTTP, prefira streaming a uma ida e volta por `[]byte`: `json.NewEncoder(w).Encode(u)` escreve diretamente no corpo da resposta, e `json.NewDecoder(r.Body).Decode(&u)` lê diretamente do corpo da requisição sem antes colocar o payload inteiro em um buffer na memória.
+
+<DeepDive title="Rejeitando campos desconhecidos">Por padrão, `json.Unmarshal` ignora silenciosamente campos na entrada que não correspondem à sua struct. Se você quer validação estrita — rejeitar um corpo de requisição que inclui um campo que você não reconhece — use um decoder com `DisallowUnknownFields()`: `dec := json.NewDecoder(r.Body); dec.DisallowUnknownFields()`. Isso pega erros de digitação e payloads inesperados de clientes cedo, em vez de descartar dados silenciosamente.</DeepDive>
+
+---
+
+## XML com encoding/xml
+
+`encoding/xml` espelha a mesma abordagem de struct tags, mas a estrutura mais rica do XML — atributos, elementos aninhados, namespaces — faz com que as tags carreguem mais informação:
+
+```go
+type Order struct {
+	XMLName xml.Name `xml:"order" json:"-"`
+	ID      int      `xml:"id,attr" json:"id"`
+	Item    string   `xml:"item" json:"item"`
+	Price   float64  `xml:"price" json:"price"`
+}
+```
+
+- `XMLName xml.Name` com a tag `"order"` define o nome do elemento raiz.
+- `,attr` faz `ID` ser renderizado como um atributo XML (`<order id="42">`) em vez de um elemento filho.
+- Tags simples como `xml:"item"` viram elementos aninhados.
+
+```go
+o := Order{ID: 42, Item: "Keyboard", Price: 49.99}
+data, err := xml.MarshalIndent(o, "", "  ")
+```
+
+produz:
+
+```xml
+<order id="42">
+  <item>Keyboard</item>
+  <price>49.99</price>
+</order>
+```
+
+A decodificação é simétrica: `xml.Unmarshal(data, &o)` ou `xml.NewDecoder(r.Body).Decode(&o)` para streaming.
+
+---
+
+## Suportando os Dois Formatos: Negociação de Conteúdo
+
+Uma API bem comportada inspeciona o header `Accept` e serve o formato que o cliente pediu, com JSON como padrão quando o header está ausente ou definido como `*/*`:
+
+```go
+func writeOrder(w http.ResponseWriter, r *http.Request, o Order) {
+	switch r.Header.Get("Accept") {
+	case "application/xml", "text/xml":
+		w.Header().Set("Content-Type", "application/xml")
+		xml.NewEncoder(w).Encode(o)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(o)
+	}
+}
+```
+
+Como a mesma struct `Order` carrega as tags `json` e `xml`, um único tipo serve as duas representações — sem modelos duplicados.
+
+---
+
+## Exemplo do Mundo Real: Uma Resposta Bilíngue
+
+**Requisição:**
+
+```http
+GET /orders/42 HTTP/1.1
+Host: api.example.com
+Accept: application/xml
+```
+
+**Resposta:**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/xml
+
+<order id="42">
+  <item>Keyboard</item>
+  <price>49.99</price>
+</order>
+```
+
+Troque o header `Accept` para `application/json` e o exato mesmo handler retorna:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"id":42,"item":"Keyboard","price":49.99}
+```
+
+---
+
+## Armadilhas Comuns
+
+- **Números como float64**: ao decodificar JSON em `interface{}` (em vez de uma struct concreta), todos os números viram `float64`, o que perde precisão silenciosamente para inteiros muito grandes. Use `json.Number` (via `dec.UseNumber()`) quando valores inteiros exatos importarem, como IDs ou valores monetários em centavos.
+- **Valores zero vs campos ausentes**: `omitempty` não consegue distinguir "o cliente enviou `0`" de "o cliente não enviou nada." Se essa distinção importa — um caso comum em requisições `PATCH` — use um ponteiro (`*int`) em vez de um `int` puro, para que `nil` signifique sem ambiguidade "não fornecido."
+- **Datas**: `time.Time` é serializado para RFC 3339 por padrão (`"2026-07-14T10:00:00Z"`), o que é quase sempre a escolha certa para APIs — evite inventar um formato de data customizado a menos que você tenha um bom motivo.
+- **Sensibilidade a maiúsculas/minúsculas**: a correspondência de nomes de campos JSON em `encoding/json` é insensível a maiúsculas/minúsculas por padrão durante a decodificação, o que pode mascarar erros de digitação em payloads de clientes; `DisallowUnknownFields` também ajuda aqui.
+
+<Axiom>A serialização é um contrato, não um detalhe de implementação — cada struct tag que você escreve é uma promessa para todo cliente que um dia chamar sua API.</Axiom>
+
+---
+
+## Escolhendo Entre JSON e XML
+
+Para uma nova API, JSON é quase sempre o padrão certo: payloads menores, encaixe nativo com JavaScript e suporte universal de ferramentas. Recorra ao XML só quando uma integração específica exigir — um sistema parceiro, um serviço legado baseado em SOAP ou um formato regulatório definido em XML Schema. Projetar seus tipos Go com os dois conjuntos de tags desde o primeiro dia, como mostrado acima, custa quase nada e mantém essa porta aberta.
+
+## Perguntas Frequentes
+
+**Chamei `json.Unmarshal` em um `interface{}` e meu campo de ID voltou errado para números grandes - o que aconteceu?**
+Essa é a armadilha do float64 que este capítulo aponta diretamente: quando JSON é decodificado em `interface{}` em vez de uma struct concreta, todo número vira `float64`, e um `float64` não consegue representar inteiros muito grandes com exatidão. A correção é decodificar em uma struct tipada concreta sempre que puder, ou usar `json.Number` via `dec.UseNumber()` quando você realmente precisa decodificar em uma forma dinâmica mas ainda preservar valores inteiros exatos, como IDs ou valores em centavos.
+
+**Por que meu handler de `PATCH` trata "o cliente enviou 0" igual a "o cliente não enviou este campo de jeito nenhum"?**
+Porque `omitempty` e um `int` puro colapsam ambos no mesmo valor zero, então um campo de struct decodificado de JSON não consegue te dizer qual caso realmente aconteceu. Trocar o tipo do campo para um ponteiro (`*int`) resolve isso de forma limpa - `nil` significa "o cliente não mexeu neste campo," e um ponteiro não-nulo para `0` significa "o cliente o definiu explicitamente como zero," que é exatamente a distinção que um endpoint `PATCH` geralmente precisa.
+
+**Se eu adiciono uma tag `json` e uma tag `xml` ao mesmo campo de struct, preciso manter dois modelos separados?**
+Não, e esse é justamente o ponto do exemplo de negociação de conteúdo deste capítulo - um tipo Go carrega os dois conjuntos de tags, então a mesma struct alimenta tanto `json.NewEncoder` quanto `xml.NewEncoder` sem nenhuma duplicação. O handler só verifica o header `Accept` e escolhe qual encoder chamar, enquanto os dados subjacentes e sua forma permanecem definidos em exatamente um lugar.
+
+**Devo confiar que `json.Unmarshal` vai pegar se um cliente enviar um campo que minha struct não espera?**
+Não por padrão - `encoding/json` ignora silenciosamente campos não reconhecidos a menos que você opte explicitamente pelo comportamento estrito. Se pegar erros de digitação ou payloads inesperados importa para sua API, envolva o decoder com `DisallowUnknownFields()` como mostrado antes neste capítulo, já que o comportamento tolerante padrão é uma escolha razoável para APIs públicas que evoluem com o tempo, mas arriscada quando você precisa validar a entrada estritamente.
+
+**Este capítulo disse que a serialização é "um contrato, não um detalhe de implementação" - o que isso realmente significa na prática para o próximo capítulo?**
+Significa que cada struct tag que você escreve hoje vira uma promessa na qual todo cliente futuro vai confiar, que é exatamente a mentalidade sobre a qual o próximo capítulo se apoia ao montar uma API CRUD completa: as formas de requisição e resposta que você define aqui não são só conveniências internas do Go, elas são a superfície pública à qual uma API RESTful de verdade se compromete e que precisa se manter estável quando clientes começam a depender dela.
+
+Com a serialização coberta, o próximo capítulo a coloca em prática: construir uma API RESTful completa e capaz de CRUD usando nada além da biblioteca padrão do Go.

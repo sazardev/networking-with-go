@@ -1,0 +1,158 @@
+---
+id: "[6.14.0]"
+title: "Versionamento, Depreciação e Manutenção"
+---
+
+# Versionamento, Depreciação e Manutenção
+
+Quando uma API já tem clientes de verdade, ela não pode simplesmente mudar de forma da noite para o dia — cada campo renomeado ou endpoint removido é uma integração quebrada em algum lugar. Versionamento é como você evolui uma API sem quebrar os clientes que dependem do comportamento atual dela, e depreciação é como você aposenta versões antigas com responsabilidade em vez de abruptamente.
+
+---
+
+## O que conta como uma mudança que quebra compatibilidade
+
+Nem toda mudança exige uma nova versão. Uma regra prática útil:
+
+- **Sem quebra de compatibilidade (seguro entregar no lugar)**: adicionar um novo campo opcional a uma resposta, adicionar um novo endpoint, adicionar um novo parâmetro de query opcional, relaxar uma regra de validação.
+- **Quebra de compatibilidade (exige uma nova versão)**: remover ou renomear um campo, mudar o tipo ou o significado de um campo, remover um endpoint, endurecer a validação sobre uma entrada existente, mudar o valor padrão de algo em que os clientes já confiam.
+
+<Axiom>Se um cliente existente e bem-comportado precisaria mudar o código dele para que a sua atualização continuasse funcionando, é uma mudança que quebra compatibilidade — sem exceções para mudanças que "deveriam" ser inofensivas.</Axiom>
+
+---
+
+## Estratégias de versionamento
+
+### Versionamento por caminho
+
+A abordagem mais comum e mais visível: embutir a versão diretamente na URL.
+
+```
+GET /v1/products/42
+GET /v2/products/42
+```
+
+Simples de rotear (um prefixo de versão mapeia para um conjunto diferente de handlers ou até para um serviço completamente diferente), fácil para os clientes verem em qual versão estão só de ler uma linha de log, e trivialmente cacheável por versão. A desvantagem é que um "recurso" agora tem tecnicamente várias URLs entre versões, o que alguns puristas de REST não gostam — na prática, isso raramente causa problemas reais.
+
+### Versionamento por header
+
+Codifique a versão em um header personalizado ou via negociação de conteúdo no header `Accept`:
+
+```http
+GET /products/42 HTTP/1.1
+Accept: application/vnd.example.v2+json
+```
+
+Isso mantém a própria URL estável entre versões, o que alguns designers de API preferem filosoficamente, mas é menos visível nos logs e mais difícil para um desenvolvedor testar manualmente no navegador ou com um comando `curl` rápido sem lembrar o header certo.
+
+### Qual escolher
+
+O versionamento por caminho é o padrão pragmático para a maioria das APIs públicas — é o que os clientes esperam, é trivial de rotear em Go (um prefixo `/v1` ou `/v2` no mux, ou até um `http.ServeMux` separado por versão montado sob uma raiz compartilhada), e sua visibilidade é uma funcionalidade, não um bug, na hora de depurar.
+
+```go
+v1 := http.NewServeMux()
+v1.HandleFunc("GET /products/{id}", v1GetProduct)
+
+v2 := http.NewServeMux()
+v2.HandleFunc("GET /products/{id}", v2GetProduct)
+
+root := http.NewServeMux()
+root.Handle("/v1/", http.StripPrefix("/v1", v1))
+root.Handle("/v2/", http.StripPrefix("/v2", v2))
+```
+
+---
+
+## Depreciando uma versão
+
+Quando `/v1` precisar sumir em algum momento, avise os clientes antes de desligá-la, usando sinais padronizados e legíveis por máquina em vez de apenas uma entrada no changelog que alguém pode não ver:
+
+```go
+func deprecated(sunset time.Time, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Sunset", sunset.Format(http.TimeFormat))
+		w.Header().Set("Link", `</v2/products>; rel="successor-version"`)
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+- **`Deprecation: true`** (do rascunho da IETF de mesmo nome) sinaliza que este endpoint está de saída.
+- **`Sunset`** (RFC 8594) dá a data exata em que o endpoint vai parar de funcionar.
+- **`Link` com `rel="successor-version"`** aponta ferramentas automatizadas — e desenvolvedores curiosos — direto para o substituto.
+
+Envolver o mux `v1` inteiro com esse middleware significa que toda requisição à versão antiga carrega esses headers automaticamente, sem tocar nos handlers individuais.
+
+**Requisição:**
+
+```http
+GET /v1/products/42 HTTP/1.1
+```
+
+**Resposta:**
+
+```http
+HTTP/1.1 200 OK
+Deprecation: true
+Sunset: Wed, 01 Oct 2026 00:00:00 GMT
+Link: </v2/products>; rel="successor-version"
+Content-Type: application/json
+
+{"id":42,"name":"Keyboard","price":49.99}
+```
+
+O endpoint ainda funciona — depreciação é um aviso, não uma remoção imediata —, mas cada resposta agora diz ao chamador exatamente quando isso deixa de valer.
+
+---
+
+## Versionamento semântico para o contrato da API
+
+Mesmo sem uma divisão de URL `/v1`/`/v2`, ajuda pensar nas mudanças da API como você pensaria no semver de uma biblioteca: um incremento de versão **major** para mudanças que quebram compatibilidade, **minor** para adições retrocompatíveis, **patch** para correções de bug que não mudam o contrato em nada. Esse vocabulário é útil em changelogs e notas de versão mesmo que a própria URL só mostre a versão major (`/v1`) — clientes raramente se importam com a diferença entre um release minor e patch, mas se importam muito com os majors.
+
+---
+
+## Uma linha do tempo prática de depreciação
+
+Uma política padrão razoável, ajustada aos padrões reais de uso da sua API:
+
+1. **Anuncie**: publique a nova versão, documente as diferenças e comece a enviar os headers `Deprecation`/`Sunset` na antiga — dê a essa etapa de semanas a meses, dependendo de quantos integradores dependem de você.
+2. **Avise ativamente**: para clientes de alto valor que você conseguir identificar (via chaves de API), entre em contato direto, não só via headers que ninguém interpreta.
+3. **Sunset**: depois da data anunciada, a versão antiga retorna `410 Gone` em vez de servir dados reais — nunca mude o comportamento em silêncio nem remova o endpoint sem uma resposta terminal clara.
+
+```go
+func sunset(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w,
+			"this API version has been retired; see /v2",
+			http.StatusGone)
+	})
+}
+```
+
+---
+
+## Práticas de manutenção que evitam surpresas
+
+- **Mantenha um changelog** que seja de fato lido — linke-o na sua documentação OpenAPI (capítulo anterior) para que ele seja descobrível no mesmo lugar em que os desenvolvedores já olham.
+- **Testes de contrato contra as expectativas reais dos clientes** — uma suíte de testes que garante que os formatos de resposta permaneçam estáveis pega mudanças acidentais que quebram compatibilidade antes do release, não depois que um cliente abre um bug.
+- **Coloque mudanças arriscadas atrás de feature flags** quando possível, para que uma mudança possa ser liberada para um subconjunto do tráfego e revertida na hora se algo der errado (coberto com mais profundidade em um capítulo posterior sobre feature flags).
+- **Nunca reutilize um número de versão** — depois que `/v2` foi lançada e usada, não redefina o que `/v2` significa mais tarde; corte uma `/v3` em vez disso, mesmo que `/v2` tenha tido vida curta.
+
+## Perguntas frequentes
+
+**Preciso subir a versão a cada mínima mudança que faço em uma API?**
+Não, e tratar toda mudança como merecedora de versão é como equipes acabam com uma dúzia de versões quase idênticas que ninguém quer manter. Fique com a regra prática do início deste capítulo: mudanças aditivas e opcionais são entregues no lugar, e só mudanças que forçariam um cliente existente a atualizar o código merecem uma nova versão.
+
+**Por que o versionamento por caminho vence o versionamento por header aqui, se vários guias de design de API preferem headers?**
+Ambos funcionam, mas o versionamento por caminho é escolhido como padrão pragmático porque é visível onde mais importa: nos logs do servidor, na barra de endereços do navegador, num comando `curl` rápido durante um incidente às 2 da manhã. O versionamento por header é filosoficamente mais arrumado — a URL de um recurso nunca muda —, mas essa arrumação custa a capacidade de ver de relance qual versão uma requisição atingiu sem inspecionar headers, o que importa mais na prática do que parece.
+
+**O que acontece de fato com os clientes que ainda chamam `/v1` depois da data de sunset — ela simplesmente continua funcionando em silêncio?**
+Não — é exatamente o modo de falha que a linha do tempo de depreciação deste capítulo foi desenhada para evitar. Depois que a data de sunset anunciada passa, a versão antiga deve retornar um `410 Gone` claro e terminal em vez de mudar o comportamento silenciosamente ou sumir sem explicação, para que uma integração quebrada falhe alto e claramente em vez de misteriosamente.
+
+**Alguma vez é ok trazer de volta um número de versão depois que ele foi aposentado, tipo reutilizar `/v2` para algo novo depois do sunset?**
+Não — esta é uma das poucas regras rígidas do capítulo. Depois que `/v2` foi lançada e clientes reais a usaram, o significado dela está permanentemente reservado; uma mudança posterior e incompatível ganha `/v3`, mesmo que `/v2` tenha vivido só alguns meses. Reutilizar um número quebra a única garantia que o versionamento existe para oferecer: a de que um dado número de versão sempre significa o mesmo contrato.
+
+**Como os headers `Deprecation` e `Sunset` ajudam se a maioria do código cliente nem os interpreta?**
+Eles não servem só para ferramentas automatizadas — embora um cliente bem-comportado ou um dashboard de monitoramento possa perfeitamente se basear neles, o que já é valor real por si só. Igualmente importante: eles criam um rastro documental: cada resposta da versão depreciada carrega um timestamp legível por máquina de quando ela morre, então nunca há discussão depois sobre se os clientes foram avisados ou por quanto tempo.
+
+Versionamento e depreciação, no fim das contas, são sobre confiança: uma API que muda sem aviso ensina seus integradores a desconfiar de todo release futuro. Mudanças previsíveis e bem sinalizadas são o que permite que uma API continue evoluindo por anos sem acumular clientes com medo demais de atualizar. A seguir, vamos ver soluções prontas e boilerplates que podem dar o pontapé inicial em um novo projeto de API em Go desde o primeiro dia.

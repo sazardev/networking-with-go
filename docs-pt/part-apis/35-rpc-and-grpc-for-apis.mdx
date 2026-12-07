@@ -1,0 +1,269 @@
+---
+id: "[6.35.0]"
+title: "RPC e gRPC para APIs"
+---
+
+# RPC e gRPC para APIs
+
+Até agora, quase toda API nesta parte do livro falou o mesmo dialeto: recursos, verbos HTTP e JSON. Esse dialeto é o REST, e ele conquista sua popularidade porque um navegador, um comando curl e a coleção Postman de um desconhecido conseguem todos falar a mesma língua sem combinação prévia. Mas REST não é a única forma de construir uma API, e nem sempre é a melhor. Este capítulo olha para RPC (Remote Procedure Call) como um estilo diferente de API, e para gRPC, sua implementação moderna de maior sucesso, pela ótica de construir APIs em vez da ótica geral de redes já coberta no Capítulo 4.1, gRPC e Protocol Buffers em Go.
+
+## RPC como estilo de API
+
+REST modela uma API como um conjunto de **recursos** que você manipula com um vocabulário pequeno e fixo de verbos: `GET /orders/42`, `POST /orders`, `DELETE /orders/42`. RPC modela uma API do jeito oposto: como um conjunto de **funções** que você chama remotamente, como se fossem locais. Em vez de "busque o recurso nesta URL", uma chamada RPC se lê como "execute esta operação nomeada, com estes argumentos, e me devolva um resultado". Um cliente REST pensa em substantivos e métodos HTTP; um cliente RPC pensa em verbos e assinaturas de função.
+
+Concretamente, onde uma API REST expõe `POST /orders/42/cancel`, uma API RPC expõe um método chamável chamado `CancelOrder(orderID)`. Nenhum dos dois é mais "correto" -- são modelos mentais diferentes para o mesmo trabalho, e a diferença entre eles importa mais quando você gera código de cliente. Um cliente REST ainda precisa saber, por fora, que cancelar significa `POST` em um caminho específico com um formato específico de corpo. Um cliente RPC chama uma função gerada cujo nome, argumentos e tipo de retorno fazem parte de um schema que o compilador verifica. Essa diferença é o motivo inteiro pelo qual equipes escolhem um estilo em vez do outro.
+
+## Quando cada estilo encaixa melhor
+
+Nem APIs REST nem APIs no estilo RPC são estritamente melhores; elas otimizam para restrições diferentes.
+
+- **Prefira REST** quando a API é pública, ou quando você não controla o cliente. Toda linguagem tem um cliente HTTP, todo navegador fala HTTP nativamente, payloads JSON são legíveis em um debugger sem ferramentas extras, e proxies de cache entendem a semântica de `GET` de graça. APIs públicas, integrações de terceiros e qualquer coisa que uma pessoa possa inspecionar no DevTools favorecem REST.
+- **Prefira gRPC** quando você controla as duas pontas da chamada, tipicamente tráfego interno entre serviços. Você ganha um contrato verificado pelo compilador em vez de uma convenção mantida à mão, payloads binários menores e mais rápidos de interpretar que JSON, streaming nativo em vez de um improviso enxertado, e multiplexação de conexões sobre HTTP/2 para que muitas chamadas concorrentes compartilhem uma única conexão TCP.
+
+Uma regra prática útil: se o cliente é um navegador ou um terceiro desconhecido, escreva REST. Se o cliente é outro serviço que você também mantém, e desempenho ou streaming importam, gRPC costuma ganhar.
+
+<Axiom>REST otimiza para quem pode te chamar; RPC otimiza para quão rápido e quão estrito.</Axiom>
+
+## Uma definição mínima de serviço
+
+gRPC usa Protocol Buffers (protobuf) como sua linguagem de schema -- a mecânica da codificação protobuf, os números de campo e as quatro formas de RPC (unary, server streaming, client streaming, bidirectional streaming) são cobertos em profundidade no Capítulo 4.1. Aqui focamos em usar essa mesma maquinaria para construir uma API, com um pequeno serviço de inventário como exemplo recorrente:
+
+```proto
+syntax = "proto3";
+
+package inventory;
+option go_package = "example.com/inventory/pb";
+
+service Inventory {
+  rpc GetItem (ItemRequest) returns (ItemReply);
+  rpc WatchStock (ItemRequest) returns (stream StockUpdate);
+}
+
+message ItemRequest {
+  string sku = 1;
+}
+
+message ItemReply {
+  string sku = 1;
+  int32 quantity = 2;
+}
+
+message StockUpdate {
+  string sku = 1;
+  int32 quantity = 2;
+  string source = 3;
+}
+```
+
+`GetItem` é uma chamada unary simples: uma requisição, uma resposta, funcionalmente equivalente a `GET /items/{sku}` em termos REST. `WatchStock` é server streaming: uma requisição abre um channel pelo qual o servidor pode empurrar múltiplas mensagens `StockUpdate` conforme o inventário muda, sem o cliente fazer polling ou abrir um WebSocket à mão.
+
+Gerar os bindings Go usa os mesmos dois plugins de `protoc` de antes:
+
+```sh
+protoc --go_out=. --go-grpc_out=. inventory.proto
+```
+
+## Implementando a RPC unary
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"net"
+
+	pb "example.com/inventory/pb"
+	"google.golang.org/grpc"
+)
+
+type inventoryServer struct {
+	pb.UnimplementedInventoryServer
+	stock map[string]int32
+}
+
+func (s *inventoryServer) GetItem(
+	ctx context.Context, req *pb.ItemRequest,
+) (*pb.ItemReply, error) {
+	qty, ok := s.stock[req.GetSku()]
+	if !ok {
+		qty = 0
+	}
+	return &pb.ItemReply{Sku: req.GetSku(), Quantity: qty}, nil
+}
+
+func main() {
+	lis, err := net.Listen("tcp", ":50052")
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+
+	srv := grpc.NewServer()
+	pb.RegisterInventoryServer(srv, &inventoryServer{
+		stock: map[string]int32{"sku-1": 42, "sku-2": 7},
+	})
+
+	log.Println("inventory service listening on :50052")
+	if err := srv.Serve(lis); err != nil {
+		log.Fatalf("serve: %v", err)
+	}
+}
+```
+
+Isso deve parecer familiar: é uma função Go normal, recebendo um context e uma struct de requisição, retornando uma struct de resposta e um erro. O código gerado esconde o formato de transmissão por completo -- você nunca toca em um buffer de bytes.
+
+## Erros e códigos de status
+
+REST se apoia nos códigos de status HTTP para descrever o que deu errado: `404` para um recurso inexistente, `409` para um conflito, `500` para uma falha do servidor. gRPC tem seu próprio vocabulário, menor, de códigos de status, definidos no pacote `google.golang.org/grpc/codes`, e toda RPC retorna um deles junto com uma mensagem de erro opcional via `google.golang.org/grpc/status`. Retornar um `error` Go simples de um handler já basta para a chamada falhar, mas ele mapeia para o genérico `codes.Unknown` na transmissão -- para qualquer coisa em que um cliente de API deva ramificar, anexe um status de verdade:
+
+```go
+import (
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func (s *inventoryServer) GetItem(
+	ctx context.Context, req *pb.ItemRequest,
+) (*pb.ItemReply, error) {
+	qty, ok := s.stock[req.GetSku()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound,
+			"sku %q not found", req.GetSku())
+	}
+	return &pb.ItemReply{Sku: req.GetSku(), Quantity: qty}, nil
+}
+```
+
+No cliente, `status.FromError(err)` recupera o código e a mensagem, então quem chama pode ramificar em `codes.NotFound` da mesma forma que um cliente REST ramificaria em um `404`. Os dois sistemas resolvem o mesmo problema com um enum menor e fortemente tipado em vez de um conjunto aberto de números emprestados do HTTP.
+
+## Implementando a RPC de streaming
+
+Server streaming troca um único valor de retorno por um objeto de stream com um método `Send`. Adicione este método ao mesmo `inventoryServer`:
+
+```go
+func (s *inventoryServer) WatchStock(
+	req *pb.ItemRequest, stream pb.Inventory_WatchStockServer,
+) error {
+	sku := req.GetSku()
+	updates := []int32{s.stock[sku], s.stock[sku] - 3, s.stock[sku] - 5}
+
+	for _, qty := range updates {
+		update := &pb.StockUpdate{
+			Sku: sku, Quantity: qty, Source: "warehouse",
+		}
+		if err := stream.Send(update); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+```
+
+Cada `stream.Send` escreve uma mensagem no mesmo stream HTTP/2; a RPC termina quando o método retorna. O lado cliente lê o stream com `Recv` em um loop até ver `io.EOF`:
+
+```go
+package main
+
+import (
+	"context"
+	"io"
+	"log"
+	"time"
+
+	pb "example.com/inventory/pb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+func main() {
+	conn, err := grpc.NewClient("localhost:50052",
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("connect: %v", err)
+	}
+	defer conn.Close()
+
+	client := pb.NewInventoryClient(conn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream, err := client.WatchStock(ctx, &pb.ItemRequest{Sku: "sku-1"})
+	if err != nil {
+		log.Fatalf("open stream: %v", err)
+	}
+
+	for {
+		update, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			log.Fatalf("recv: %v", err)
+		}
+		log.Printf("sku=%s qty=%d source=%s",
+			update.GetSku(), update.GetQuantity(), update.GetSource())
+	}
+}
+```
+
+Repare em quão pouco disso é cerimônia específica de gRPC: os formatos de requisição/resposta são tipos gerados, e o loop de streaming é só um loop `for` em volta de `Recv`. Esse é o atrativo de APIs no estilo RPC -- a rede desaparece atrás de chamadas de função que seu editor consegue autocompletar.
+
+<DeepDive title="Deadlines se propagam por toda a cadeia de chamadas">Como todo método gerado recebe um `context.Context` primeiro, um deadline definido uma vez na borda de uma requisição sobrevive a toda chamada gRPC posterior que ela dispara. Se o serviço A chama o serviço B, que chama o serviço C, e o context de A tem um timeout de 2 segundos, C recebe esse mesmo deadline que encolhe automaticamente -- não há equivalente embutido em clientes REST puros a menos que você mesmo conecte isso com headers de requisição e timers manuais.</DeepDive>
+
+## Fazendo a ponte entre REST e gRPC
+
+Algumas equipes querem os contratos estritos do gRPC internamente, mas ainda precisam expor uma superfície JSON/REST simples para navegadores ou parceiros externos. A solução comum é o **grpc-gateway** (`github.com/grpc-ecosystem/grpc-gateway`), um plugin de protoc que lê anotações extras no seu arquivo `.proto` e gera um servidor HTTP de proxy reverso que traduz requisições REST/JSON recebidas em chamadas gRPC contra o seu serviço existente:
+
+```proto
+import "google/api/annotations.proto";
+
+service Inventory {
+  rpc GetItem (ItemRequest) returns (ItemReply) {
+    option (google.api.http) = {
+      get: "/v1/items/{sku}"
+    };
+  }
+}
+```
+
+O gateway gerado roda como um servidor `net/http` normal, traduz `GET /v1/items/sku-1` em uma chamada gRPC `GetItem`, e serializa o `ItemReply` de volta para JSON -- o código do seu handler nunca muda. Isso permite que um serviço mantenha um schema e uma implementação enquanto atende duas audiências: clientes gRPC internos que querem velocidade e segurança de tipos, e clientes HTTP externos que só querem JSON.
+
+## Comparando os três estilos
+
+| Dimensão | REST (JSON/HTTP) | gRPC (protobuf/HTTP2) | JSON-RPC |
+|---|---|---|---|
+| Formato do payload | Texto JSON legível por humanos | Protobuf binário compacto | Texto JSON |
+| Suporte em navegadores | Nativo (`fetch`, `XHR`) | Precisa de grpc-web + um proxy | Nativo (`fetch`, `XHR`) |
+| Streaming | Enxertado (SSE, WebSockets) | Nativo, as quatro formas de RPC | Não faz parte da especificação |
+| Ferramentas | OpenAPI/Swagger, curl, Postman | `protoc`, stubs gerados | Mínimas, em grande parte feitas à mão |
+| Caso de uso típico | APIs públicas, clientes de navegador | Microsserviços internos | RPC interno simples, alguns nós de blockchain |
+
+Vale conhecer o JSON-RPC pelo nome, mesmo que ele apareça raramente neste livro: é uma convenção fina (um envelope JSON com os campos `method`, `params` e `id`) para chamadas no estilo RPC sobre qualquer transporte, sem nada da geração de código, do streaming ou da eficiência binária do gRPC. Ele aparece em lugares que querem semântica RPC sem adotar uma toolchain completa -- algumas APIs de nós de blockchain e ferramentas internas simples ainda o usam -- mas, para novos serviços Go, a escolha real na prática é entre REST e gRPC.
+
+<Warning title="Não transforme uma API pública em gRPC só porque é mais novo">Os contratos estritos do gRPC são uma força para serviços que você e seu time controlam, mas um passivo para qualquer um consumindo sua API de um navegador, de um shell script ou de um ecossistema de linguagem com suporte fraco a protobuf. Forçar gRPC em consumidores externos troca a conveniência deles pela sua pureza interna -- o grpc-gateway existe justamente para você não precisar fazer essa troca.</Warning>
+
+## Perguntas frequentes
+
+**Se gRPC é mais rápido e mais estrito, por que nem todo serviço interno simplesmente migra para ele?**
+Velocidade e rigor não são de graça -- um contrato gRPC precisa ser escrito em protobuf, compilado com `protoc` e regenerado sempre que um campo muda, o que é um atrito real comparado a um handler REST que você pode editar e reimplantar em um único passo. Equipes que adotam gRPC internamente trocam essa cerimônia inicial por um contrato verificado pelo compilador e streaming nativo, o que é uma boa troca para tráfego entre serviços, mas exagero para, digamos, uma pequena ferramenta administrativa interna com um único chamador.
+
+**Meu handler gRPC retorna um `error` Go simples em vez de um `status.Errorf` -- isso está de fato quebrado?**
+Não vai derrubar nada, mas descarta silenciosamente informação de que o cliente precisa. Um erro puro mapeia para o genérico `codes.Unknown` na transmissão, então um chamador tentando ramificar em `codes.NotFound` como ramificaria em um `404` HTTP não tem nada para verificar. Sempre que uma falha for algo a que um cliente de API deva reagir de forma diferente, envolva-a com `status.Errorf` e um código de verdade, como o exemplo `GetItem` faz para um SKU inexistente.
+
+**Preciso abandonar REST por completo se eu construir meus serviços internos com gRPC?**
+Não -- essa é exatamente a lacuna que o grpc-gateway foi feito para fechar. Ele lê anotações extras no mesmo arquivo `.proto` e gera um servidor HTTP de proxy reverso que traduz requisições REST/JSON recebidas em chamadas gRPC contra o seu serviço existente, de modo que um schema e uma implementação podem atender tanto um cliente gRPC interno quanto um cliente de navegador externo sem manter dois caminhos de código.
+
+**O que acontece de fato com um deadline de context quando o serviço A chama B, que chama C?**
+Como todo método gRPC gerado recebe um `context.Context` como primeiro argumento, um deadline definido uma vez na borda -- digamos, um timeout de 2 segundos em A -- viaja automaticamente pela chamada de B até C, encolhendo conforme o tempo passa em vez de reiniciar a cada salto. Esse é o comportamento que o DeepDive sobre propagação de deadline destaca, e é algo que você teria que conectar à mão com headers e timers em uma cadeia de clientes REST pura.
+
+**Vale a pena aprender JSON-RPC se este capítulo fala majoritariamente de REST e gRPC?**
+Majoritariamente pelo nome, e não pela prática, para novos serviços Go -- é um envelope JSON fino (`method`, `params`, `id`) para chamadas no estilo RPC sem nada da geração de código, do streaming ou da eficiência binária do gRPC. Vale reconhecê-lo porque ele ainda aparece em nichos específicos, como algumas APIs de nós de blockchain e ferramentas internas simples, mas para um backend novo a decisão real neste capítulo continua sendo REST versus gRPC.
+
+## Principais aprendizados
+
+- APIs no estilo RPC modelam uma chamada remota como invocar uma função nomeada com argumentos tipados; REST modela como manipular um recurso com um vocabulário fixo de verbos HTTP. Os dois são estilos legítimos de API, não uma escolha entre certo e errado.
+- gRPC é o padrão prático para RPC interno entre serviços: ele te dá um schema verificado pelo compilador, codificação binária e streaming nativo sobre HTTP/2.
+- REST continua sendo o padrão prático para qualquer coisa que um navegador ou um terceiro desconhecido precise chamar, porque ferramentas e suporte de clientes são universais.
+- grpc-gateway permite que um único serviço gRPC também exponha uma fachada REST/JSON, para você não ter que escolher uma única audiência.
+- JSON-RPC é uma alternativa leve que vale reconhecer pelo nome, mas lhe faltam a geração de código e o streaming que tornam o gRPC atraente para serviços Go modernos.

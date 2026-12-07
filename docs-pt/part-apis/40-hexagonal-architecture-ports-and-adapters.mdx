@@ -1,0 +1,362 @@
+---
+id: "[6.40.0]"
+title: "Arquitetura Hexagonal (Portas e Adaptadores) para APIs em Go"
+---
+
+# Arquitetura Hexagonal (Portas e Adaptadores) para APIs em Go
+
+O Capítulo 6.39 desenhou a Clean Architecture como anéis concêntricos e estabeleceu a regra que importa: as dependências apontam para dentro, e a lógica de domínio nunca importa um framework ou um driver. A Arquitetura Hexagonal de Alistair Cockburn — também chamada de Portas e Adaptadores — chega a quase o mesmo lugar a partir de uma imagem diferente, e vale a pena aprender as duas porque você vai encontrar os dois vocabulários por aí, muitas vezes descrevendo a mesma base de código.
+
+Cockburn cunhou o termo no início dos anos 2000 especificamente para reagir à suposição então comum de que a forma "natural" de uma aplicação web é a UI de um lado e o banco de dados do outro, com a lógica de negócio espremida no meio e silenciosamente acoplada a ambos. O hexágono é uma correção visual deliberada: nenhum lado da forma é mais central que qualquer outro, e a única posição privilegiada pertence ao que estiver dentro dele.
+
+---
+
+## Hexágono, não anéis
+
+Em vez de anéis, imagine um hexágono. Dentro dele fica o núcleo da aplicação — seu modelo de domínio e seus casos de uso, exatamente como os dois anéis internos da Clean Architecture. Cada lado do hexágono é uma **porta**: uma interface que o núcleo define, descrevendo algo de que ele precisa do mundo externo ou que oferece a ele. Fora do hexágono, **adaptadores** se conectam a essas portas — um adaptador por lado, traduzindo entre a linguagem do núcleo e alguma tecnologia específica.
+
+A forma de hexágono não é só decoração; ela codifica a única adição real do padrão em relação a como as pessoas costumam imaginar a Clean Architecture. Cockburn chama a atenção para uma simetria: todo adaptador está "fora", seja ele algo que *conduz* a aplicação (um handler HTTP chamando seu caso de uso porque uma requisição chegou) ou algo que a aplicação *conduz* (um repositório Postgres que a aplicação chama porque precisa persistir algo). Os anéis da Clean Architecture podem dar a impressão, à primeira vista, de que o HTTP fica em algum lugar diferente do banco de dados — anel externo contra anel externo, claro, mas um diagrama de círculos não coloca a distinção "driving vs. driven" (conduzir vs. ser conduzido) em primeiro plano como seis lados iguais de um hexágono fazem.
+
+<DeepDive title="Então qual eu digo que estou usando?">Na prática, equipes que dizem "Clean Architecture" e equipes que dizem "Arquitetura Hexagonal" costumam produzir layouts de pacotes Go quase idênticos: um pacote de domínio/núcleo sem imports de framework, casos de uso que dependem de interfaces e adaptadores que implementam essas interfaces do lado de fora. A resposta honesta é que a distinção importa mais para comunicação do que para código — use o termo que sua equipe já reconhece e reserve energia para a única coisa em que ambos insistem: o núcleo nunca pode importar um adaptador.</DeepDive>
+
+### Entrada vs. saída, na prática
+
+- Um **adaptador de entrada** (driving adapter, também "adaptador primário") inicia a ação: um handler HTTP, um comando de CLI, um job agendado — qualquer coisa que chama *para dentro* do núcleo da aplicação porque algo externo aconteceu.
+- Um **adaptador de saída** (driven adapter, também "adaptador secundário") é chamado *pelo* núcleo da aplicação para satisfazer uma necessidade que ele declarou como porta: um repositório Postgres, um remetente de e-mail, um cliente de gateway de pagamento.
+
+Ambos são adaptadores. Ambos vivem fora do hexágono. Ambos são substituíveis sem que o núcleo perceba, desde que satisfaçam a interface da porta.
+
+---
+
+## Portas para o núcleo de gerenciamento de pedidos
+
+Continuando o exemplo de gerenciamento de pedidos do Capítulo 6.39, esta seção junta os pacotes `domain` e `usecase` em um único pacote `core`, puramente para manter o vocabulário da metáfora do hexágono em primeiro plano — o projeto de conclusão do Capítulo 6.42 volta à separação `domain`/`usecase` do Capítulo 6.39, já que essa separação vale a pena manter quando um projeto cresce além de um único exemplo. O núcleo da aplicação define duas portas de que precisa — uma para persistência, outra para publicar o que aconteceu depois de uma mudança:
+
+```go
+// internal/core/ports.go
+package core
+
+import "context"
+
+type OrderRepository interface {
+	FindByID(ctx context.Context, id string) (*Order, error)
+	Save(ctx context.Context, o *Order) error
+}
+
+type DomainEvent interface {
+	EventName() string
+}
+
+type EventPublisher interface {
+	Publish(ctx context.Context, event DomainEvent) error
+}
+```
+
+`Order`, `NewOrder` e `ErrOrderNotPaid` (usados ao longo de todo o código deste capítulo) são os mesmos tipos de `domain/order.go` do Capítulo 6.39, aqui dobrados dentro do pacote `core` junto com o caso de uso — este capítulo reutiliza aquele arquivo em vez de redefini-lo. `DomainEvent` aqui é uma pequena prévia de um conceito que o Capítulo 6.41 desenvolve muito mais; o único requisito que ele impõe a um evento é que ele consiga se nomear.
+
+`OrderRepository` é uma porta de saída — o núcleo chama para fora através dela. `EventPublisher` também é de saída — publicar um evento `OrderShipped` (o tipo de evento que o Capítulo 6.23 cobre transformar em um webhook de saída) é algo que o núcleo pede, não algo que pede alguma coisa ao núcleo. O caso de uso que envia um pedido depende dos dois, inteiramente por meio de interfaces:
+
+```go
+// internal/core/ship_order.go
+package core
+
+import "context"
+
+type OrderShipped struct {
+	OrderID string
+}
+
+func (OrderShipped) EventName() string { return "OrderShipped" }
+
+type ShipOrder struct {
+	Orders    OrderRepository
+	Publisher EventPublisher
+}
+
+func (uc *ShipOrder) Execute(ctx context.Context, orderID string) error {
+	order, err := uc.Orders.FindByID(ctx, orderID)
+	if err != nil {
+		return err
+	}
+	if err := order.Ship(); err != nil {
+		return err
+	}
+	if err := uc.Orders.Save(ctx, order); err != nil {
+		return err
+	}
+	return uc.Publisher.Publish(ctx, OrderShipped{OrderID: order.ID})
+}
+```
+
+---
+
+## Um adaptador de entrada: o handler HTTP
+
+```go
+// internal/adapter/http/handler.go
+package http
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"ordermgmt/internal/core"
+)
+
+type OrderHandler struct {
+	ShipOrder *core.ShipOrder
+}
+
+func (h *OrderHandler) Ship(w http.ResponseWriter, r *http.Request) {
+	orderID := r.PathValue("id")
+
+	err := h.ShipOrder.Execute(r.Context(), orderID)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusOK)
+	case errors.Is(err, core.ErrOrderNotPaid):
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+	default:
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+```
+
+Este handler é um tradutor fino: ele extrai um ID da URL (padrões de roteamento como esse são cobertos no Capítulo 6.4), chama a porta e mapeia erros de domínio para códigos de status HTTP. Ele não contém nenhuma lógica de negócio — repare que ele não sabe o que "enviado" significa, só que `ErrOrderNotPaid` mapeia para `409 Conflict`.
+
+### Um segundo adaptador de entrada, de graça
+
+A simetria que a Arquitetura Hexagonal enfatiza aparece com clareza no momento em que um segundo adaptador de entrada surge. Suponha que uma ferramenta interna de operações precise de um comando de CLI avulso para enviar um pedido manualmente:
+
+```go
+// cmd/opstool/ship.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"ordermgmt/internal/core"
+)
+
+func shipCommand(uc *core.ShipOrder, orderID string) {
+	if err := uc.Execute(context.Background(), orderID); err != nil {
+		fmt.Fprintln(os.Stderr, "ship failed:", err)
+		os.Exit(1)
+	}
+	fmt.Println("order shipped")
+}
+```
+
+Nada em `core.ShipOrder` mudou para dar suporte a isso. O comando de CLI e o handler HTTP são ambos adaptadores de entrada chamando a mesma porta; um traduz um segmento de caminho da URL em um ID de pedido, o outro traduz uma entrada de `os.Args` na mesma string. Nenhum dos adaptadores consegue atalhar a verificação de `ErrOrderNotPaid` — ela não é deles para atalhar, já que vive uma camada mais para dentro, do outro lado da porta.
+
+## Um adaptador de saída: Postgres
+
+```go
+// internal/adapter/postgres/order_repository.go
+package postgres
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"ordermgmt/internal/core"
+)
+
+type OrderRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewOrderRepository(pool *pgxpool.Pool) *OrderRepository {
+	return &OrderRepository{pool: pool}
+}
+
+func (r *OrderRepository) FindByID(
+	ctx context.Context, id string,
+) (*core.Order, error) {
+	var o core.Order
+	row := r.pool.QueryRow(ctx,
+		`SELECT id, customer_id, status FROM orders WHERE id = $1`, id)
+	if err := row.Scan(&o.ID, &o.CustomerID, &o.Status); err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+func (r *OrderRepository) Save(ctx context.Context, o *core.Order) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE orders SET status = $2 WHERE id = $1`, o.ID, o.Status)
+	return err
+}
+```
+
+Isto satisfaz `core.OrderRepository` implicitamente, exatamente como no Capítulo 6.39. A Arquitetura Hexagonal não adiciona nada de novo mecanicamente aqui — ela só dá a este arquivo um nome ("um adaptador de saída para a porta de persistência") que destaca sua simetria com o handler HTTP acima ("um adaptador de entrada para o mesmo núcleo").
+
+---
+
+## O ganho: um adaptador em memória para testes
+
+A razão pela qual este padrão se paga no dia a dia é a testabilidade. Como `ShipOrder` depende apenas das interfaces `OrderRepository` e `EventPublisher`, um segundo adaptador de saída — um sem banco de dados nenhum — pode entrar no lugar durante os testes:
+
+```go
+// internal/adapter/memory/order_repository.go
+package memory
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"ordermgmt/internal/core"
+)
+
+type OrderRepository struct {
+	mu     sync.Mutex
+	orders map[string]*core.Order
+}
+
+func NewOrderRepository() *OrderRepository {
+	return &OrderRepository{orders: make(map[string]*core.Order)}
+}
+
+func (r *OrderRepository) Put(o *core.Order) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orders[o.ID] = o
+}
+
+func (r *OrderRepository) FindByID(
+	ctx context.Context, id string,
+) (*core.Order, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	o, ok := r.orders[id]
+	if !ok {
+		return nil, errors.New("order not found")
+	}
+	return o, nil
+}
+
+func (r *OrderRepository) Save(ctx context.Context, o *core.Order) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orders[o.ID] = o
+	return nil
+}
+```
+
+E um fake correspondente para a porta do publicador, mantido no próprio arquivo de teste, já que ele só precisa registrar o que viu:
+
+```go
+// internal/core/ship_order_test.go
+package core_test
+
+import (
+	"context"
+	"testing"
+
+	"ordermgmt/internal/adapter/memory"
+	"ordermgmt/internal/core"
+)
+
+type recordingPublisher struct {
+	events []string
+}
+
+func (p *recordingPublisher) Publish(
+	ctx context.Context, event core.DomainEvent,
+) error {
+	p.events = append(p.events, event.EventName())
+	return nil
+}
+
+func TestShipOrder_RejectsUnpaidOrder(t *testing.T) {
+	repo := memory.NewOrderRepository()
+	order := core.NewOrder("order-1", "cust-1")
+	repo.Put(order)
+
+	pub := &recordingPublisher{}
+	uc := &core.ShipOrder{Orders: repo, Publisher: pub}
+
+	err := uc.Execute(context.Background(), "order-1")
+
+	if err != core.ErrOrderNotPaid {
+		t.Fatalf("want ErrOrderNotPaid, got %v", err)
+	}
+	if len(pub.events) != 0 {
+		t.Fatalf("expected no events published, got %v", pub.events)
+	}
+}
+
+func TestShipOrder_PublishesEventOnSuccess(t *testing.T) {
+	repo := memory.NewOrderRepository()
+	order := core.NewOrder("order-1", "cust-1")
+	order.MarkPaid()
+	repo.Put(order)
+
+	pub := &recordingPublisher{}
+	uc := &core.ShipOrder{Orders: repo, Publisher: pub}
+
+	if err := uc.Execute(context.Background(), "order-1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pub.events) != 1 || pub.events[0] != "OrderShipped" {
+		t.Fatalf("expected OrderShipped event, got %v", pub.events)
+	}
+}
+```
+
+Esta suíte de testes roda em milissegundos, não precisa de conexão com banco de dados, nem contêiner Docker, nem rede — e está testando exatamente a mesma regra de negócio (`ErrOrderNotPaid`) que vai rodar em produção contra um Postgres de verdade. Esse é o ganho concreto de portas e adaptadores: a correção da lógica de negócio e a correção da infraestrutura se tornam duas preocupações separadas, testadas separadamente, em velocidades diferentes.
+
+<Warning title="Um adaptador em memória é um dublê de teste, não uma camada de cache">É tentador reutilizar o repositório em memória como cache na frente do Postgres assim que ele existir. Resista a isso por padrão — um cache precisa de decisões de invalidação, consistência e política de descarte que um fake de teste nunca foi projetado para lidar corretamente, e promover silenciosamente isso a infraestrutura de produção é como código só de teste acaba se tornando peça estrutural. Construa uma camada de cache de verdade deliberadamente se precisar de uma.</Warning>
+
+---
+
+## Clean Architecture e Hexagonal, lado a lado
+
+| Conceito | Clean Architecture | Arquitetura Hexagonal |
+|---|---|---|
+| Metáfora central | Anéis concêntricos | Um hexágono com adaptadores em cada lado |
+| Regra imposta | Dependências apontam para dentro | O núcleo define portas; adaptadores as implementam/chamam |
+| Vocabulário | Entidades, casos de uso, adaptadores, frameworks | Núcleo, portas, adaptadores de entrada, adaptadores de saída |
+| O que destaca | Distância em camadas do domínio | Simetria entre adaptadores "de entrada" e "de saída" |
+| Implementação em Go | Interfaces definidas nos pacotes internos | Interfaces (portas) definidas no pacote do núcleo |
+
+Nas duas, o mecanismo prático em Go é idêntico: defina a interface perto do código que precisa dela, implemente-a em um pacote separado que o dono da interface nunca importa. Os nomes diferem; a disciplina imposta pelo compilador, não.
+
+Adotar isso incrementalmente em uma base de código existente não exige uma reescrita. Comece pelo ponto de extensão de maior valor primeiro — geralmente o repositório, já que um banco de dados é a dependência mais lenta e mais difícil de configurar na maioria das suítes de teste. Extraia uma interface para o que seus handlers chamam diretamente hoje, escreva uma implementação em memória e deixe seus testes existentes começarem a usá-la. Só quando isso estiver compensando vale a pena ampliar mais a fronteira — uma separação de adaptadores de entrada para uma CLI, um segundo adaptador de saída para um provedor de e-mail ou pagamento — uma porta de cada vez, na ordem que elimina mais dor primeiro.
+
+<Axiom>Uma porta é só uma interface com um nome que te diz para que direção vai a chamada — nomeá-la bem é documentação, não arquitetura.</Axiom>
+
+---
+
+## Perguntas frequentes
+
+**Uma "porta" neste capítulo é uma coisa diferente de uma porta de rede (como a porta TCP 8080)?**
+Completamente diferente, e a colisão de nomes confunde as pessoas na primeira vez que a encontram. Uma porta aqui é só uma interface pertencente ao núcleo da aplicação — `OrderRepository` e `EventPublisher` são ambas portas — descrevendo uma capacidade que o núcleo precisa ou oferece. Não tem nada a ver com um endereço numérico em um socket; Cockburn simplesmente reutilizou uma palavra cotidiana do inglês ("um lugar onde as coisas se conectam") para uma ideia não relacionada.
+
+**Por que `EventPublisher` conta como uma porta de saída se é o núcleo que chama `Publish`?**
+Porque "driving" e "driven" descrevem quem inicia a chamada, não quem faz mais trabalho. O núcleo chama para fora através de `EventPublisher` para pedir que algo aconteça — publique este evento — exatamente a mesma direção de chamar `OrderRepository` para salvar uma linha. Um adaptador de entrada, por contraste, é aquilo que chama *para dentro* do núcleo sem ser convidado, como uma requisição HTTP chegando. Tanto `OrderRepository` quanto `EventPublisher` ficam do lado "driven" (de saída) porque o núcleo é sempre quem alcança o exterior através deles.
+
+**Por que dar ao comando de CLI em `cmd/opstool/ship.go` seu próprio adaptador em vez de simplesmente chamar `core.ShipOrder` diretamente do `main`?**
+Ele já está chamando diretamente — esse é o ponto ilustrado, não uma lacuna. A função de CLI e o handler HTTP são ambos adaptadores de entrada finos embrulhando a mesma porta, e nenhum dos dois precisou que `core.ShipOrder` mudasse nada para dar suporte a isso. Essa simetria — dois pontos de entrada completamente diferentes compartilhando um núcleo não modificado — é exatamente o que os seis lados iguais do hexágono tentam tornar visível e que uma pilha de anéis tende a esconder.
+
+**O `OrderRepository` em memória da seção de testes parece bom o suficiente para usar como cache — por que o capítulo alerta contra isso?**
+Porque um dublê de teste é otimizado para um único trabalho: ser simples e previsível dentro de uma execução de teste. Um cache de verdade precisa de regras de invalidação, garantias de consistência sob escritores concorrentes e uma política de descarte, nenhuma das quais o fake foi projetado para acertar. O alerta acima existe porque exatamente essa promoção — "ele já satisfaz a interface, por que não usar em produção" — é uma forma comum de código só de teste se tornar silenciosamente infraestrutura estrutural.
+
+**Preciso migrar uma base de código existente para portas e adaptadores de uma vez?**
+Não, e o capítulo argumenta contra isso — comece pela dependência que for mais lenta de configurar nos testes, que para a maioria dos serviços é o banco de dados. Extraia uma interface para o que seus handlers chamam diretamente hoje, escreva uma implementação em memória e deixe os testes existentes usarem antes de ampliar mais a fronteira. Uma porta de cada vez, na ordem que elimina mais dor primeiro, é toda a estratégia de migração.
+
+---
+
+## Principais conclusões
+
+- As portas da Arquitetura Hexagonal são as mesmas interfaces que a Clean Architecture chama de interfaces de repositório/gateway — o vocabulário difere, a regra em nível de compilador (o núcleo nunca importa um adaptador) é idêntica.
+- A distinção entrada/saída (driving/driven) é a única adição genuinamente útil do padrão: ela nomeia a diferença entre adaptadores que chamam para dentro do seu núcleo (handlers HTTP) e adaptadores que seu núcleo chama para fora (bancos de dados, publicadores).
+- O ganho concreto é a testabilidade: troque um adaptador de saída por um fake em memória e teste regras de negócio sem banco de dados, sem rede e com testes de milissegundos.
+- Não reaproveite um adaptador só de teste como infraestrutura de produção só porque ele por acaso satisfaz a mesma interface.
+- Escolha o vocabulário Clean ou Hexagonal com base no que sua equipe já conhece — o código que produzem converge de qualquer jeito.

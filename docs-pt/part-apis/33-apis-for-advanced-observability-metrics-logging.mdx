@@ -1,0 +1,220 @@
+---
+id: "[6.33.0]"
+title: "APIs para Observabilidade Avançada: Métricas e Logs"
+---
+
+# APIs para Observabilidade Avançada: Métricas e Logs
+
+Um capítulo anterior deste livro abordou o monitoramento básico de desempenho — o suficiente para perceber que algo está lento. Este capítulo trata de instrumentar uma API de verdade: logs estruturados que você realmente consegue consultar, métricas que respondem a perguntas operacionais específicas em vez de vagas, e endpoints de saúde em que seu orquestrador pode confiar para tomar decisões corretas. O próximo capítulo se apoia neste ao adicionar rastreamento distribuído entre fronteiras de serviços; este aqui é sobre primeiro deixar os fundamentos sólidos dentro de um único serviço — logs, métricas, verificações de saúde.
+
+## Logs estruturados com log/slog
+
+Logs não estruturados (`log.Printf("user %s logged in", userID)`) são ótimos de ler no terminal e dolorosos de consultar em escala — você acaba escrevendo expressões regulares contra texto livre em vez de filtrar por um campo. O Go 1.21 adicionou `log/slog` à biblioteca padrão justamente para resolver isso, produzindo por padrão entradas de log estruturadas e interpretáveis por máquina:
+
+```go
+package main
+
+import (
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+)
+
+var logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	Level: slog.LevelInfo,
+}))
+
+func loginHandler(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	// authenticate wraps parseToken, the token-parsing helper introduced
+	// in Chapter 6.10's auth middleware.
+	userID, err := authenticate(r)
+	if err != nil {
+		logger.Warn("login failed",
+			"remote_addr", r.RemoteAddr,
+			"error", err.Error(),
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	logger.Info("login succeeded",
+		"user_id", userID,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+```
+
+Cada chamada emite um objeto JSON com nomes de campos consistentes (`user_id`, `duration_ms`, `error`), o que significa que seu sistema de agregação de logs (Loki, Elasticsearch, CloudWatch Logs Insights) consegue filtrar por `user_id="42"` ou agregar `duration_ms` em um histograma, em vez de analisar frases em formato livre. Anexe um logger com escopo de requisição e campos comuns (um ID de requisição, a rota) uma vez por requisição, para que toda linha de log dentro daquela requisição os carregue automaticamente:
+
+```go
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+)
+
+type contextKey string
+
+const loggerContextKey contextKey = "logger"
+
+func generateRequestID() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func withRequestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := r.Header.Get("X-Request-ID")
+		if requestID == "" {
+			requestID = generateRequestID()
+		}
+		reqLogger := logger.With("request_id", requestID, "path", r.URL.Path)
+		ctx := context.WithValue(r.Context(), loggerContextKey, reqLogger)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+`logger.With` retorna um novo logger que carrega esses campos em cada chamada subsequente, sem você precisar passar `requestID` explicitamente para toda função que quer registrar algo.
+
+## Métricas com Prometheus client_golang
+
+Logs respondem "o que aconteceu nesta requisição". Métricas respondem "como o sistema está se comportando como um todo, agora mesmo". `github.com/prometheus/client_golang` é a biblioteca Go padrão para expor métricas no formato que o Prometheus coleta:
+
+```go
+import (
+	"fmt"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var (
+	requestDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "http_request_duration_seconds",
+			Help:    "HTTP request duration in seconds",
+			Buckets: prometheus.DefBuckets,
+		},
+		[]string{"method", "path", "status"},
+	)
+	requestsInFlight = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "http_requests_in_flight",
+		Help: "Number of HTTP requests currently being processed",
+	})
+)
+
+func init() {
+	prometheus.MustRegister(requestDuration, requestsInFlight)
+}
+
+// statusRecorder wraps http.ResponseWriter to capture the status code a
+// handler wrote, since the standard interface has no way to read it back.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+
+// metricsMiddleware takes the route pattern as registered on the mux (for
+// example "/users/{id}"), not the resolved request path, so that a path
+// containing a real ID never becomes a label value — see the Warning below.
+func metricsMiddleware(pattern string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestsInFlight.Inc()
+		defer requestsInFlight.Dec()
+
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		requestDuration.WithLabelValues(
+			r.Method, pattern, fmt.Sprint(rec.status),
+		).Observe(time.Since(start).Seconds())
+	})
+}
+```
+
+`requestDuration` é um histograma, não um contador ou gauge simples, porque latência é exatamente o tipo de valor em que a distribuição importa mais do que um número único — o Prometheus consegue calcular p50/p95/p99 a partir dos dados do histograma com buckets, o que uma média simples esconderia por completo (a mesma lição do capítulo de testes de carga, aplicada ao tráfego de produção em vez de uma execução de teste). Expor as métricas coletadas é um único handler:
+
+```go
+mux.Handle("/metrics", promhttp.Handler())
+mux.Handle("/users/{id}", metricsMiddleware("/users/{id}", userHandler))
+```
+
+<Warning title="A cardinalidade de labels pode derrubar silenciosamente seu backend de métricas">Usar `r.URL.Path` como label só é aceitável se suas rotas forem um conjunto pequeno e fixo. Se um caminho bruto contendo um ID de usuário ou UUID acabar virando valor de label (`/users/8f3a2b91-...`), o Prometheus cria uma nova série temporal para cada valor único que vê — com IDs distintos suficientes, isso pode produzir milhões de séries e sobrecarregar o backend de métricas. É por isso que o `metricsMiddleware` acima recebe o padrão de rota registrado como parâmetro explícito em vez de ler `r.URL.Path`: sempre normalize para o padrão de rota (`/users/{id}`), nunca o caminho resolvido bruto, antes de usá-lo como label.</Warning>
+
+## Endpoints de saúde e prontidão
+
+Orquestradores de contêiner como o Kubernetes precisam de duas perguntas diferentes respondidas, e confundi-las causa quedas reais: **liveness** ("este processo está travado e precisa ser morto e reiniciado") e **readiness** ("este processo consegue servir tráfego agora, mesmo que esteja saudável"). Um serviço pode estar vivo mas não pronto — por exemplo, ainda aquecendo o cache ou esperando uma conexão de banco de dados na inicialização.
+
+```go
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"time"
+)
+
+func livenessHandler(w http.ResponseWriter, r *http.Request) {
+	// if this handler runs at all, the process is alive
+	w.WriteHeader(http.StatusOK)
+}
+
+func readinessHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+
+		if err := db.PingContext(ctx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+```
+
+Uma verificação de liveness deve ser praticamente gratuita — apenas confirmar que o processo consegue responder algo — porque o Kubernetes reiniciará o contêiner se ela falhar, e uma verificação de liveness lenta ou dependente de outros serviços causa reinícios desnecessários sob carga. Uma verificação de readiness deve verificar as dependências que esta instância realmente precisa para servir tráfego (uma conexão de banco de dados, um serviço downstream), porque falhar no readiness apenas remove a instância da rotação do load balancer — uma resposta muito mais barata e segura a um problema temporário de dependência do que reiniciar o processo inteiro.
+
+<DeepDive title="Readiness falhar é normal; liveness falhar deve ser raro">Se sua verificação de readiness falha durante um failover de banco de dados, isso é o sistema funcionando corretamente — o tráfego vai para as instâncias que conseguem de fato servi-lo e volta quando o banco se recupera. Se sua verificação de liveness falha, algo está errado o suficiente para que matar e reiniciar o processo seja a decisão certa. Misturar as duas — colocar uma verificação de banco de dados no liveness — transforma uma falha transitória de dependência em uma tempestade de reinícios desnecessários em todas as instâncias ao mesmo tempo.</DeepDive>
+
+## Alertando sobre sintomas, não sobre causas
+
+Quando as métricas existem, a tentação é alertar sobre tudo o que é mensurável — CPU acima de 80 por cento, cada erro registrado, cada consulta lenta. Isso produz fadiga de alertas rapidamente, e engenheiros de plantão fatigados começam a ignorar alertas, inclusive os que importam. Alerte primeiro sobre sintomas visíveis ao usuário (taxa de erro elevada, latência p99 elevada, verificações de readiness falhando) e trate métricas de nível de recurso (CPU, memória, profundidade de fila) como informação de diagnóstico que você consulta depois que um alerta baseado em sintoma já disparou, não como fonte de alertas por si mesmas:
+
+```go
+// Alert rule (expressed conceptually, evaluated by your metrics backend):
+// ALERT if rate(http_requests_total{status=~"5.."}[5m])
+//        / rate(http_requests_total[5m]) > 0.02 for 5m
+```
+
+Uma regra como essa dispara quando a taxa de erro real que um usuário experimenta cruza um limiar significativo por um período sustentado, e não em um único pico ruidoso — a combinação de um limiar baseado em taxa e uma duração `for` é o que evita acionar alguém por causa de um soluço de dois segundos que se resolveu sozinho.
+
+<Axiom>Instrumentação não é algo que você adiciona depois que um serviço quebra — é o que te avisa que ele está prestes a quebrar, a tempo de fazer algo a respeito.</Axiom>
+
+## Perguntas Frequentes
+
+**Por que se dar ao trabalho de usar `log/slog` com saída JSON se `log.Printf` é tão mais fácil de ler no terminal?**
+Porque legibilidade no terminal e capacidade de consulta em escala são objetivos diferentes, e no momento em que você tem mais do que um punhado de instâncias, precisa filtrar e agregar logs em vez de olhá-los a olho nu. `slog.NewJSONHandler` dá a cada linha de log nomes de campos consistentes como `user_id` e `duration_ms`, para que seu sistema de agregação consiga filtrar por `user_id="42"` ou montar um histograma a partir de `duration_ms` em vez de você escrever expressões regulares contra texto livre.
+
+**Por que `requestDuration` é um histograma em vez de um gauge simples que acompanha a latência média?**
+Porque uma média esconde exatamente a informação que importa para latência — algumas requisições muito lentas podem sumir dentro de uma média dominada por muitas rápidas, enquanto o Prometheus consegue calcular p50/p95/p99 diretamente dos dados do histograma com buckets. O capítulo chama isso de a mesma lição do capítulo de testes de carga, só que aplicada ao tráfego de produção em vez de uma execução de teste.
+
+**O que exatamente dá errado se eu usar o caminho bruto da requisição como label do Prometheus?**
+Explosão de cardinalidade — se `r.URL.Path` inclui algo como um ID de usuário ou UUID (`/users/8f3a2b91-...`), o Prometheus cria uma série temporal novinha para cada valor distinto que vê, e com IDs distintos suficientes isso pode produzir milhões de séries e sobrecarregar o backend de métricas, como o aviso acima descreve. A correção é sempre normalizar para o padrão de rota, `/users/{id}`, nunca o caminho resolvido.
+
+**Por que uma verificação de readiness falhando não reinicia o pod como uma verificação de liveness falhando faz?**
+Porque as duas perguntas significam coisas diferentes para o Kubernetes: liveness pergunta se o processo está travado e precisa ser morto e reiniciado, enquanto readiness pergunta se ele consegue servir tráfego agora, mesmo estando saudável em outros aspectos. Um failover de banco de dados fazendo o `readinessHandler` falhar é o sistema funcionando como deveria — o tráfego desvia até a dependência se recuperar — enquanto colocar essa mesma verificação de banco no liveness dispararia reinícios desnecessários em todas as instâncias ao mesmo tempo, exatamente a confusão contra a qual o DeepDive alerta.
+
+**Se eu tenho métricas de CPU, memória e profundidade de fila, por que não alertar diretamente sobre elas?**
+Porque alertar sobre toda métrica de recurso mensurável produz fadiga de alertas rapidamente, e engenheiros de plantão fatigados começam a ignorar alertas, inclusive os que importam. A orientação do capítulo é alertar primeiro sobre sintomas que os usuários de fato sentem — taxa de erro elevada, latência p99 elevada, verificações de readiness falhando — e tratar métricas de nível de recurso como informação de diagnóstico que você consulta depois que um alerta baseado em sintoma já disparou, não como fontes de alerta por si mesmas.

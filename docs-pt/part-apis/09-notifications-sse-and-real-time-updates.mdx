@@ -1,0 +1,202 @@
+---
+id: "[6.9.0]"
+title: "Notificações, SSE e atualizações em tempo real"
+---
+
+# Notificações, SSE e atualizações em tempo real
+
+Nem toda funcionalidade em tempo real precisa de uma conexão WebSocket full duplex. Feeds de notificação, placares ao vivo, barras de progresso e atualizações de status são todos unidirecionais: o servidor faz push, o cliente só escuta. Server-Sent Events (SSE) resolvem exatamente esse caso usando HTTP simples — sem handshake de upgrade, sem protocolo extra, e funciona através dos mesmos proxies, balanceadores de carga e firewalls que já lidam com tráfego HTTP normal.
+
+---
+
+## O que SSE realmente é
+
+Um endpoint SSE é uma resposta HTTP normal com `Content-Type: text/event-stream` que nunca termina — o servidor mantém a conexão aberta e escreve novas linhas `data:` conforme os eventos ocorrem. A API `EventSource` embutida no navegador (ou qualquer cliente HTTP capaz de consumir uma resposta em streaming) lê essas linhas conforme elas chegam.
+
+Um evento SSE cru na rede se parece com isto:
+
+```
+data: {"type":"order.shipped","orderId":42}
+
+```
+
+Cada evento é terminado por uma linha em branco. Campos opcionais estendem isso: `event: <name>` nomeia o tipo do evento, `id: <id>` permite que o cliente retome de onde parou após uma reconexão, e `retry: <ms>` diz ao cliente quanto tempo esperar antes de reconectar.
+
+---
+
+## Um handler SSE em net/http
+
+O requisito principal no lado do servidor é um `http.Flusher` — sem fazer flush explicitamente, o transporte subjacente pode segurar a resposta no buffer e o cliente nunca veria os eventos chegarem de forma incremental:
+
+```go
+func notificationsHandler(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w,
+			"streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	notify := subscribe() // returns a <-chan Notification, unique per client
+	defer unsubscribe(notify)
+
+	for {
+		select {
+		case <-r.Context().Done():
+			// client disconnected
+			return
+		case n := <-notify:
+			payload, _ := json.Marshal(n)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", n.Type, payload)
+			flusher.Flush()
+		}
+	}
+}
+```
+
+Dois detalhes importam aqui: `r.Context().Done()` dispara no momento em que o cliente desconecta, então a goroutine do handler sai em vez de vazar para sempre; e toda escrita é seguida de `flusher.Flush()`, forçando os bytes a saírem imediatamente para a rede.
+
+<DeepDive title="Por que r.Context() importa para handlers de streaming">Para um handler normal e de vida curta, o cancelamento do contexto da requisição raramente surge — o handler termina antes de alguém cancelá-lo. Handlers de streaming são diferentes: eles podem rodar por minutos, e o cliente fechando a aba é o único sinal que você recebe de que a goroutine deveria parar. Sempre use select em `r.Context().Done()` em qualquer handler que mantenha a conexão aberta indefinidamente.</DeepDive>
+
+---
+
+## Um broker de notificações mínimo
+
+Para distribuir eventos a vários clientes conectados, um broker simples mantém um conjunto de channels, um por assinante:
+
+```go
+type Notification struct {
+	Type string `json:"type"`
+	Data any    `json:"data"`
+}
+
+type Broker struct {
+	mu   sync.Mutex
+	subs map[chan Notification]bool
+}
+
+func NewBroker() *Broker {
+	return &Broker{subs: make(map[chan Notification]bool)}
+}
+
+func (b *Broker) Subscribe() chan Notification {
+	ch := make(chan Notification, 8)
+	b.mu.Lock()
+	b.subs[ch] = true
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *Broker) Unsubscribe(ch chan Notification) {
+	b.mu.Lock()
+	delete(b.subs, ch)
+	b.mu.Unlock()
+	close(ch)
+}
+
+func (b *Broker) Publish(n Notification) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ch := range b.subs {
+		select {
+		case ch <- n:
+		default:
+			// subscriber too slow; drop the event rather than
+			// block Publish
+		}
+	}
+}
+```
+
+O channel com buffer mais o caso `default` em `Publish` é um trade-off deliberado: um cliente lento ou travado perde eventos em vez de bloquear a entrega para todos os outros assinantes. Para a maioria dos casos de uso de notificação (um evento que ainda é verdadeiro um momento depois, como "3 mensagens não lidas"), essa é a escolha certa em vez de bloquear ou usar buffer ilimitado.
+
+---
+
+## Reconexão do lado do cliente
+
+O `EventSource` no navegador se reconecta automaticamente se a conexão cair, usando o valor de `retry:` (ou um padrão do navegador) como atraso, e retoma com um header `Last-Event-ID` se o servidor tiver enviado campos `id:`. No servidor, honre esse header para reenviar quaisquer eventos que o cliente tenha perdido:
+
+```go
+lastID := r.Header.Get("Last-Event-ID")
+```
+
+Usar isso para preencher retroativamente a partir de um log de eventos durável (em vez de apenas o broker ao vivo) transforma o SSE de "melhor esforço" em um canal de entrega confiável.
+
+---
+
+## Exemplo do mundo real: atualizações de status de pedido
+
+**Requisição:**
+
+```http
+GET /orders/42/events HTTP/1.1
+Accept: text/event-stream
+```
+
+**Resposta (em streaming por uma única conexão aberta):**
+
+```
+event: order.confirmed
+data: {"orderId":42,"status":"confirmed"}
+
+event: order.shipped
+data: {"orderId":42,"status":"shipped","carrier":"UPS"}
+
+event: order.delivered
+data: {"orderId":42,"status":"delivered"}
+
+```
+
+Cada evento chega no momento em que a mudança de status correspondente acontece no servidor — sem necessidade de polling.
+
+---
+
+## Escalando SSE entre múltiplas instâncias
+
+O `Broker` em memória acima só conhece os clientes conectados àquele único processo. Quando uma API roda em múltiplas instâncias atrás de um balanceador de carga, um evento publicado na instância A precisa alcançar um cliente conectado à instância B. A correção usual é encaminhar as publicações através de uma camada de pub/sub compartilhada — os comandos `PUBLISH`/`SUBSCRIBE` do Redis são uma escolha comum e simples — para que cada instância se inscreva no mesmo channel e retransmita para seus próprios clientes conectados localmente:
+
+```go
+sub := redisClient.Subscribe(ctx, "notifications")
+for msg := range sub.Channel() {
+	var n Notification
+	json.Unmarshal([]byte(msg.Payload), &n)
+	broker.Publish(n) // fan out to this instance's local subscribers only
+}
+```
+
+Qualquer parte do sistema que queira notificar um cliente publica no Redis em vez de chamar o broker diretamente; a goroutine assinante de cada instância pega o evento e entrega para quaisquer das suas próprias conexões interessadas.
+
+---
+
+## SSE vs WebSockets vs polling
+
+- **Polling** (o cliente chama repetidamente `GET /notifications`) é a opção mais simples e serve para atualizações de baixa frequência, mas desperdiça requisições e adiciona latência igual ao intervalo de polling.
+- **SSE** é unidirecional (apenas do servidor para o cliente), funciona sobre HTTP/1.1 e HTTP/2 simples, reconecta automaticamente e não exige tratamento especial de upgrade no servidor — o padrão certo sempre que o cliente só precisa receber.
+- **WebSockets** são bidirecionais e de menor latência para tráfego bidirecional de alta frequência, ao custo de um protocolo e ciclo de vida de conexão mais complexos, como coberto no capítulo anterior.
+
+<Axiom>Escolha o transporte mais simples que satisfaça a direção do seu fluxo de dados — SSE para pushes unidirecionais, WebSockets só quando o cliente realmente precisa responder pela mesma conexão.</Axiom>
+
+---
+
+## Perguntas frequentes
+
+**Por que meu endpoint SSE simplesmente trava e nunca entrega nada, mesmo que `Publish` esteja claramente sendo chamado?**
+Nove em cada dez vezes é um flush faltando em algum lugar da cadeia — ou o handler esqueceu `flusher.Flush()` depois de cada escrita, ou um proxy reverso na frente dele (o Nginx é o clássico culpado) está segurando o corpo da resposta no buffer até preencher um tamanho de chunk. Defina `Content-Type: text/event-stream`, faça flush após cada evento e garanta que qualquer proxy no caminho tenha o buffer desativado para essa rota.
+
+**Posso simplesmente usar `http.ResponseWriter` sem verificar se há um `http.Flusher`?**
+Você pode escrever nele, mas nada chegará ao cliente até que o servidor HTTP do Go decida que o buffer está suficientemente cheio para enviar, o que, para um stream de notificações de baixo tráfego, pode nunca acontecer. A asserção de tipo `flusher, ok := w.(http.Flusher)` não custa nada e protege contra uma resposta genuinamente quebrada, então não há motivo para pulá-la.
+
+**O que acontece com o channel de um assinante se a conexão do cliente cair no meio da escrita?**
+O `select` em `r.Context().Done()` captura isso dentro de uma iteração do loop, o handler retorna, e a chamada adiada `unsubscribe(notify)` remove e fecha aquele channel. Sem essa checagem de contexto, a goroutine ficaria bloqueada em `<-notify` para sempre, uma goroutine vazada por cliente desconectado.
+
+**Por que `Publish` descarta eventos em vez de bloquear quando um assinante está lento?**
+Porque bloquear um assinante lento pararia a entrega para todos os outros assinantes que compartilham aquela mesma chamada a `Publish`. O channel com buffer e um caso `default` troca entrega perfeita por justiça — um design correto para notificações de "estado atual", como uma contagem de não lidas, mas errado se você precisa de entrega garantida; nesse caso, combine SSE com um log de eventos durável e o mecanismo de replay por `Last-Event-ID`.
+
+**Preciso especificamente do Redis para escalar SSE entre múltiplas instâncias?**
+Não — `PUBLISH`/`SUBSCRIBE` do Redis é apenas a opção mais simples e amplamente disponível. Qualquer transporte pub/sub ao qual cada instância consiga se inscrever funciona do mesmo jeito: NATS, um tópico do Kafka ou o serviço de pub/sub de um provedor de nuvem cumprem o mesmo papel de levar um evento publicado na instância A ao broker rodando na instância B.
+
+Com a entrega em tempo real coberta nas duas direções, o próximo capítulo trata da proteção desses endpoints: autenticação, tokens e boas práticas de segurança de API.

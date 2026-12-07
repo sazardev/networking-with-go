@@ -1,0 +1,278 @@
+---
+id: "[6.37.0]"
+title: "Trabalhando com SQLite em Go"
+---
+
+# Trabalhando com SQLite em Go
+
+O capítulo anterior tratou o PostgreSQL como a escolha padrão para o
+armazenamento de uma API em Go. É um bom padrão, mas não é o único
+razoável. SQLite -- um mecanismo completo de banco de dados relacional
+compilado em uma única biblioteca, sem processo de servidor separado --
+se encaixa melhor em uma classe real e comum de serviços Go do que um
+banco cliente-servidor jamais conseguiria. Este capítulo cobre quando
+isso é verdade, os compromissos práticos entre os dois principais
+drivers de SQLite do Go, e um exemplo completo e correto que funciona.
+
+## Quando o SQLite É a Escolha Certa
+
+O SQLite armazena um banco de dados inteiro como um único arquivo em
+disco, e o "servidor de banco de dados" é apenas o seu próprio processo
+linkando com a biblioteca SQLite. Essa forma é uma força em várias
+situações que um autor de API encontra o tempo todo:
+
+- **Implantação embarcada em binário único.** Se você quer distribuir um
+  único binário e um arquivo de dados, sem um processo de banco de dados
+  separado para instalar, configurar e manter rodando, o SQLite elimina
+  toda uma categoria de trabalho operacional.
+- **Ferramentas de CLI.** Uma ferramenta de linha de comando que precisa
+  de estado local e estruturado (um cache, um log de histórico, uma
+  fila) raramente justifica rodar um Postgres ao lado dela.
+- **Testes.** Um banco SQLite em memória te dá um motor SQL de verdade
+  na sua suíte de testes sem nenhum do custo de configuração de um
+  contêiner Postgres -- mais sobre isso abaixo.
+- **Serviços de baixo tráfego e implantações de borda.** Um serviço
+  rodando em uma única VM pequena, em um Raspberry Pi, ou na borda perto
+  dos usuários muitas vezes não tem carga real de múltiplos escritores
+  que justifique um banco cliente-servidor.
+
+## Quando o SQLite É a Escolha Errada
+
+A restrição central do SQLite é que apenas **um escritor** pode deter o
+lock do banco de dados por vez, em todo o arquivo, independentemente de
+quantas conexões ou processos separados estejam tentando escrever ao
+mesmo tempo. O Postgres resolve escritas concorrentes com locking em
+nível de linha e MVCC em muitos processos de backend; o SQLite resolve
+serializando todas as escritas em uma única fila. Leituras geralmente
+podem prosseguir concorrentemente com um escritor (especialmente no modo
+WAL, coberto abaixo), mas dois escritores nunca rodam de fato ao mesmo
+tempo -- o segundo bloqueia, ou falha com `SQLITE_BUSY`, até que o
+primeiro libere o lock.
+
+Esse modelo de escritor único é bom para um serviço com volume leve de
+escrita vindo de um processo. Ele se torna a escolha errada no momento
+em que você precisa de múltiplos processos independentes escrevendo
+pesada e concorrentemente -- uma frota de réplicas de API escrevendo
+todas no mesmo arquivo SQLite vai passar o tempo disputando o lock de
+escrita em vez de fazer trabalho útil, algo que um banco
+cliente-servidor de verdade é construído para evitar.
+
+<Axiom>O SQLite escala maravilhosamente bem para baixo e mal para fora -- saiba em que direção o seu serviço vai se mover antes de escolhê-lo.</Axiom>
+
+## Dois Drivers, Um Compromisso Real
+
+O Go tem dois drivers SQLite mainstream, e a escolha entre eles é um
+compromisso de engenharia real, não uma questão de gosto:
+
+- **`github.com/mattn/go-sqlite3`** envolve a biblioteca C real do
+  SQLite via cgo. É maduro e testado em batalha, mas cgo significa que
+  toda build precisa de um compilador C para a plataforma alvo. A
+  compilação cruzada (construir um binário Linux a partir de um Mac, por
+  exemplo) exige uma toolchain C cruzada completa, e `CGO_ENABLED=1`
+  desabilita alguns dos hábitos simples de build de binário estático com
+  que os desenvolvedores Go contam em outros pontos deste livro.
+- **`modernc.org/sqlite`** é o código-fonte C do SQLite traduzido
+  mecanicamente para Go puro. Ele não tem dependência nenhuma de cgo,
+  então `GOOS=linux GOARCH=arm64 go build` simplesmente funciona, como
+  em qualquer outro programa Go puro, sem toolchain cruzada necessária.
+  O compromisso é desempenho: o código traduzido é geralmente um pouco
+  mais lento que o C original, ajustado à mão, embora para o tráfego
+  baixo a moderado em que o SQLite faz sentido desde o início, essa
+  diferença raramente importe na prática.
+
+Para a maioria dos novos serviços Go, especialmente qualquer coisa que
+você planeje compilar cruzado ou entregar como contêiner construído com
+`CGO_ENABLED=0`, `modernc.org/sqlite` é o ponto de partida mais fácil e
+seguro. Recorra a `mattn/go-sqlite3` só se você já tiver medido uma
+diferença real de desempenho que importe para a sua carga de trabalho.
+
+## Um Exemplo Completo Que Funciona
+
+Instale o driver Go puro:
+
+```sh
+go get modernc.org/sqlite
+```
+
+O driver se registra com o nome `"sqlite"`. Todo o resto é
+`database/sql` simples:
+
+```go
+package main
+
+import (
+	"database/sql"
+	"log"
+
+	_ "modernc.org/sqlite"
+)
+
+func main() {
+	db, err := sql.Open("sqlite", "app.db")
+	if err != nil {
+		log.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec("PRAGMA journal_mode=WAL;"); err != nil {
+		log.Fatalf("enable wal: %v", err)
+	}
+	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
+		log.Fatalf("busy timeout: %v", err)
+	}
+
+	schema := `
+	CREATE TABLE IF NOT EXISTS notes (
+		id    INTEGER PRIMARY KEY AUTOINCREMENT,
+		title TEXT NOT NULL,
+		body  TEXT NOT NULL
+	);`
+	if _, err := db.Exec(schema); err != nil {
+		log.Fatalf("create table: %v", err)
+	}
+
+	res, err := db.Exec(
+		"INSERT INTO notes (title, body) VALUES (?, ?)",
+		"Groceries", "Milk, eggs, bread",
+	)
+	if err != nil {
+		log.Fatalf("insert: %v", err)
+	}
+
+	id, err := res.LastInsertId()
+	if err != nil {
+		log.Fatalf("last insert id: %v", err)
+	}
+
+	var title, body string
+	row := db.QueryRow("SELECT title, body FROM notes WHERE id = ?", id)
+	if err := row.Scan(&title, &body); err != nil {
+		log.Fatalf("scan: %v", err)
+	}
+	log.Printf("note %d: %s - %s", id, title, body)
+}
+```
+
+Isto é código `database/sql` comum, com as mesmas formas usadas contra o
+Postgres no capítulo anterior: `db.Exec` para comandos que não retornam
+linhas, `db.QueryRow` para uma única linha, `Scan` para puxar colunas
+para variáveis Go, e `?` como a sintaxe de placeholder do SQLite (em vez
+de `$1`, `$2`, ... do Postgres). Trocar o banco de dados por baixo
+raramente significa reescrever a sua lógica de consulta -- significa
+mudar o import do driver e, ocasionalmente, o estilo do placeholder.
+
+## Habilitando o Modo WAL
+
+Por padrão, o SQLite usa um modo de journal de rollback em que
+escritores e leitores se bloqueiam brevemente. O modo **Write-Ahead
+Logging** (WAL) muda isso: as escritas vão primeiro para um arquivo de
+log separado, e os leitores continuam lendo o último estado commitado do
+banco principal sem esperar que uma escrita em andamento termine. O
+efeito prático é que um serviço Go com um escritor e vários leitores
+concorrentes -- uma forma de API muito comum -- para de ver leitores
+travados atrás de escritas.
+
+Ativá-lo é um comando, executado uma vez:
+
+```go
+db.Exec("PRAGMA journal_mode=WAL;")
+```
+
+Diferente da maioria dos pragmas do SQLite, o `journal_mode` é
+armazenado no próprio arquivo do banco de dados e persiste entre
+reinícios e reconexões, então você não precisa configurá-lo em cada
+nova conexão como faria, digamos, com `PRAGMA foreign_keys=ON`.
+Configurar `busy_timeout` junto também vale a pena: ele diz ao SQLite
+para tentar de novo silenciosamente pelo número de milissegundos
+informado quando encontra um lock, em vez de retornar imediatamente
+`SQLITE_BUSY` ao código da sua aplicação, o que transforma um momento
+normal e breve de contenção em um erro real e tratado só se ele de fato
+persistir.
+
+<Warning title="Um busy_timeout em branco faz a contenção parecer um bug">Sem `PRAGMA busy_timeout`, qualquer escrita que se sobreponha a outra escrita em andamento falha imediatamente com `SQLITE_BUSY`, e esse erro aparece no seu código Go como uma falha dura que o seu handler tem de tratar em cada requisição. Configurar um busy timeout de alguns segundos transforma uma contenção de lock breve e comum em uma espera curta invisível em vez de um erro para o usuário -- faça isso em toda conexão que você abrir, não só na primeira que você por acaso testar.</Warning>
+
+## Dimensionando o Pool de Conexões
+
+O capítulo anterior dedicou esforço real a dimensionar um pool Postgres
+contra o `max_connections` do servidor. O SQLite inverte o problema:
+como só um escritor pode deter o lock por vez, abrir dezenas de conexões
+para o mesmo arquivo não te compra escritas concorrentes como compraria
+contra o Postgres -- compra, na maior parte, conexões que ficam na fila
+atrás umas das outras. Uma configuração comum e deliberadamente
+conservadora para um serviço Go escrevendo no SQLite é:
+
+```go
+db.SetMaxOpenConns(1)
+```
+
+Forçar uma única conexão evita `SQLITE_BUSY` por completo para escritas
+emitidas por aquele processo, ao custo de serializar toda consulta,
+leituras incluídas, por aquela única conexão. Se a sua carga de trabalho
+é pesada em leitura e você já habilitou o modo WAL, um pool pequeno (um
+punhado de conexões) com um `busy_timeout` saudável geralmente é um
+equilíbrio melhor: leitores podem rodar concorrentemente, e a colisão
+ocasional de escritor contra escritor espera o timeout em vez de falhar
+de imediato. Escolha o que escolher, dimensione deliberadamente --
+copiar um pool do tamanho de um Postgres, de vinte ou cinquenta
+conexões, para um arquivo SQLite é uma boa forma de fabricar contenção
+de lock que de outra forma não existiria.
+
+## Backups São Só Cópias de Arquivo -- Quase
+
+Como um banco de dados SQLite é um único arquivo, fazer backup dele soa
+tão simples quanto `cp app.db backup.db`. Isso só é verdade quando nada
+está escrevendo no arquivo no momento em que você copia; no modo WAL,
+uma cópia simples de arquivo pode perder mudanças que ainda estão no
+arquivo `-wal` ao lado do banco principal, produzindo um backup que
+parece bom mas está sutilmente desatualizado. Existem duas opções mais
+seguras: o próprio comando `VACUUM INTO 'backup.db'` do SQLite, que
+produz uma cópia consistente e compactada a partir do Go com uma única
+chamada `db.Exec`, ou uma ferramenta de replicação contínua feita para
+isso, como `benbjohnson/litestream`, que transmite cada mudança do WAL
+para armazenamento de objetos (S3 ou compatível) em quase tempo real e
+consegue restaurar um banco para qualquer ponto recente. Para qualquer
+coisa além de um projeto pessoal, prefira uma dessas opções a uma cópia
+crua de arquivo.
+
+## Testando com um Banco de Dados em Memória
+
+<DeepDive title="SQLite em memória para testes rápidos de repositório">O capítulo 6.13 cobriu testes e mocking de APIs, incluindo o compromisso entre mockar uma camada de dados e exercitar uma de verdade. O nome de arquivo especial `:memory:` do SQLite te dá uma terceira opção que muitas vezes é melhor que qualquer uma das duas: `sql.Open("sqlite", ":memory:")` cria um banco novo e vazio que vive apenas enquanto durar a conexão, com custo zero de configuração e nenhum contêiner Docker para iniciar. O seu código de repositório roda contra um motor SQL de verdade -- restrições de verdade, transações de verdade, sintaxe de consulta de verdade -- em vez de um mock escrito à mão que pode silenciosamente se afastar do que o banco de produção realmente impõe. Há uma aresta afiada: o `database/sql` faz pool de múltiplas conexões, e por padrão cada nova conexão com `:memory:` ganha seu próprio banco separado e vazio, então um teste com pool que abre mais de uma conexão pode parecer "perder" linhas que acabou de inserir. A correção é ou `db.SetMaxOpenConns(1)` nos testes, para que toda consulta compartilhe uma conexão, ou um DSN de cache compartilhado como `"file::memory:?cache=shared"`, que deixa múltiplas conexões verem o mesmo banco em memória. De qualquer forma, o SQLite em memória transforma testes de repositório de testes de integração lentos e dependentes de contêiner em testes que rodam em milissegundos como parte de `go test ./...`.</DeepDive>
+
+## Perguntas Frequentes
+
+**Minha API de repente começa a lançar `SQLITE_BUSY` sob carga concorrente leve -- o SQLite está quebrado?**
+Não, isso é o SQLite se comportando exatamente como projetado: só um escritor pode deter o lock do banco por vez, então uma segunda escrita que chega enquanto a primeira ainda está em andamento ou bloqueia ou falha com `SQLITE_BUSY`. A solução não é trocar de banco, é configurar `PRAGMA busy_timeout` em toda conexão que você abrir, o que diz ao SQLite para tentar de novo silenciosamente por alguns segundos em vez de expor essa contenção breve e comum como um erro duro com que o seu handler tem de lidar.
+
+**Por que eu escolheria `modernc.org/sqlite` em vez do mais estabelecido `mattn/go-sqlite3`?**
+Porque `mattn/go-sqlite3` envolve a biblioteca C real do SQLite via cgo, o que significa que toda build precisa de uma toolchain C compatível, e a compilação cruzada -- digamos, construir um binário Linux a partir de um Mac, ou entregar um contêiner `CGO_ENABLED=0` -- fica significativamente mais difícil. `modernc.org/sqlite` é o código-fonte C do SQLite traduzido para Go puro, então `GOOS=linux GOARCH=arm64 go build` simplesmente funciona sem toolchain cruzada alguma; o compromisso é uma diferença modesta de desempenho que raramente importa nos níveis de tráfego em que o SQLite faz sentido desde o início.
+
+**`db.SetMaxOpenConns(1)` não derrota o propósito de usar um pool de conexões?**
+Para uma carga de trabalho SQLite pesada em escrita, deliberadamente, sim -- e esse é o ponto. Como só um escritor pode deter o lock independentemente de quantas conexões você abrir, um pool maior contra um único arquivo SQLite compra, na maior parte, conexões enfileiradas atrás umas das outras em vez de concorrência genuína. Se a sua carga é pesada em leitura e você já ligou o modo WAL, um pool pequeno com um `busy_timeout` saudável costuma ser o equilíbrio melhor, deixando leitores rodarem concorrentemente enquanto colisões ocasionais de escritores apenas esperam o timeout.
+
+**Posso fazer backup de um banco SQLite simplesmente copiando o arquivo enquanto a API está rodando?**
+Só com segurança se nada estiver escrevendo nele naquele exato momento, e no modo WAL um `cp` simples pode perder mudanças que ainda estão no arquivo `-wal` separado, produzindo um backup que parece bom mas está sutilmente desatualizado. Use o próprio `VACUUM INTO 'backup.db'` do SQLite para um snapshot único e consistente a partir do Go, ou uma ferramenta como `benbjohnson/litestream` para replicação contínua em quase tempo real para armazenamento de objetos -- uma cópia crua de arquivo é boa para um projeto pessoal e arriscada para qualquer coisa além disso.
+
+**Por que testar com `:memory:` às vezes parece "perder" linhas que acabei de inserir?**
+Porque o `database/sql` faz pool de múltiplas conexões, e por padrão cada nova conexão com `:memory:` abre seu próprio banco separado e vazio em vez de compartilhar um -- então um teste que insere em uma conexão do pool e lê em outra não vê nada. Force `db.SetMaxOpenConns(1)` nos testes para que toda consulta compartilhe uma única conexão, ou use o DSN de cache compartilhado `"file::memory:?cache=shared"`, que deixa múltiplas conexões verem o mesmo banco em memória.
+
+## Principais Aprendizados
+
+- O SQLite se encaixa em serviços embarcados de binário único, ferramentas
+  de CLI, testes e implantações de baixo tráfego ou de borda; é a escolha
+  errada quando múltiplos processos precisam de acesso pesado e
+  concorrente de escrita, porque só um escritor pode deter o lock do banco
+  por vez.
+- `modernc.org/sqlite` é Go puro e compila cruzado trivialmente;
+  `mattn/go-sqlite3` envolve o C SQLite real via cgo, o que é maduro mas
+  complica compilação cruzada e builds estáticas.
+- Os dois drivers funcionam pela mesma interface `database/sql` que você
+  já conhece do Postgres -- só mudam o import do driver e a sintaxe de
+  placeholder (`?` em vez de `$1`).
+- Habilite `PRAGMA journal_mode=WAL` para que leitores concorrentes não
+  bloqueiem atrás de um escritor em andamento, e combine com
+  `PRAGMA busy_timeout` para que contenção transitória de lock não
+  apareça como erro duro.
+- Um banco SQLite em memória (`:memory:`, ou `file::memory:?cache=shared`
+  para múltiplas conexões com pool) é uma forma rápida e realista de
+  testar código de repositório sem levantar um servidor de banco de dados
+  de verdade.

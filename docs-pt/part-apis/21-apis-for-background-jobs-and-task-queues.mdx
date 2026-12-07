@@ -1,0 +1,187 @@
+---
+id: "[6.21.0]"
+title: "APIs para Jobs em Background e Filas de Tarefas"
+---
+
+# APIs para Jobs em Background e Filas de Tarefas
+
+Algum trabalho é lento demais para ser feito dentro de uma requisição HTTP. Enviar um e-mail de confirmação, gerar uma fatura em PDF, redimensionar uma imagem enviada ou chamar uma API de terceiros instável pode levar de um segundo a vários minutos — muito mais do que um cliente deveria esperar por uma resposta. A solução padrão é fazer o handler da requisição executar o mínimo necessário, entregar o restante do trabalho a uma **fila de tarefas** e retornar imediatamente. Este capítulo constrói esse padrão em Go usando `hibiken/asynq`, uma biblioteca de fila de tarefas baseada em Redis que é uma das mais usadas no ecossistema Go (desempenhando um papel semelhante ao Sidekiq no Ruby ou ao Celery no Python).
+
+## Por que não usar apenas uma goroutine?
+
+O atalho tentador é `go sendEmail(order)` bem dentro do handler. Isso funciona até o processo reiniciar no meio da tarefa e o e-mail silenciosamente nunca ser enviado, ou até dez mil requisições chegarem de uma vez e criarem dez mil goroutines sem controle disputando a mesma API downstream. Uma fila de tarefas de verdade oferece três coisas que uma goroutine solta não oferece: durabilidade (o job sobrevive a um reinício do processo porque está persistido, não apenas na memória), retentativa com backoff (um job que falhou é reprocessado automaticamente em vez de desaparecer) e concorrência controlada (um pool fixo de workers, em vez de um fan-out ilimitado).
+
+## Definindo e enfileirando uma tarefa
+
+Com `asynq`, uma tarefa é um nome de tipo mais um payload. O único papel do handler da API é serializar o payload e enfileirá-lo — ele nunca executa a lógica da tarefa diretamente:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/hibiken/asynq"
+)
+
+const TypeEmailDelivery = "email:deliver"
+
+type EmailPayload struct {
+	OrderID string `json:"order_id"`
+	To      string `json:"to"`
+}
+
+var asynqClient *asynq.Client
+
+func initQueue(redisAddr string) {
+	asynqClient = asynq.NewClient(asynq.RedisClientOpt{Addr: redisAddr})
+}
+
+func createOrderHandler(w http.ResponseWriter, r *http.Request) {
+	order := saveOrderSomehow(r) // your normal order-creation logic
+
+	payload, _ := json.Marshal(EmailPayload{OrderID: order.ID, To: order.Email})
+	task := asynq.NewTask(TypeEmailDelivery, payload)
+
+	_, err := asynqClient.Enqueue(task,
+		asynq.MaxRetry(5),
+		asynq.Timeout(30*time.Second),
+		asynq.Queue("default"),
+	)
+	if err != nil {
+		http.Error(w,
+			"could not queue email", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, order)
+}
+```
+
+O handler da requisição retorna assim que `Enqueue` tem sucesso — tipicamente alguns milissegundos, já que é apenas uma escrita no Redis. A entrega real do e-mail acontece em outro lugar completamente, no seu próprio ritmo, com sua própria política de retentativas.
+
+## O processo worker
+
+Workers rodam como um processo separado (ou um pool de goroutines separado no mesmo binário durante o desenvolvimento), consumindo da fila e despachando para funções handler registradas por tipo de tarefa:
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+
+	"github.com/hibiken/asynq"
+)
+
+func handleEmailDelivery(ctx context.Context, t *asynq.Task) error {
+	var p EmailPayload
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
+		return err // non-retriable if you wrap with asynq.SkipRetry
+	}
+	return sendEmail(p.To, p.OrderID) // returning an error triggers a retry
+}
+
+func main() {
+	srv := asynq.NewServer(
+		asynq.RedisClientOpt{Addr: "localhost:6379"},
+		asynq.Config{Concurrency: 10},
+	)
+
+	mux := asynq.NewServeMux()
+	mux.HandleFunc(TypeEmailDelivery, handleEmailDelivery)
+
+	if err := srv.Run(mux); err != nil {
+		log.Fatalf("worker failed: %v", err)
+	}
+}
+```
+
+`Concurrency: 10` limita quantas tarefas este worker processa em paralelo — um limite rígido que a abordagem ingênua de uma goroutine por requisição não oferece. Se `handleEmailDelivery` retorna um erro não nulo, `asynq` tenta a tarefa novamente mais tarde com backoff exponencial, até o `MaxRetry` definido quando a tarefa foi enfileirada, e depois a move para um estado "archived" no estilo dead-letter.
+
+## Projetando a API em torno de trabalho assíncrono
+
+Uma vez que o trabalho é assíncrono, o contrato de resposta da sua API precisa mudar para acompanhar. Retornar `201 Created` para o pedido está ok, mas se o cliente precisa saber quando o e-mail realmente foi enviado, você precisa de uma forma de consultar o status — seja um `GET /orders/{id}` que inclui um campo `notification_status` atualizado pelo worker, seja um webhook disparado quando a tarefa termina (assunto de um capítulo futuro). O que você não deve fazer é obrigar o cliente a consultar a fila de tarefas diretamente; a fila é um detalhe interno de implementação, não parte da superfície pública da sua API.
+
+<DeepDive title="Idempotência importa mais com filas do que sem elas">Como uma tarefa pode ser reprocessada, `handleEmailDelivery` pode rodar duas vezes para o mesmo pedido se a primeira tentativa teve sucesso mas o worker caiu antes de confirmá-la ao Redis. Projete handlers de tarefa de modo que rodá-los duas vezes seja seguro — verifique se o e-mail já foi marcado como enviado antes de enviá-lo de novo, da mesma forma que você projetaria um receptor de webhook.</DeepDive>
+
+## Tarefas agendadas e periódicas
+
+`asynq` também suporta tarefas atrasadas e periódicas sem um sistema cron separado:
+
+```go
+// reminder email tomorrow
+_, err := asynqClient.Enqueue(task, asynq.ProcessIn(24*time.Hour))
+```
+
+Para jobs recorrentes (relatórios noturnos, aquecimentos de cache de hora em hora), o scheduler companheiro do `asynq` (`asynq.NewScheduler`) aceita uma expressão cron e enfileira uma tarefa segundo esse agendamento, o que geralmente é mais simples do que rodar um binário `cron` separado junto da sua API.
+
+<Axiom>Uma boa API responde rápido; um bom sistema termina o trabalho — uma fila de tarefas é como você consegue os dois sem mentir ao cliente sobre qual dos dois acabou de acontecer.</Axiom>
+
+<Warning title="Não enfileire o que você não validou">Enfileire apenas depois de validar a requisição e ter certeza de que o trabalho deve acontecer — uma fila sem validação de schema na entrada se transforma numa fila cheia de payloads-lixo que os workers não conseguem processar, descobertos só quando começam a falhar às 2 da manhã.</Warning>
+
+## Monitorando a profundidade da fila, não só a saúde dos workers
+
+Um processo worker que se declara saudável não te diz nada sobre se o trabalho está de fato sendo feito a tempo — se as tarefas chegam mais rápido do que os workers conseguem processá-las, a fila se acumula silenciosamente enquanto cada worker individual parece perfeitamente bem. `asynq` traz um tipo `Inspector` específico para consultar o estado da fila, que é o que um endpoint de monitoramento ou um dashboard deveria consultar em vez de adivinhar apenas a partir de métricas do lado dos workers:
+
+```go
+import "github.com/hibiken/asynq"
+
+func queueHealthHandler(inspector *asynq.Inspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		info, err := inspector.GetQueueInfo("default")
+		if err != nil {
+			http.Error(
+				w, "could not inspect queue",
+				http.StatusInternalServerError,
+			)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{
+			"pending": info.Pending,
+			"active":  info.Active,
+			"retry":   info.Retry,
+			"archived": info.Archived,
+		})
+	}
+}
+```
+
+Uma contagem de `Pending` subindo de forma constante ao longo de vários minutos é o sinal confiável mais precoce de que você precisa de mais capacidade de workers, bem antes de os usuários começarem a notar e-mails atrasados ou exports travados — trate isso da mesma forma que você trataria uma métrica de latência crescente num endpoint síncrono, porque funcionalmente é o mesmo problema, apenas deslocado para outra parte do sistema.
+
+## Dead letters e recuperação manual
+
+Quando uma tarefa esgota suas tentativas de `MaxRetry`, `asynq` a move para o estado archived em vez de descartá-la — esta é a sua fila de dead letters, e ela existe justamente para que uma falha sistêmica (um provedor de e-mail downstream fora do ar por uma hora) não perca silenciosamente todas as tarefas afetadas. Construir um pequeno endpoint para listar e reenfileirar manualmente tarefas archived transforma "perdemos alguns e-mails e não sabemos quais" em uma correção operacional de dois minutos:
+
+```go
+func retryArchivedHandler(inspector *asynq.Inspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		taskID := r.PathValue("id")
+		if err := inspector.RunTask("default", taskID); err != nil {
+			http.Error(
+				w, "could not requeue task",
+				http.StatusInternalServerError,
+			)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+```
+
+## Perguntas Frequentes
+
+**Por que não apenas disparar `go sendEmail(order)` bem dentro do handler e pular a fila por completo?**
+Funciona bem até o processo reiniciar no meio da tarefa, momento em que aquele e-mail silenciosamente nunca é enviado porque só existia na memória. Uma fila de tarefas de verdade como `asynq` persiste o job no Redis, tenta novamente automaticamente com backoff se falhar, e limita a concorrência a um pool fixo de workers em vez de deixar dez mil requisições criarem dez mil goroutines sem controle.
+
+**Qual é a diferença entre uma tarefa atingir o `MaxRetry` e uma tarefa terminar "archived"?**
+`MaxRetry` é o teto de retentativas automáticas com backoff exponencial; quando uma tarefa esgota esse teto, `asynq` a move para o estado archived em vez de descartá-la. Archived é efetivamente a fila de dead letters: um lugar onde as tarefas caem para que uma falha sistêmica, como um provedor de e-mail fora do ar por uma hora, não perca silenciosamente todos os jobs afetados.
+
+**Meus workers todos reportam estar saudáveis, mas os e-mails estão chegando atrasados — o que estou deixando passar?**
+Um worker que se declara saudável significa apenas que seu processo está vivo, não que ele está acompanhando o volume de entrada. Em vez disso, acompanhe a contagem de `Pending` da fila pelo `Inspector` do `asynq`: uma contagem de pendentes subindo de forma constante é o sinal confiável mais precoce de que você precisa de mais capacidade de workers, bem antes de os usuários notarem o atraso.
+
+**Minha API deveria deixar os clientes consultarem a fila de tarefas diretamente para verificar seu job?**
+Não — a fila é um detalhe interno de implementação, não parte da superfície pública da sua API. Exponha o status da tarefa através do seu próprio recurso, como um campo `notification_status` em `GET /orders/{id}`, ou notifique o cliente via webhook quando a tarefa termina, em vez de deixar os clientes acessarem o próprio `asynq`.

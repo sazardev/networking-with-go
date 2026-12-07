@@ -1,0 +1,246 @@
+---
+id: "[6.13.0]"
+title: "Testando e Mockando APIs"
+---
+
+# Testando e Mockando APIs
+
+Uma API sem testes é uma promessa que você não consegue verificar. A biblioteca padrão do Go torna o teste de handlers HTTP surpreendentemente agradável: `net/http/httptest` permite exercitar um handler diretamente, em processo, sem abrir uma porta real ou fazer uma chamada de rede de verdade. Este capítulo cobre o teste de handlers, padrões de teste table-driven e mocking de dependências como um banco de dados ou um client de API externa.
+
+---
+
+## Testando um Handler com httptest
+
+`httptest.NewRequest` constrói um `*http.Request` sem tocar na rede, e `httptest.NewRecorder` captura tudo o que um handler escreve nele, então você pode chamar a função handler diretamente como qualquer outra função Go:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestGetTask_Found(t *testing.T) {
+	store := NewStore()
+	store.Create("write tests")
+	api := &API{store: store}
+
+	req := httptest.NewRequest(http.MethodGet, "/tasks/1", nil)
+	req.SetPathValue("id", "1")
+	rec := httptest.NewRecorder()
+
+	api.getTask(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	var task Task
+	if err := json.NewDecoder(rec.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if task.Text != "write tests" {
+		t.Errorf("expected text %q, got %q", "write tests", task.Text)
+	}
+}
+```
+
+`req.SetPathValue` (disponível desde o Go 1.22, acompanhando os padrões no estilo `{id}` dos capítulos anteriores) permite definir o parâmetro de caminho que um `ServeMux` real teria extraído, sem sequer subir o mux.
+
+---
+
+## Testes table-driven
+
+O padrão idiomático do Go para testar várias entradas contra a mesma lógica é uma tabela de casos rodada em um loop, cada um como seu próprio subteste:
+
+```go
+func TestGetTask(t *testing.T) {
+	store := NewStore()
+	store.Create("first task")
+	api := &API{store: store}
+
+	cases := []struct {
+		name       string
+		id         string
+		wantStatus int
+	}{
+		{"existing task", "1", http.StatusOK},
+		{"missing task", "999", http.StatusNotFound},
+		{"invalid id", "abc", http.StatusBadRequest},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet,
+				"/tasks/"+tc.id, nil)
+			req.SetPathValue("id", tc.id)
+			rec := httptest.NewRecorder()
+
+			api.getTask(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("id=%s: expected status %d, got %d",
+					tc.id, tc.wantStatus, rec.Code)
+			}
+		})
+	}
+}
+```
+
+`t.Run` dá a cada caso o seu próprio nome na saída do teste, então uma falha diz imediatamente qual caso quebrou — `--- FAIL: TestGetTask/missing_task` — em vez de uma única falha opaca para a função inteira.
+
+---
+
+## Testando um Router Completo com httptest.NewServer
+
+Testes no nível de handler são rápidos e não precisam de rede real, mas às vezes você quer exercitar o roteamento de verdade — correspondência de método, ordem de middleware, idas e voltas HTTP reais. `httptest.NewServer` sobe um listener real em uma porta local aleatória durante a execução do teste:
+
+```go
+func TestServer_CreateTask(t *testing.T) {
+	mux := http.NewServeMux()
+	api := &API{store: NewStore()}
+	mux.HandleFunc("POST /tasks", api.createTask)
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/tasks", "application/json",
+		strings.NewReader(`{"text":"integration test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", resp.StatusCode)
+	}
+}
+```
+
+Recorra a `httptest.NewServer` quando você precisar especificamente testar algo que só aparece no nível de transporte — seguir redirecionamentos, timeouts ou uma biblioteca de client real conversando com a sua API — e prefira a abordagem mais leve e em processo com `httptest.NewRecorder` para todo o resto.
+
+---
+
+## Mockando Dependências
+
+Handlers que dependem de um banco de dados, de uma API HTTP externa ou de outro serviço devem depender de uma interface, não de um tipo concreto, para que os testes possam substituir por um fake:
+
+```go
+type TaskStore interface {
+	Create(text string) Task
+	Get(id int) (Task, error)
+}
+
+type fakeStore struct {
+	tasks map[int]Task
+}
+
+func (f *fakeStore) Create(text string) Task {
+	return Task{ID: 1, Text: text}
+}
+
+func (f *fakeStore) Get(id int) (Task, error) {
+	t, ok := f.tasks[id]
+	if !ok {
+		return Task{}, errors.New("not found")
+	}
+	return t, nil
+}
+```
+
+O tipo `Store` de produção do capítulo 4 e este `fakeStore` satisfazem ambos `TaskStore`; o código do handler só chama pela interface, então um teste pode injetar `&fakeStore{tasks: map[int]Task{1: {ID: 1, Text: "seed"}}}` e controlar exatamente o que o "banco de dados" retorna sem tocar em um real.
+
+<DeepDive title="Você precisa de uma biblioteca de mocking?">Para interfaces simples com um ou dois métodos, uma pequena struct fake escrita à mão como a de cima costuma ser mais clara do que um mock gerado. Bibliotecas como `github.com/stretchr/testify/mock` ou mocks gerados por código a partir de `go.uber.org/mock/mockgen` se pagam quando uma interface tem muitos métodos, ou quando você precisa afirmar contagens de chamadas e valores de argumentos com precisão — recorra a elas quando escrever fakes à mão vira repetição, não por padrão.</DeepDive>
+
+---
+
+## Mockando uma Chamada HTTP de Saída
+
+Quando a sua API chama outro serviço — um provedor de pagamento, uma API de geocodificação — injete um `*http.Client` (ou uma interface que o envolva) para que os testes possam apontá-lo para um `httptest.Server` local em vez da internet real:
+
+```go
+func TestPaymentClient_Charge(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"status":"succeeded"}`))
+		}))
+	defer fake.Close()
+
+	client := NewPaymentClient(fake.URL, fake.Client())
+	status, err := client.Charge(100)
+	if err != nil || status != "succeeded" {
+		t.Fatalf("unexpected result: %v, %v", status, err)
+	}
+}
+```
+
+Esse padrão — um `httptest.Server` real fazendo o papel de uma API de terceiros — dá confiança de que o seu código de client HTTP (headers, serialização, tratamento de erros) realmente funciona, e não apenas que as suposições do seu mock sobre o terceiro são autoconsistentes.
+
+---
+
+## Benchmarkando um Handler
+
+O pacote testing do Go também suporta benchmarks de fábrica, útil para pegar uma regressão de performance em um handler de caminho crítico antes de publicá-lo:
+
+```go
+func BenchmarkListTasks(b *testing.B) {
+	store := NewStore()
+	for i := 0; i < 1000; i++ {
+		store.Create(fmt.Sprintf("task %d", i))
+	}
+	api := &API{store: store}
+	req := httptest.NewRequest(http.MethodGet, "/tasks", nil)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		api.listTasks(rec, req)
+	}
+}
+```
+
+`go test -bench=. -benchmem` executa e reporta alocações por operação junto com o tempo, que costuma ser o número mais acionável para um handler HTTP — um handler que aloca menos lixo por requisição aguenta mais tráfego concorrente antes de a pressão do GC virar o gargalo.
+
+---
+
+## Exemplo do Mundo Real: Rodando a Suíte
+
+```sh
+$ go test ./... -v
+=== RUN   TestGetTask
+=== RUN   TestGetTask/existing_task
+=== RUN   TestGetTask/missing_task
+=== RUN   TestGetTask/invalid_id
+--- PASS: TestGetTask (0.00s)
+    --- PASS: TestGetTask/existing_task (0.00s)
+    --- PASS: TestGetTask/missing_task (0.00s)
+    --- PASS: TestGetTask/invalid_id (0.00s)
+PASS
+```
+
+---
+
+## Perguntas Frequentes
+
+**Preciso de `httptest.NewServer` para todo teste de handler, ou `httptest.NewRecorder` basta?**
+`httptest.NewRecorder` cobre a grande maioria dos casos e roda mais rápido porque nunca abre um socket real — recorra a `httptest.NewServer` só quando o que você está testando vive de fato no nível de transporte, como seguir redirecionamentos, timeouts ou uma biblioteca de client real fazendo uma ida e volta HTTP de verdade contra a sua API.
+
+**Por que o capítulo usa um `fakeStore` escrito à mão em vez de uma biblioteca de mocking como `testify/mock`?**
+Para uma interface tão pequena quanto `TaskStore` — dois métodos — uma struct simples implementando a interface é mais clara de ler e depurar do que um mock gerado ou baseado em reflexão. Bibliotecas de mocking se pagam quando uma interface cresce para muitos métodos ou quando você precisa afirmar contagens exatas de chamadas e argumentos, não por padrão em toda dependência.
+
+**Meu teste table-driven falha e a saída só diz que `TestGetTask` falhou — como sei qual caso quebrou?**
+Isso acontece quando `t.Run` não é usado para dar a cada caso o seu próprio nome de subteste. Envolver o corpo do caso em `t.Run(tc.name, func(t *testing.T) {...})`, como mostrado neste capítulo, faz uma falha imprimir `--- FAIL: TestGetTask/missing_task`, apontando direto para a linha problemática da tabela em vez de te deixar adivinhando.
+
+**Por que injetar um `*http.Client` em `NewPaymentClient` em vez de simplesmente chamar `http.Get` direto no código do client?**
+Fixar chamadas no client padrão significa que os testes não têm como interceptá-las a não ser batendo no provedor de pagamento real. Aceitar um client (ou apontá-lo para uma URL base configurável) permite que um teste troque por `fake.Client()` de um `httptest.Server` local, então o teste exercita o seu código real de montagem de requisição e parsing de resposta contra um servidor substituto, em vez de confiar nas suposições do mock sobre o que a API real retorna.
+
+**A contagem de alocações do `go test -bench=. -benchmem` é de fato mais útil do que o número de tempo para um handler?**
+Muitas vezes, sim — para um handler HTTP servindo tráfego concorrente, alocações por operação preveem a pressão do GC sob carga melhor do que um número de tempo single-threaded. Um handler que aloca menos lixo por requisição escala mais longe antes de a coleta de lixo virar o gargalo, e é por isso que este capítulo destaca `-benchmem` especificamente em vez de só o tempo.
+
+Testar handlers diretamente com `httptest`, manter dependências atrás de interfaces pequenas e reservar `httptest.NewServer` para questões genuinamente no nível de transporte mantém a suíte de testes de uma API Go rápida — a maioria desses testes roda em milissegundos, sem rede real nem banco de dados envolvidos.
+
+A seguir, veremos como o contrato de uma API evolui com segurança ao longo do tempo: versionamento, depreciação e manutenção de longo prazo.

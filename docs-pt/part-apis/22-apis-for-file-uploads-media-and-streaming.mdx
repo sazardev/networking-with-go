@@ -1,0 +1,171 @@
+---
+id: "[6.22.0]"
+title: "APIs para Upload de Arquivos, Mídia e Streaming"
+---
+
+# APIs para Upload de Arquivos, Mídia e Streaming
+
+Payloads JSON são pequenos e cabem confortavelmente na memória. Arquivos não. Uma foto de perfil tem algumas centenas de kilobytes; um upload de vídeo pode ter gigabytes. Uma API que trata todo corpo de requisição da mesma forma — lê tudo para a memória e depois processa — vai quebrar na primeira vez que alguém enviar algo grande o suficiente. Este capítulo cobre as duas direções desse problema: aceitar uploads grandes sem esgotar a memória, e servir mídia de volta de um jeito que suporte busca por posição (seeking), retomada e downloads parciais.
+
+## Aceitando uploads sem carregá-los na RAM
+
+O `net/http` do Go te dá `r.ParseMultipartForm(maxMemory)`, que é ótimo para arquivos pequenos mas perigoso se usado sem cuidado: ele faz buffer de até `maxMemory` bytes na RAM e derrama o resto em arquivos temporários, mas nada impede um cliente de enviar uma requisição sem limite de `Content-Length` nenhum, a menos que você mesmo imponha um.
+
+```go
+func uploadHandler(w http.ResponseWriter, r *http.Request) {
+	const maxUploadSize = 50 << 20 // 50 MB hard cap
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
+
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		http.Error(w,
+			"file too large or malformed",
+			http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "missing file field", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	dst, err := os.Create(filepath.Join("/tmp/uploads", header.Filename))
+	if err != nil {
+		http.Error(w, "could not store file", http.StatusInternalServerError)
+		return
+	}
+	defer dst.Close()
+
+	if _, err := io.Copy(dst, file); err != nil {
+		http.Error(w, "write failed", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"filename": header.Filename,
+	})
+}
+```
+
+`http.MaxBytesReader` é a linha-chave aqui: ele envolve o corpo da requisição para que ler além do limite retorne um erro em vez de consumir silenciosamente memória ou disco sem limite. `io.Copy` transmite da parte multipart direto para o disco em pedaços de tamanho fixo — o arquivo inteiro nunca é mantido na memória de uma vez, seja ele dez kilobytes ou dez gigabytes.
+
+<Warning title="Nunca confie no nome de arquivo fornecido pelo cliente">`header.Filename` vem direto da requisição e pode conter sequências de path traversal como `../../etc/passwd`. Sempre sanitize com `filepath.Base` (ou gere seu próprio nome de arquivo, como um UUID, e guarde o original apenas como metadados) antes de usá-lo para construir um caminho no sistema de arquivos.</Warning>
+
+## Streaming direto para armazenamento de objetos
+
+Para qualquer coisa além de discos locais pequenos, uploads geralmente vão direto para armazenamento de objetos como o S3, em vez do sistema de arquivos do próprio servidor da API. O `manager.Uploader` do SDK da AWS aceita um `io.Reader`, então você pode canalizar a parte multipart do arquivo direto adiante sem nunca escrever no disco local:
+
+```go
+import (
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+func uploadToS3(
+	ctx context.Context, client *s3.Client, bucket, key string, body io.Reader,
+) error {
+	uploader := manager.NewUploader(client)
+	_, err := uploader.Upload(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+		Body:   body,
+	})
+	return err
+}
+```
+
+`manager.Uploader` cuida do upload multipart internamente para objetos grandes (dividindo-os em partes e enviando em paralelo), então seu código Go não precisa reimplementar o protocolo multipart do S3 — você só entrega a ele um reader e uma chave de destino.
+
+## Servindo mídia: requisições Range importam
+
+Depois que um arquivo está armazenado, servi-lo de volta para reprodução ou download retomável precisa suportar requisições `Range` do HTTP — sem elas, buscar o meio de um vídeo significa re-baixar tudo antes daquele ponto, e a tag `<video>` do navegador simplesmente não funciona bem. A biblioteca padrão já faz isso corretamente se você usar `http.ServeContent` em vez de escrever o corpo inteiro por conta própria:
+
+```go
+func serveVideo(w http.ResponseWriter, r *http.Request) {
+	f, err := os.Open("/media/lecture-01.mp4")
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+
+	stat, _ := f.Stat()
+	http.ServeContent(w, r, "lecture-01.mp4", stat.ModTime(), f)
+}
+```
+
+`http.ServeContent` inspeciona o header `Range` recebido, responde com `206 Partial Content` e o `Content-Range` correto quando um range é pedido, e cai para uma resposta `200 OK` completa caso contrário — tudo sem você escrever uma única linha de lógica de parsing de range. Esse é o mecanismo que permite ao usuário arrastar a barra de progresso de um vídeo para o meio e começar a reprodução na hora, em vez de esperar o arquivo inteiro baixar.
+
+<DeepDive title="io.ReadSeeker é o contrato que faz isso funcionar">`http.ServeContent` exige um `io.ReadSeeker`, não apenas um `io.Reader`, porque servir um range significa buscar uma posição (seek) de offset antes de ler. Um `*os.File` aberto satisfaz isso naturalmente. Se o seu conteúdo mora em armazenamento de objetos em vez de disco local, você normalmente repassa o header `Range` para o suporte a GET com range do próprio backend de armazenamento, em vez de tentar buscar posição no corpo de uma resposta HTTP, que geralmente não permite seek.</DeepDive>
+
+## Streaming de uploads no sentido inverso: leituras em chunks
+
+Às vezes você quer processar um upload conforme ele chega em vez de depois de totalmente armazenado — validando um CSV linha a linha, por exemplo, ou calculando um checksum enquanto escreve. `r.MultipartReader()` te entrega as partes uma de cada vez como um stream, em vez de o `ParseMultipartForm` fazer buffer do formulário inteiro primeiro:
+
+```go
+func streamingUploadHandler(w http.ResponseWriter, r *http.Request) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		http.Error(w, "expected multipart body", http.StatusBadRequest)
+		return
+	}
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			http.Error(w, "malformed upload", http.StatusBadRequest)
+			return
+		}
+		if part.FormName() == "file" {
+			hash := sha256.New()
+			io.Copy(hash, part) // streams through, never fully buffered
+			log.Printf("uploaded %s: sha256=%x",
+				part.FileName(), hash.Sum(nil))
+		}
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+```
+
+Esse padrão é o que torna prático aceitar uploads de vários gigabytes em um servidor com uma fração disso em memória disponível: os dados fluem através do seu processo, não para dentro dele.
+
+## Validando tipo de arquivo pelo conteúdo, não pela extensão
+
+A extensão de nome de arquivo ou o header `Content-Type` fornecidos pelo cliente são trivialmente falsificáveis — nada impede alguém de nomear um script como `photo.jpg` e definir o header como `image/jpeg`. Se sua API precisa garantir que um upload é de fato uma imagem, detecte o tipo de conteúdo real a partir dos primeiros bytes do arquivo em vez de confiar no que o cliente alega:
+
+```go
+func detectContentType(r io.Reader) (string, io.Reader, error) {
+	buf := make([]byte, 512)
+	n, err := r.Read(buf)
+	if err != nil && err != io.EOF {
+		return "", nil, err
+	}
+	contentType := http.DetectContentType(buf[:n])
+	// Reconstruct a reader that includes the bytes already
+	// consumed for sniffing.
+	sniffed := bytes.NewReader(buf[:n])
+	return contentType, io.MultiReader(sniffed, r), nil
+}
+```
+
+`http.DetectContentType` implementa o mesmo algoritmo de detecção de conteúdo que os navegadores usam, examinando os magic bytes no início do arquivo em vez de qualquer metadado enviado pelo cliente. Combinar isso com uma allowlist de tipos aceitáveis (rejeitando qualquer coisa fora de `image/jpeg`, `image/png` e similares) fecha toda uma classe de ataques baseados em upload, em que um arquivo malicioso é disfarçado com uma extensão inofensiva.
+
+<Axiom>Uma API de upload é julgada pelo que acontece no gigabyte dez, não no gigabyte um — projete para o tamanho que você espera nunca ver, não para o tamanho dos seus fixtures de teste.</Axiom>
+
+## Perguntas frequentes
+
+**Já passo um tamanho para `ParseMultipartForm` — por que também envolver o corpo em `http.MaxBytesReader`?**
+O argumento de `ParseMultipartForm` só controla quanto é feito buffer em memória antes de derramar em arquivos temporários; ele não impede um cliente de enviar uma requisição enorme logo de cara. `http.MaxBytesReader` impõe o limite rígido de verdade, fazendo qualquer leitura além do limite falhar de imediato, e é essa a linha que faz o trabalho de proteção real no handler de upload.
+
+**Por que `http.ServeContent` precisa de um `io.ReadSeeker` em vez de um `io.Reader` comum?**
+Servir uma requisição `Range` significa pular para um offset de byte antes de ler, e um `io.Reader` comum só sabe avançar. Um `*os.File` satisfaz `io.ReadSeeker` naturalmente, e é por isso que servir de disco local ganha suporte a range de graça; conteúdo vindo de armazenamento de objetos normalmente não permite seek como corpo de resposta HTTP, então você repassa o header `Range` para o backend de armazenamento em vez disso.
+
+**Checar o header `Content-Type` ou a extensão do arquivo não é suficiente para confirmar que um upload é mesmo uma imagem?**
+Não — ambos são apenas alegações do cliente e nenhum dos dois é confiável, já que nada impede o upload de um script chamado `photo.jpg` com um header `image/jpeg`. `http.DetectContentType` detecta os magic bytes reais no início do arquivo, a mesma técnica que os navegadores usam, e deve dar suporte a qualquer allowlist que importe para segurança.
+
+**Quando devo recorrer a `r.MultipartReader()` em vez do mais simples `r.ParseMultipartForm`?**
+`ParseMultipartForm` faz buffer do formulário inteiro antes de seu código ver qualquer parte dele, o que é ótimo para um único arquivo pequeno salvo direto no disco. `MultipartReader` te entrega as partes uma de cada vez conforme chegam, que é o que você quer quando precisa processar dados conforme eles fluem, como calcular um checksum SHA-256 ou validar linhas de CSV sem nunca manter o upload inteiro na memória.

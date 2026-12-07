@@ -1,0 +1,206 @@
+---
+id: "[6.1.0]"
+title: "Fundamentos de API: REST, HTTP e a Web"
+---
+
+# Fundamentos de API: REST, HTTP e a Web
+
+Bem-vindo à **Parte APIs**. Esta seção constrói APIs HTTP e backends prontos para produção em Go — dos fundamentos de `net/http` a frameworks, bancos de dados, Docker, deploy em nuvem e arquitetura de produção. Cada capítulo combina conceitos com código Go funcional.
+
+A esta altura você já entende HTTP no nível do protocolo (Parte 2, Capítulo 10), já escreveu servidores TCP e UDP em Go e está confortável com goroutines e channels. Este capítulo é a ponte: uma recapitulação concisa sobre APIs e REST, seguida imediatamente de código Go.
+
+---
+
+## O que é uma API?
+
+Uma API (Application Programming Interface) é um contrato entre dois programas: um conjunto definido de endpoints, formatos de requisição e formatos de resposta que um programa expõe e outro consome. Ela abstrai a implementação para que o cliente não precise saber como o servidor armazena dados, qual banco de dados usa ou em que linguagem foi escrito — só o contrato importa.
+
+- **Endpoint**: Uma combinação específica de URL e método (por exemplo, `GET /users/42`).
+- **Requisição**: A chamada estruturada do cliente — método, headers e, opcionalmente, um corpo.
+- **Resposta**: A resposta estruturada do servidor — código de status, headers e, opcionalmente, um corpo.
+- **Contrato**: As regras sobre o que pode ser pedido e o que será retornado. Bons contratos são documentados, versionados e retrocompatíveis.
+
+<Axiom>Uma API é uma promessa. O servidor promete entender um conjunto específico de requisições, e o cliente promete enviar apenas o que o contrato permite.</Axiom>
+
+---
+
+## Princípios REST
+
+REST (Representational State Transfer) é um estilo arquitetural para projetar APIs em torno de **recursos**, cada um identificado por uma URL e manipulado por meio de métodos HTTP padrão.
+
+- **Ausência de estado**: Cada requisição carrega todas as informações de que o servidor precisa para processá-la. O servidor não se lembra de requisições anteriores — toda chamada é autossuficiente.
+- **Representação de recursos**: Os dados são modelados como recursos (`/users`, `/orders`, `/products/42`). A URL identifica *o que* você quer; o método HTTP identifica *o que fazer com isso*.
+- **Interface uniforme**: Métodos HTTP padrão (GET, POST, PUT, DELETE, PATCH) significam que qualquer cliente HTTP pode interagir com qualquer API REST sem aprender um protocolo próprio.
+- **Separação cliente-servidor**: Cliente e servidor evoluem de forma independente desde que o contrato se mantenha.
+
+### Métodos HTTP para CRUD
+
+| Método | CRUD | Significado | Seguro? | Idempotente? |
+|--------|------|-------------|---------|--------------|
+| GET | Read | Recupera um recurso | Sim | Sim |
+| POST | Create | Cria um novo recurso | Não | Não |
+| PUT | Update | Substitui um recurso por inteiro | Não | Sim |
+| PATCH | Update | Atualiza parcialmente um recurso | Não | Não |
+| DELETE | Delete | Remove um recurso | Sim | Não |
+
+**Seguro** significa que a requisição não modifica o estado do servidor. **Idempotente** significa que chamá-la N vezes tem o mesmo efeito que chamá-la uma vez.
+
+### Exemplo: API de Comércio Eletrônico
+
+- `GET /products` — lista produtos
+- `GET /products/42` — recupera o produto 42
+- `POST /cart` — adiciona um item ao carrinho
+- `PUT /cart/42` — substitui o item 42 do carrinho por inteiro
+- `PATCH /cart/42` — atualiza a quantidade do item 42 do carrinho
+- `DELETE /cart/42` — remove o item 42 do carrinho
+
+---
+
+## Códigos de Status HTTP
+
+Toda resposta carrega um código de status de três dígitos. Aprenda as faixas, não os códigos individuais:
+
+| Faixa | Significado | Exemplos |
+|-------|-------------|----------|
+| 2xx | Sucesso | 200 OK, 201 Created, 204 No Content |
+| 3xx | Redirecionamento | 301 Moved Permanently, 304 Not Modified |
+| 4xx | Erro do cliente | 400 Bad Request, 401 Unauthorized, 404 Not Found |
+| 5xx | Erro do servidor | 500 Internal Server Error, 503 Service Unavailable |
+
+<Warning title="4xx vs 5xx — de quem é a culpa">Códigos na faixa 4xx significam que o cliente enviou algo inválido ou pediu algo que não existe — o servidor entendeu a requisição e a recusou corretamente. Códigos na faixa 5xx significam que o próprio servidor falhou ao lidar com uma requisição que, de resto, era válida. Aprender a ler o primeiro dígito de um código de status antes de ler o corpo economiza tempo de depuração.</Warning>
+
+---
+
+## Go na Prática: uma API REST Mínima
+
+Chega de revisão. Aqui está um programa Go completo e executável — um servidor HTTP que expõe dois endpoints (`GET /health` e `GET /users/{id}`) e retorna JSON. Esta é a forma inicial sobre a qual toda API desta seção se constrói.
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"strconv"
+)
+
+type User struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+var users = map[int]User{
+	1: {ID: 1, Name: "Alice"},
+	2: {ID: 2, Name: "Bob"},
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", healthHandler)
+	mux.HandleFunc("GET /users/{id}", userHandler)
+
+	log.Println("Listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func userHandler(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "invalid user ID",
+		})
+		return
+	}
+
+	user, ok := users[id]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "user not found",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, user)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+```
+
+Pontos-chave:
+
+- `http.NewServeMux()` com roteamento por padrões de método (`GET /users/{id}`) — disponível desde o Go 1.22, sem roteador de terceiros.
+- `r.PathValue("id")` extrai o parâmetro de caminho.
+- `writeJSON` define o content type, escreve o código de status e codifica para JSON — uma função auxiliar que você vai reutilizar em toda API desta seção.
+- `json.NewEncoder(w).Encode(v)` transmite direto para o response writer em vez de montar um buffer `[]byte` completo em memória.
+- O mapa `users` em memória serve bem para este exemplo; capítulos posteriores o substituem por bancos de dados SQL, stores protegidos por mutex e persistência de verdade.
+
+### Testando
+
+Execute o servidor:
+
+```sh
+go run main.go
+```
+
+Em outro terminal:
+
+```sh
+curl localhost:8080/health
+# {"status":"ok"}
+
+curl localhost:8080/users/1
+# {"id":1,"name":"Alice"}
+
+curl localhost:8080/users/99
+# {"error":"user not found"}
+```
+
+### O que torna isso RESTful
+
+- Recursos são identificados por URLs (`/users/1`).
+- Métodos HTTP padrão expressam a intenção (GET recupera; o Capítulo 4 adiciona POST/PUT/DELETE).
+- As respostas incluem códigos de status apropriados (200, 404, 400).
+- O header `Content-Type: application/json` diz ao cliente como interpretar o corpo.
+- Cada requisição é sem estado — o servidor não lembra de nada entre chamadas.
+
+<DeepDive title="Roteamento do Go 1.22 vs roteadores de terceiros">Antes do Go 1.22, o `http.ServeMux` só suportava correspondência exata de caminho e roteamento por prefixo — filtragem por método e parâmetros de caminho exigiam uma biblioteca de terceiros como `gorilla/mux`, `gin` ou `chi`. A versão 1.22 adicionou nativamente `HandleFunc("METHOD /path/{param}", handler)`. Esta seção cobre os dois: o Capítulo 4 usa `net/http` diretamente, e os Capítulos 5 e 6 cobrem Gin e Fiber para leitores que preferem um framework. Aprender `net/http` primeiro faz todo framework parecer açúcar sobre primitivas que você já entende.</DeepDive>
+
+---
+
+## Perguntas Frequentes
+
+**REST é a mesma coisa que API, ou a mesma coisa que JSON?**
+
+Não. API é o conceito geral de um contrato entre dois programas. REST é um estilo arquitetural para projetar esse contrato. JSON é um formato de dados que uma API REST costuma falar. Você pode construir uma API que não é RESTful, e uma API RESTful que retorna XML em vez de JSON — ambas continuam sendo "uma API".
+
+**Se REST não guarda estado, como um site mantém meu login entre requisições?**
+
+O servidor não se lembra da sua requisição anterior — ausência de estado significa que cada requisição é autossuficiente. O que acontece é que o cliente reenvia a prova de identidade a cada requisição, normalmente um token no header `Authorization`. Do ponto de vista do servidor, toda requisição é independente, mesmo que a experiência pareça contínua para você.
+
+**Por que usar PUT e DELETE se POST poderia incluir um campo de ação?**
+
+Porque o método em si comunica a intenção antes de qualquer pessoa ler o corpo ou a documentação. Um GET é seguro de repetir e de cachear por padrão. Um DELETE é inequívoco numa linha de log do servidor. Proxies, navegadores e load balancers podem tomar decisões só com base no método — nada disso funciona se toda ação estiver disfarçada de um POST idêntico.
+
+**Preciso escolher sozinho entre HTTP/2 ou HTTP/3?**
+
+Raramente. Qual versão é usada é negociado automaticamente entre cliente e servidor. A biblioteca padrão do Go cuida disso de forma transparente — a mesma chamada `http.ListenAndServe` funciona com HTTP/1.1 e HTTP/2. O que importa é entender o que cada versão oferece (a multiplexação do HTTP/2, o transporte baseado em QUIC do HTTP/3) para saber por que um cliente pode se comportar diferente entre ambientes.
+
+**O mapa `users` do exemplo é seguro para acesso concorrente quando várias requisições chegam ao mesmo tempo?**
+
+Não — este exemplo é deliberadamente single-threaded para manter o código focado nos fundamentos de HTTP. Um servidor real lidando com requisições concorrentes precisa de sincronização: um `sync.RWMutex` protegendo o mapa, um `sync.Map` ou um store com banco de dados por trás. O Capítulo 4 cobre stores em memória protegidos por mutex; os Capítulos 36-37 cobrem bancos de dados SQL com concorrência embutida.
+
+---
+
+### Para onde isso vai daqui
+
+O Capítulo 2 mergulha no design de URLs, parâmetros de query e padrões de roteamento. O Capítulo 3 cobre JSON, XML e serialização a fundo. O Capítulo 4 constrói a API CRUD completa que você vai estender por toda esta seção — com tratamento de erros adequado, middleware e testes. O servidor mínimo acima é a semente: ao final da Parte APIs você terá construído, containerizado, implantado e protegido um backend de nível de produção em Go.

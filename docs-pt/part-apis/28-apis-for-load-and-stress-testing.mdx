@@ -1,0 +1,166 @@
+---
+id: "[6.28.0]"
+title: "APIs para testes de carga e estresse"
+---
+
+# APIs para testes de carga e estresse
+
+Testes unitários dizem que a sua API se comporta corretamente para uma requisição por vez. Eles não dizem nada sobre o que acontece quando mil requisições chegam por segundo, ou o que quebra primeiro quando o tráfego continua subindo além do que você testou. Teste de carga responde "isso aguenta o tráfego esperado?", enquanto teste de estresse responde "onde isso desmorona, e como falha?". As duas são coisas que você deveria medir de propósito, num ambiente controlado, em vez de descobrir pela primeira vez em produção.
+
+## Escrevendo um gerador de carga em Go
+
+As goroutines e channels de Go fazem dele uma linguagem genuinamente boa para escrever o seu próprio gerador de carga quando você precisa de algo mais sob medida do que uma ferramenta CLI genérica. Um padrão worker-pool que dispara um número fixo de requisições concorrentes e coleta estatísticas de latência e status:
+
+```go
+package main
+
+import (
+	"io"
+	"net/http"
+	"sync"
+	"time"
+)
+
+type result struct {
+	status   int
+	duration time.Duration
+	err      error
+}
+
+func loadTest(url string, concurrency int, totalRequests int) []result {
+	results := make(chan result, totalRequests)
+	jobs := make(chan struct{}, totalRequests)
+	for i := 0; i < totalRequests; i++ {
+		jobs <- struct{}{}
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range jobs {
+				start := time.Now()
+				resp, err := client.Get(url)
+				elapsed := time.Since(start)
+				if err != nil {
+					results <- result{
+						duration: elapsed, err: err,
+					}
+					continue
+				}
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				results <- result{
+					status:   resp.StatusCode,
+					duration: elapsed,
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(results)
+
+	var all []result
+	for r := range results {
+		all = append(all, r)
+	}
+	return all
+}
+```
+
+`concurrency` aqui limita o número de requisições em voo, o que importa mais do que a contagem total de requisições para entender o comportamento no mundo real — um serviço que lida bem com 1.000 requisições sequenciais ainda pode desmoronar com 50 concorrentes se tiver um pool de conexões pequeno ou um problema de contenção de lock que só aparece sob paralelismo.
+
+<Warning title="Um gerador de carga customizado na mesma máquina que o seu cliente de teste compartilha a mesma pilha de rede">Se o seu gerador de carga em Go e o serviço sob teste rodam na mesma máquina, você está medindo desempenho de loopback, não comportamento de rede real, e pode esgotar a faixa de portas efêmeras ou a CPU da própria máquina cliente antes mesmo de o servidor notar carga. Para qualquer coisa além de uma rápida verificação local de sanidade, rode o gerador a partir de outra máquina (ou de várias).</Warning>
+
+## Recorrendo a uma ferramenta dedicada: vegeta
+
+Para qualquer coisa além de uma verificação rápida de sanidade, o `tsenart/vegeta` é uma ferramenta de teste de carga em Go madura e amplamente usada, disponível tanto como CLI quanto como biblioteca que você pode embutir diretamente no seu próprio código de teste:
+
+```go
+import (
+	"fmt"
+	"time"
+
+	vegeta "github.com/tsenart/vegeta/v12/lib"
+)
+
+func runVegetaAttack(targetURL string) {
+	rate := vegeta.Rate{Freq: 100, Per: time.Second} // 100 requests/sec
+	duration := 30 * time.Second
+	targeter := vegeta.NewStaticTargeter(vegeta.Target{
+		Method: "GET",
+		URL:    targetURL,
+	})
+
+	attacker := vegeta.NewAttacker()
+	var metrics vegeta.Metrics
+	for res := range attacker.Attack(targeter, rate, duration, "load-test") {
+		metrics.Add(res)
+	}
+	metrics.Close()
+
+	fmt.Printf("success ratio: %.2f%%\n", metrics.Success*100)
+	fmt.Printf("p95 latency: %s\n", metrics.Latencies.P95)
+	fmt.Printf("throughput: %.2f req/s\n", metrics.Throughput)
+}
+```
+
+`vegeta.Rate` é o parâmetro-chave que separa um teste de carga de verdade de simplesmente "martelar o mais rápido possível" — ele fixa a taxa de requisições independentemente da velocidade com que as respostas voltam, que é o que de fato modela o tráfego real de usuários. Subir `Freq` ao longo de execuções sucessivas (100, depois 500, depois 1000) e observar onde `metrics.Success` começa a cair ou a latência `P95` dispara é como você descobre a capacidade real da sua API em vez de adivinhar.
+
+## O que medir, não só como
+
+Um teste de carga que só reporta "sobreviveu" diz pouco. As métricas que valem a pena acompanhar em cada execução:
+
+- **Percentis de latência**, não médias — um p50 de 20ms com um p99 de 4 segundos significa que um em cada cem usuários está tendo uma experiência terrível, e uma média esconderia isso completamente.
+- **Taxa de erro sob carga** — a taxa de erro fica perto de zero conforme a concorrência sobe, ou cresce acentuadamente após algum limiar (um forte sinal de que você encontrou um limite de recurso — um pool de conexões, um limite de goroutines, uma dependência a jusante).
+- **Uso de recursos no servidor**, coletado junto com as métricas do lado do cliente — CPU, memória, file descriptors abertos, utilização do pool de conexões do banco de dados. A ferramenta de teste de carga diz o que o cliente experimentou; as métricas do seu próprio serviço (veja os capítulos de observabilidade adiante) dizem por quê.
+
+<DeepDive title="Teste de estresse significa testar de propósito além do ponto de ruptura">O teste de carga valida que você atinge uma meta (digamos, 500 requisições por segundo com latência aceitável). O teste de estresse ultrapassa deliberadamente essa meta para descobrir onde e como o sistema falha — ele degrada graciosamente (respostas mais lentas, rejeitando novas requisições com `429`) ou falha catastroficamente (crash, falhas em cascata em serviços dependentes)? Rode testes de estresse contra um ambiente de staging que espelhe os limites de recursos da produção, nunca contra a produção em si, já que o ponto inteiro é encontrar o ponto de ruptura.</DeepDive>
+
+## Testando sob carga o seu próprio código cliente, não só o servidor
+
+O mesmo padrão worker-pool é útil ao contrário: se o seu serviço em Go chama uma API a jusante, faça teste de carga do seu próprio cliente contra um servidor mock que introduz latência e erros ocasionais, para verificar se os seus timeouts, retries e circuit breakers (do capítulo de API gateway) de fato se comportam corretamente sob carga, em vez de só nos testes unitários de caminho feliz.
+
+## Tornando os testes de carga parte do pipeline de deploy
+
+Um teste de carga rodado manualmente uma vez por trimestre fala do sistema como ele era um trimestre atrás. Rodar uma versão menor e mais rápida do mesmo teste automaticamente contra cada release candidate — uma execução de dois minutos a uma taxa moderada fixa, verificada contra um orçamento de latência e taxa de erro — pega regressões de desempenho no mesmo ponto do pipeline onde você pegaria um teste unitário falhando:
+
+```go
+func TestPerformanceRegression(t *testing.T) {
+	metrics := runVegetaAttackForTest(testServerURL, 50, 20*time.Second)
+	if metrics.Latencies.P95 > 200*time.Millisecond {
+		t.Fatalf("p95 latency regressed: got %s, budget 200ms",
+			metrics.Latencies.P95)
+	}
+	if metrics.Success < 0.99 {
+		t.Fatalf("success ratio regressed: got %.2f%%, budget 99%%",
+			metrics.Success*100)
+	}
+}
+```
+
+Isso não substitui um teste de estresse completo contra infraestrutura parecida com a produção antes de um release grande, mas pega o caso comum — uma nova consulta ao banco adicionada sem índice, uma chamada síncrona adicionada onde antes havia uma assíncrona — antes de ir para produção, em vez de depois que um engenheiro de plantão nota a latência subindo aos poucos nas métricas de produção.
+
+## Perguntas Frequentes
+
+**Por que `loadTest` limita `concurrency` separadamente de `totalRequests` em vez de simplesmente disparar tudo de uma vez?**
+Porque é a concorrência, e não o volume total, que de fato expõe problemas do mundo real — um serviço pode processar tranquilamente mil requisições sequenciais mas desmoronar com cinquenta concorrentes se tiver um pool de conexões pequeno ou um problema de contenção de lock que só aparece sob paralelismo. Limitar as requisições em voo é o que torna o teste representativo do tráfego real, em vez de um pico que produção nunca veria.
+
+**Por que o capítulo alerta contra rodar o gerador de carga em Go na mesma máquina que o serviço sob teste?**
+Porque a essa altura você está medindo desempenho de loopback e os limites da sua própria máquina cliente — contenção de CPU ou esgotamento da faixa de portas efêmeras — e não algo que se pareça com comportamento de rede real. Para qualquer coisa além de uma verificação rápida de sanidade local, rode o gerador a partir de outra máquina para que os números reflitam o que os usuários reais experimentam.
+
+**Por que `vegeta.Rate` fixa a taxa de requisições em vez de simplesmente enviá-las o mais rápido possível?**
+Porque "o mais rápido possível" não modela nada real — o tráfego real de usuários chega a alguma taxa independente da rapidez com que o seu servidor responde, e uma abordagem ingênua de martelar o mais rápido que der confunde throughput com latência de um jeito que não diz onde está o seu limite real de capacidade. Fixar `Freq` e aumentá-la ao longo de execuções sucessivas é o que permite encontrar o ponto onde a taxa de sucesso cai ou a latência P95 dispara.
+
+**Por que acompanhar percentis de latência em vez de só o tempo médio de resposta?**
+Porque uma média esconde exatamente os usuários que estão tendo uma experiência ruim — um p50 de 20ms ao lado de um p99 de 4 segundos significa que uma em cada cem requisições está muito quebrada, e esse fato desaparece completamente quando você o mistura na média com 99 rápidas. Percentis (especialmente p95 e p99) são o que de fato revela um problema que uma média suavizaria.
+
+**Um teste de carga de dois minutos rodado em CI a cada release candidate substitui um teste de estresse completo?**
+Não — é uma verificação de regressão barata contra um orçamento fixo de latência e taxa de erro, boa para pegar o caso comum, como um índice faltando ou uma chamada acidentalmente síncrona, mas não exercita o sistema além do seu ponto de ruptura como um teste de estresse de verdade faz. Mantenha os dois: a verificação rápida em CI a cada release candidate, e um teste de estresse completo contra infraestrutura parecida com a produção antes dos releases grandes.
+
+<Axiom>A capacidade real de um sistema não é o que ele faz no seu laptop com um cliente — é o ponto onde a latência e a taxa de erro começam a subir juntas, e você só encontra esse ponto procurando por ele de propósito.</Axiom>

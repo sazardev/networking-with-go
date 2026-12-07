@@ -1,0 +1,207 @@
+---
+id: "[6.10.0]"
+title: "Segurança de API: Tokens, Autenticação e Boas Práticas"
+---
+
+# Segurança de API: Tokens, Autenticação e Boas Práticas
+
+Uma API sem autenticação é uma API que qualquer pessoa pode chamar — incluindo pessoas que você não pretendia deixar entrar. Este capítulo cobre os esquemas de autenticação comuns que você realmente vai implementar, uma configuração funcional de JWT usando `golang-jwt/jwt/v5`, hash de senhas com `bcrypt`, e uma checklist de práticas que importam mais do que qual esquema específico você escolhe. A Parte 2, Capítulo 18, introduziu a separação entre autenticação e autorização e implementou à mão um token HMAC a partir dos primeiros princípios; aqui focamos nas preocupações da camada de API e nas bibliotecas consagradas.
+
+---
+
+## O Panorama da Autenticação
+
+- **Basic Auth**: nome de usuário e senha enviados codificados em base64 no header `Authorization` em cada requisição. Simples, mas só é seguro sobre HTTPS, e não suporta escopos, expiração ou revogação sem maquinaria extra.
+- **API keys**: uma string estática e opaca que identifica um cliente (`Authorization: Bearer sk_live_...` ou um header personalizado). Comum para integrações server-to-server e de terceiros; fácil de revogar consultando a chave em um banco de dados, mas a própria chave nunca expira sozinha.
+- **JWT (JSON Web Tokens)**: um token assinado e autocontido que carrega claims (ID do usuário, papéis, expiração) que o servidor pode verificar sem consultar um banco de dados. Amplamente usado para tokens de sessão emitidos após o login.
+- **OAuth2 / OpenID Connect**: um protocolo completo de delegação que permite que um terceiro (Google, GitHub, seu próprio serviço de autenticação) autentique um usuário em nome da sua API. Coberto em profundidade em um capítulo posterior — este capítulo foca na mecânica de tokens que você usaria depois que uma sessão está estabelecida.
+
+---
+
+## Fazendo Hash de Senhas com bcrypt
+
+Nunca armazene uma senha em texto puro, e nunca invente seu próprio esquema de hash. `golang.org/x/crypto/bcrypt` é a escolha padrão em Go:
+
+```go
+import "golang.org/x/crypto/bcrypt"
+
+func hashPassword(plain string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	return string(hash), err
+}
+
+func checkPassword(plain, hash string) bool {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+```
+
+`bcrypt.DefaultCost` (atualmente 10) equilibra o tempo de hash com a resistência a força bruta; aumentar o fator de custo torna cada tentativa mais cara para um atacante ao custo de logins um pouco mais lentos para usuários legítimos.
+
+---
+
+## Emitindo um JWT
+
+```sh
+go get github.com/golang-jwt/jwt/v5
+```
+
+```go
+import (
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+type Claims struct {
+	UserID string `json:"user_id"`
+	Role   string `json:"role"`
+	jwt.RegisteredClaims
+}
+
+var signingKey = []byte("replace-with-a-real-secret-from-config")
+
+func issueToken(userID, role string) (string, error) {
+	claims := Claims{
+		UserID: userID,
+		Role:   role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(
+				time.Now().Add(15 * time.Minute),
+			),
+			IssuedAt: jwt.NewNumericDate(time.Now()),
+			Issuer:   "api.example.com",
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return token.SignedString(signingKey)
+}
+```
+
+Incorporar seus próprios campos (`UserID`, `Role`) junto com `jwt.RegisteredClaims` dá a você as claims padrão (`exp`, `iat`, `iss`) mais quaisquer dados personalizados que sua API precise, em uma única struct.
+
+---
+
+## Verificando um JWT
+
+```go
+func parseToken(tokenString string) (*Claims, error) {
+	claims := &Claims{}
+	keyFunc := func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf(
+				"unexpected signing method: %v", t.Header["alg"])
+		}
+		return signingKey, nil
+	}
+	token, err := jwt.ParseWithClaims(tokenString, claims, keyFunc)
+	if err != nil || !token.Valid {
+		return nil, fmt.Errorf("invalid token: %w", err)
+	}
+	return claims, nil
+}
+```
+
+<Warning title="Sempre verifique o método de assinatura">`jwt.ParseWithClaims` chama de volta o seu código justamente para que você possa verificar `t.Method` antes de confiar na chave. Sem essa verificação, uma vulnerabilidade conhecida de JWT permite que um atacante envie um token com `alg: none` ou troque o algoritmo para enganar um verificador ingênuo fazendo-o pular completamente a validação da assinatura. Sempre confirme o algoritmo esperado dentro da função de chave, como mostrado acima.</Warning>
+
+---
+
+## Middleware para Exigir um Token Válido
+
+```go
+type contextKey string
+
+const userContextKey contextKey = "user"
+
+func requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := r.Header.Get("Authorization")
+		token, found := strings.CutPrefix(header, "Bearer ")
+		if !found || token == "" {
+			http.Error(w,
+				"missing bearer token", http.StatusUnauthorized)
+			return
+		}
+
+		claims, err := parseToken(token)
+		if err != nil {
+			http.Error(w,
+				"invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), userContextKey, claims)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+Armazenar as claims analisadas no contexto da requisição permite que handlers posteriores leiam `r.Context().Value(userContextKey)` sem analisar o token novamente.
+
+---
+
+## Exemplo do Mundo Real: Login e Requisição Autenticada
+
+**Requisição de login:**
+
+```http
+POST /login HTTP/1.1
+Content-Type: application/json
+
+{"email": "ada@example.com", "password": "correct-horse-battery-staple"}
+```
+
+**Resposta de login:**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"access_token": "eyJhbGciOiJIUzI1NiIs...", "expires_in": 900}
+```
+
+**Requisição autenticada usando esse token:**
+
+```http
+GET /me HTTP/1.1
+Authorization: Bearer eyJhbGciOiJIUzI1NiIs...
+```
+
+---
+
+## Access Tokens e Refresh Tokens
+
+Access tokens de curta duração (minutos, não dias) limitam por quanto tempo um token roubado continua útil, mas forçar um novo login completo a cada 15 minutos é uma experiência ruim para o usuário. A solução padrão é um par de tokens: um access token de curta duração usado em cada requisição, e um refresh token de longa duração, armazenado com mais cuidado (frequentemente como um cookie HTTP-only), usado apenas para obter um novo access token de um endpoint dedicado `/token/refresh`. Refresh tokens devem ser revogáveis no servidor — armazene-os (ou seu hash) em um banco de dados para que um logout ou comprometimento possa invalidá-los imediatamente, algo que um JWT autocontido sozinho não consegue fazer.
+
+---
+
+## Uma Checklist de Segurança
+
+- **HTTPS em todo lugar**: tokens enviados por HTTP puro são trivialmente interceptados; nunca abra exceção para tráfego interno sem um motivo forte.
+- **Access tokens de curta duração** combinados com refresh tokens revogáveis.
+- **Armazene segredos na configuração, nunca no controle de versão** — carregue a chave de assinatura do JWT de uma variável de ambiente ou de um gerenciador de segredos.
+- **Limite a taxa dos endpoints de autenticação** especificamente (coberto no próximo capítulo) — endpoints de login e de refresh de token são os alvos de força bruta de maior valor.
+- **Use as flags de cookie `HttpOnly`, `Secure` e `SameSite`** se você armazenar tokens em cookies, para reduzir a exposição a XSS e CSRF.
+- **Princípio do menor privilégio**: codifique apenas o papel ou escopo que um cliente precisa, e verifique-o em cada requisição — não assuma que "tem um token válido" significa "autorizado para esta ação."
+
+<Axiom>Um token válido responde "quem é este?" — a autorização, verificada separadamente em cada requisição, responde "ele tem permissão para fazer isto?" Nunca deixe a primeira pergunta substituir a segunda.</Axiom>
+
+---
+
+## Perguntas Frequentes
+
+**Se um JWT é autocontido e não precisa de consulta ao banco de dados, por que se preocupar com refresh tokens e revogação?**
+Essa propriedade autocontida é exatamente o problema: depois que você assinou um token, não há como alcançá-lo e desassiná-lo antes que expire. Manter o access token de curta duração reduz a janela em que um token roubado é perigoso, enquanto o refresh token — que de fato vive em um banco de dados — te dá o interruptor de revogação que um JWT puro nunca pode ter sozinho.
+
+**Por que `parseToken` se dá ao trabalho de verificar `t.Method` antes de retornar a chave de assinatura — a verificação da assinatura não basta?**
+Não, e este é um dos footguns mais famosos do JWT. Um cliente malicioso pode fabricar manualmente um token que declara `alg: none` ou troca para uma família de algoritmos diferente, e um verificador que confia no próprio header do token para escolher o algoritmo pode ser enganado a pular a validação por completo. Confirmar `*jwt.SigningMethodHMAC` dentro da função de chave, como mostrado neste capítulo, força o servidor — e não o token — a decidir qual algoritmo é aceitável.
+
+**`bcrypt.DefaultCost` é bom o suficiente para produção, ou devo aumentá-lo?**
+`DefaultCost` (10) é um piso razoável, não um teto — é um ponto de equilíbrio deliberado escolhido anos atrás, e o hardware só ficou mais rápido desde então. Aumentar o fator de custo torna a força bruta de um hash roubado mais cara ao preço de logins um pouco mais lentos, então vale a pena fazer benchmarks no seu hardware real de produção em vez de assumir que o padrão é à prova de futuro para sempre.
+
+**Por que armazenar a chave de assinatura do JWT em uma variável de ambiente em vez de simplesmente codificá-la no código como o exemplo faz?**
+O `signingKey = []byte("replace-with-a-real-secret-from-config")` do exemplo é um placeholder, não uma sugestão — qualquer coisa commitada no controle de versão fica permanentemente comprometida no momento em que o repositório é, mesmo que seja rotacionada depois. Carregá-la de uma variável de ambiente ou de um gerenciador de segredos significa que a chave pode ser rotacionada sem mudança de código e nunca aparece em um diff.
+
+**Minha API já verifica que um token é válido — ainda preciso de verificações de autorização separadas?**
+Sim, e esta é exatamente a armadilha sobre a qual o axioma de fechamento do capítulo alerta. Um token válido prova apenas quem é o chamador; um usuário logado com um token válido ainda pode tentar ler o pedido de outra pessoa ou chamar um endpoint exclusivo de admin, então cada handler precisa da sua própria verificação de "este usuário tem permissão para fazer esta coisa específica" em vez de tratar autenticação como substituta da autorização.
+
+A seguir, veremos como defender esses mesmos endpoints contra abuso no nível do tráfego: limitação de taxa, CORS e o papel de um API gateway.

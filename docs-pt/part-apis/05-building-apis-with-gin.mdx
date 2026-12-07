@@ -1,0 +1,276 @@
+---
+id: "[6.5.0]"
+title: "Construindo APIs com Gin"
+---
+
+# Construindo APIs com Gin
+
+`net/http` leva você longe, mas conforme uma API cresce — dezenas de rotas, middleware compartilhado, binding e validação de requisições em cada endpoint — o boilerplate se acumula. O Gin (`github.com/gin-gonic/gin`) é o framework web Go mais usado, construído em torno de um roteador radix-tree rápido e de uma API pequena e expressiva para handlers, middleware e binding de JSON. Este capítulo reconstrói a API de tarefas do capítulo anterior, desta vez com o Gin.
+
+---
+
+## Instalando o Gin
+
+```sh
+go get github.com/gin-gonic/gin
+```
+
+---
+
+## O Engine e as rotas básicas
+
+`gin.Default()` cria um roteador já carregado com middleware de logging e de recuperação de panic — as duas coisas que quase todo serviço quer desde o início:
+
+```go
+package main
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+)
+
+func main() {
+	r := gin.Default()
+
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	r.Run(":8080") // listens on 0.0.0.0:8080
+}
+```
+
+`gin.H` é apenas um atalho para `map[string]any` — conveniente para montar corpos JSON ad-hoc sem declarar uma struct.
+
+---
+
+## Parâmetros de rota e de query
+
+O Gin expõe parâmetros de rota via `c.Param` e parâmetros de query via `c.Query` (com um valor padrão) ou `c.DefaultQuery`:
+
+```go
+r.GET("/products/:id", func(c *gin.Context) {
+	id := c.Param("id")
+	category := c.DefaultQuery("category", "")
+	c.JSON(http.StatusOK, gin.H{"id": id, "category": category})
+})
+```
+
+A sintaxe de rotas do Gin usa `:name` para um segmento obrigatório e `*name` para um wildcard que captura o resto do caminho — funcionalmente equivalente à sintaxe `{name}` do mux da biblioteca padrão do Go 1.22+, só que com a notação própria do Gin.
+
+---
+
+## Binding e validação de JSON
+
+A camada de binding do Gin decodifica o corpo da requisição em uma struct e pode aplicar regras de validação declaradas como struct tags, com o `go-playground/validator` por baixo dos panos:
+
+```go
+type CreateTaskRequest struct {
+	Text string `json:"text" binding:"required,min=1,max=280"`
+}
+
+func createTask(c *gin.Context) {
+	var req CreateTaskRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	task := store.Create(req.Text)
+	c.JSON(http.StatusCreated, task)
+}
+```
+
+`ShouldBindJSON` retorna um erro em vez de abortar a requisição em si, o que mantém o tratamento de erros explícito e consistente com o resto do handler.
+
+---
+
+## Uma API de tarefas completa em Gin
+
+```go
+type Task struct {
+	ID   int    `json:"id"`
+	Text string `json:"text"`
+	Done bool   `json:"done"`
+}
+
+func setupRouter(store *Store) *gin.Engine {
+	r := gin.Default()
+
+	api := r.Group("/api/v1")
+	{
+		api.POST("/tasks", func(c *gin.Context) {
+			var req CreateTaskRequest
+			if err := c.ShouldBindJSON(&req); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": err.Error(),
+				})
+				return
+			}
+			c.JSON(http.StatusCreated, store.Create(req.Text))
+		})
+
+		api.GET("/tasks", func(c *gin.Context) {
+			c.JSON(http.StatusOK, store.List())
+		})
+
+		api.GET("/tasks/:id", func(c *gin.Context) {
+			id, err := strconv.Atoi(c.Param("id"))
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "invalid id",
+				})
+				return
+			}
+			task, err := store.Get(id)
+			if err != nil {
+				c.JSON(http.StatusNotFound, gin.H{
+					"error": "task not found",
+				})
+				return
+			}
+			c.JSON(http.StatusOK, task)
+		})
+
+		api.DELETE("/tasks/:id", func(c *gin.Context) {
+			id, err := strconv.Atoi(c.Param("id"))
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "invalid id",
+				})
+				return
+			}
+			if err := store.Delete(id); err != nil {
+				c.JSON(http.StatusNotFound, gin.H{
+					"error": "task not found",
+				})
+				return
+			}
+			c.Status(http.StatusNoContent)
+		})
+	}
+
+	return r
+}
+```
+
+Grupos de rotas (`r.Group("/api/v1")`) são como o Gin mantém APIs versionadas ou com namespace organizadas — toda rota registrada no grupo herda seu prefixo e qualquer middleware anexado a ele.
+
+**Requisição:**
+
+```http
+POST /api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{"text": "Learn Gin"}
+```
+
+**Resposta:**
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+
+{"id":1,"text":"Learn Gin","done":false}
+```
+
+---
+
+## Middleware personalizado
+
+Middleware no Gin é um `gin.HandlerFunc` que chama `c.Next()` para continuar a cadeia, ou a interrompe antes com `c.Abort()`. Este exemplo também usa `github.com/google/uuid` (`go get github.com/google/uuid`) para gerar um ID de requisição quando quem chamou não forneceu um:
+
+```go
+func requestID() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id := c.GetHeader("X-Request-ID")
+		if id == "" {
+			id = uuid.NewString()
+		}
+		c.Set("request_id", id)
+		c.Writer.Header().Set("X-Request-ID", id)
+		c.Next()
+	}
+}
+
+func requireAPIKey(validKey string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.GetHeader("X-API-Key") != validKey {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error": "invalid api key",
+			})
+			return
+		}
+		c.Next()
+	}
+}
+```
+
+Anexe middleware globalmente com `r.Use(requestID())`, ou restrinja-o a um único grupo: `api := r.Group("/api/v1", requireAPIKey(key))`.
+
+<DeepDive title="gin.Default() vs gin.New()">`gin.Default()` anexa automaticamente o middleware `Logger()` e o `Recovery()` — bons padrões para desenvolvimento e para a maioria dos serviços em produção. `gin.New()` entrega um engine cru, sem middleware algum, útil quando você quer controle total sobre o formato de logging ou precisa trocar por sua própria pilha de recuperação/observabilidade (por exemplo, conectando um middleware de tracing do OpenTelemetry no lugar).</DeepDive>
+
+---
+
+## Convenções de tratamento de erros
+
+Um formato consistente de erro JSON em toda a API torna o tratamento de erros no lado do cliente previsível:
+
+```go
+func abortWithError(c *gin.Context, status int, msg string) {
+	c.AbortWithStatusJSON(status, gin.H{"error": msg})
+}
+```
+
+Usar um único helper em todo lugar significa que toda resposta de erro — 400, 401, 404, 500 — tem o mesmo formato `{"error": "..."}`, que os clientes conseguem interpretar sem um switch por código de status.
+
+---
+
+## Testando um handler do Gin
+
+Handlers do Gin continuam sendo apenas funções que recebem um `*gin.Context`, então testá-los segue o mesmo padrão `httptest` do capítulo da biblioteca padrão — você não precisa subir um servidor de verdade:
+
+```go
+func TestGetTask(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := NewStore()
+	store.Create("write tests")
+
+	router := setupRouter(store)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/1", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+}
+```
+
+`gin.SetMode(gin.TestMode)` silencia o logging padrão de requisições do Gin durante os testes, e `router.ServeHTTP` conduz a requisição inteira pela pilha real de roteamento e middleware, exatamente como aconteceria em produção.
+
+---
+
+## Por que escolher o Gin
+
+O apelo do Gin é a velocidade (seu roteador é um dos mais rápidos do ecossistema Go, comparado repetidamente com alternativas em benchmarks), um enorme ecossistema de middleware (CORS, JWT, rate limiting, geração de Swagger têm todos integrações maduras com Gin) e uma API que fica próxima dos conceitos do `net/http` puro — `*gin.Context` envolve `http.ResponseWriter` e `*http.Request` em vez de escondê-los, então você pode descer para a biblioteca padrão em qualquer momento (`c.Writer`, `c.Request`) quando precisar.
+
+## Perguntas frequentes
+
+**`gin.H` é um tipo especial do Gin que eu preciso aprender, ou algo mais simples?**
+Não é nada mais que `map[string]any` com um nome mais curto — o Gin o define puramente para que você não precise digitar o tipo completo de map toda vez que montar um corpo JSON ad-hoc. Onde você vir `gin.H{"error": "..."}` neste capítulo, sinta-se livre para substituir mentalmente por um map comum; o comportamento é idêntico.
+
+**Por que `ShouldBindJSON` retorna um erro em vez de simplesmente falhar a requisição em si?**
+O Gin também tem `BindJSON`, que aborta a requisição automaticamente em caso de falha — `ShouldBindJSON` é o irmão mais explícito, devolvendo o erro para que você decida exatamente qual código de status e corpo enviar. Este capítulo usa `ShouldBindJSON` em todo lugar para que cada handler siga o mesmo formato de "verifique o erro, responda de forma consistente", que é também o motivo de existir o helper `abortWithError` mais adiante no capítulo.
+
+**Quando devo usar `gin.New()` em vez do `gin.Default()` usado em todos os exemplos aqui?**
+Fique com `gin.Default()` até ter um motivo concreto para não usá-lo — o middleware `Logger()` e o `Recovery()` que vêm inclusos são exatamente o que a maioria dos serviços quer no primeiro dia. Use `gin.New()` só quando estiver substituindo esse comportamento padrão de logging ou recuperação por outra coisa, como logging estruturado ou middleware de tracing do OpenTelemetry, já que anexar sua própria pilha em cima dos padrões do Gin significaria simplesmente rodar dois loggers ao mesmo tempo.
+
+**Minha tag de validação como `binding:"required,min=1,max=280"` parece não disparar — qual é a causa mais comum?**
+O culpado mais comum é um campo da struct que não é exportado (minúsculo) ou que não tem a tag `json` de que o Gin precisa para preenchê-lo. Verifique também o header `Content-Type` da requisição; o binding JSON do Gin só entra em ação quando o cliente realmente envia `application/json`.
+
+**Testar um handler do Gin é diferente de testar os handlers `net/http` puros do capítulo anterior?**
+Na verdade não, e essa é a questão — `router.ServeHTTP(rec, req)` conduz um `httptest.NewRecorder()` pelo roteamento e middleware do Gin exatamente como o próprio `ServeHTTP` do `net/http` faria, então o padrão que você aprendeu no capítulo da biblioteca padrão continua valendo sem mudanças. O único acréscimo específico do Gin é `gin.SetMode(gin.TestMode)`, que apenas mantém o logger de requisições do Gin quieto enquanto seus testes rodam.
+
+A seguir, vamos construir a mesma API de novo com o Fiber, um framework que segue um caminho diferente — e ainda mais rápido — construindo sobre o `fasthttp` em vez do `net/http`.

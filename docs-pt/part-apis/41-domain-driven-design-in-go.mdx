@@ -1,0 +1,388 @@
+---
+id: "[6.41.0]"
+title: "Domain-Driven Design em Go"
+---
+
+# Domain-Driven Design em Go
+
+Os capítulos 6.39 e 6.40 responderam "qual pacote pode importar qual." Este capítulo responde a uma pergunta diferente: uma vez que a sua lógica de domínio mora no próprio pacote, protegida de frameworks e bancos de dados, como você projeta os tipos *dentro* desse pacote para que as regras de negócio que eles codificam não possam ser burladas? O Domain-Driven Design (DDD) de Eric Evans é um livro grande, cheio de cerimônia de design estratégico — bounded contexts, mapas de contexto, diagramas anticlimáticos. Este capítulo pula quase tudo isso e mantém a parte que se paga imediatamente em uma API Go funcionando: entidades, objetos de valor, agregados, serviços de domínio e eventos de domínio, aplicados ao mesmo exemplo de gerenciamento de pedidos.
+
+---
+
+## Entidades vs. Objetos de Valor
+
+Uma **entidade** tem uma identidade que persiste através das mudanças — dois pedidos com conteúdo idêntico continuam sendo pedidos diferentes se tiverem IDs diferentes. Um **objeto de valor** não tem identidade própria — é definido inteiramente pelos seus campos, e dois objetos de valor com os mesmos campos são intercambiáveis.
+
+`Money` é um objeto de valor natural:
+
+```go
+// internal/domain/money.go
+package domain
+
+import "errors"
+
+type Money struct {
+	AmountCents int64
+	Currency    string
+}
+
+func NewMoney(cents int64, currency string) (Money, error) {
+	if cents < 0 {
+		return Money{}, errors.New("money: amount cannot be negative")
+	}
+	if currency == "" {
+		return Money{}, errors.New("money: currency is required")
+	}
+	return Money{AmountCents: cents, Currency: currency}, nil
+}
+
+func (m Money) Add(other Money) (Money, error) {
+	if m.Currency != other.Currency {
+		return Money{}, errors.New("money: currency mismatch")
+	}
+	return Money{AmountCents: m.AmountCents + other.AmountCents,
+		Currency: m.Currency}, nil
+}
+
+func (m Money) Multiply(qty int) Money {
+	return Money{AmountCents: m.AmountCents * int64(qty),
+		Currency: m.Currency}
+}
+```
+
+Valores `Money` nunca são mutados no lugar — toda operação retorna um novo valor. Não existe `MoneyID`; um `Money{500, "USD"}` é idêntico a qualquer outro `Money{500, "USD"}` onde quer que apareça. `Order` é a entidade: dois pedidos com exatamente os mesmos itens de linha continuam sendo pedidos diferentes porque carregam `OrderID`s diferentes.
+
+---
+
+## O Agregado: Uma Raiz, Invariantes Impostas
+
+Um **agregado** é um conjunto de entidades e objetos de valor tratado como uma unidade para fins de mudanças de dados, com uma única **raiz do agregado** que é o único objeto que código externo pode referenciar diretamente. Tudo dentro do agregado é acessado, e alterado, somente através dos métodos da raiz — nunca pegando um objeto interno e mutando-o de fora.
+
+Para o gerenciamento de pedidos, `Order` é a raiz do agregado e `OrderLine` é um objeto de valor que ela possui:
+
+```go
+// internal/domain/order.go
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type OrderStatus string
+
+const (
+	StatusPending   OrderStatus = "pending"
+	StatusPaid      OrderStatus = "paid"
+	StatusShipped   OrderStatus = "shipped"
+	StatusCancelled OrderStatus = "cancelled"
+)
+
+var (
+	ErrOrderNotPending = errors.New("order: not in pending status")
+	ErrOrderNotPaid    = errors.New("order: not in paid status")
+	ErrRefundRequired  = errors.New("order: shipped orders need a refund")
+)
+
+type OrderLine struct {
+	ProductID string
+	Quantity  int
+	UnitPrice Money
+}
+
+type Order struct {
+	id         string
+	customerID string
+	lines      []OrderLine
+	status     OrderStatus
+	events     []DomainEvent
+}
+
+func NewOrder(id, customerID string) *Order {
+	return &Order{id: id, customerID: customerID, status: StatusPending}
+}
+
+func (o *Order) ID() string          { return o.id }
+func (o *Order) Status() OrderStatus { return o.status }
+
+func (o *Order) Lines() []OrderLine {
+	out := make([]OrderLine, len(o.lines))
+	copy(out, o.lines)
+	return out
+}
+
+func (o *Order) AddLine(productID string, qty int, price Money) error {
+	if o.status != StatusPending {
+		return ErrOrderNotPending
+	}
+	if qty <= 0 {
+		return errors.New("order: quantity must be positive")
+	}
+	o.lines = append(o.lines, OrderLine{
+		ProductID: productID, Quantity: qty, UnitPrice: price,
+	})
+	return nil
+}
+
+func (o *Order) MarkPaid() error {
+	if o.status != StatusPending {
+		return ErrOrderNotPending
+	}
+	o.status = StatusPaid
+	return nil
+}
+
+func (o *Order) Ship() error {
+	if o.status != StatusPaid {
+		return ErrOrderNotPaid
+	}
+	o.status = StatusShipped
+	o.events = append(o.events, OrderShipped{
+		OrderID: o.id, ShippedAt: time.Now().UTC(),
+	})
+	return nil
+}
+
+func (o *Order) Cancel() error {
+	if o.status == StatusShipped {
+		return ErrRefundRequired
+	}
+	o.status = StatusCancelled
+	o.events = append(o.events, OrderCancelled{OrderID: o.id})
+	return nil
+}
+
+// cancelWithRefund is unexported: only the domain service in this
+// package may call it, after it has confirmed a refund succeeded.
+func (o *Order) cancelWithRefund(refundID string) {
+	o.status = StatusCancelled
+	o.events = append(o.events, OrderCancelled{
+		OrderID: o.id, RefundID: refundID,
+	})
+}
+
+func (o *Order) PullEvents() []DomainEvent {
+	events := o.events
+	o.events = nil
+	return events
+}
+```
+
+Todo campo é não exportado. Não há como, de fora deste pacote, acrescentar a `lines` ou virar `status` diretamente — os únicos pontos de entrada são `AddLine`, `MarkPaid`, `Ship` e `Cancel`, e cada um verifica a invariante pela qual é responsável antes de fazer qualquer coisa. Tentar adicionar um item de linha a um pedido cancelado não é um bug que você precisa lembrar de proteger em cada chamador — é algo impossível de contornar em tempo de compilação e um `ErrOrderNotPending` garantido se tentado, porque `lines` não pode ser alcançado de nenhuma outra forma.
+
+<Warning title="Getters que retornam slices internos diretamente vazam a invariante">`Lines()` retorna uma cópia nova, nunca o slice interno do próprio agregado. Se retornasse `o.lines` diretamente, um chamador poderia pegar esse slice e acrescentar a ele ou escrever além do seu comprimento, mutando o mesmo array subjacente que `Order` usa internamente — contornando `AddLine` e sua verificação de status por completo, sem nenhum erro de compilação para pegar isso. Sempre copie um slice (ou exponha acessores mais estreitos, de item único) antes de retorná-lo de qualquer método em uma raiz de agregado.</Warning>
+
+### Reconstruindo um Pedido a Partir do Armazenamento
+
+Todo campo de `Order` é não exportado, e `NewOrder` é o único construtor exportado — mas `NewOrder` sempre cria um pedido novinho em `StatusPending`, sem linhas e sem eventos. Isso é exatamente certo para tratar uma requisição de "fazer um pedido", e exatamente errado para um repositório carregando uma linha que já está `paid` com três itens de linha anexados: não há como, usando apenas o que foi definido até agora, código de infraestrutura fora deste pacote reconstruir um `Order` que reflita estado já persistido. `OrderRepository.FindByID` (declarado mais adiante neste capítulo) precisa fazer precisamente isso.
+
+A correção é um segundo construtor exportado, deliberadamente nomeado para sinalizar que ele pula as verificações de invariante que `NewOrder` impõe:
+
+```go
+// internal/domain/order.go (continued)
+
+// Rehydrate reconstructs an Order from already-persisted data. Unlike
+// NewOrder, it does not start a fresh order lifecycle — it trusts the
+// caller (a repository adapter) to supply state that was already valid
+// when it was saved. Application code placing a new order must still go
+// through NewOrder and AddLine.
+func Rehydrate(
+	id, customerID string,
+	status OrderStatus,
+	lines []OrderLine,
+	events []DomainEvent,
+) *Order {
+	return &Order{
+		id:         id,
+		customerID: customerID,
+		status:     status,
+		lines:      lines,
+		events:     events,
+	}
+}
+```
+
+`Rehydrate` ainda mora dentro do pacote `domain`, então consegue alcançar os campos não exportados diretamente — nada nele enfraquece a regra "só métodos exportados podem mudar um `Order`" para código fora deste pacote, já que `Rehydrate` só deve ser chamado uma vez, no momento da carga, por um adaptador de repositório remontando uma linha em que ele já confia. O capítulo 6.42 mostra o adaptador Postgres que o chama.
+
+<DeepDive title="Por que não simplesmente exportar os campos da struct?">Exportar `ID`, `CustomerID`, `Status` e assim por diante deixaria um repositório defini-los diretamente, mas também deixaria todo outro chamador na base de código defini-los diretamente — exatamente o buraco que o design de campos não exportados deste capítulo tenta fechar. `Rehydrate` abre uma porta mais estreita: uma função, com um nome que diz "isto é reconstrução, não um pedido novo", em vez de todos os campos de uma struct abertos para qualquer um mutar.</DeepDive>
+
+### Testando um Agregado Com Nada Além de `go test`
+
+Como toda regra acima mora dentro do próprio `Order`, com dependências de nada além da biblioteca padrão, as invariantes do agregado podem ser testadas sem um repositório, uma porta ou um único mock — nenhum adaptador em memória do capítulo 6.40 é necessário, porque não há I/O para simular em primeiro lugar:
+
+```go
+// internal/domain/order_test.go
+package domain_test
+
+import (
+	"testing"
+
+	"ordermgmt/internal/domain"
+)
+
+func TestOrder_CannotAddLineAfterCancel(t *testing.T) {
+	order := domain.NewOrder("order-1", "cust-1")
+	price, _ := domain.NewMoney(1000, "USD")
+
+	if err := order.Cancel(); err != nil {
+		t.Fatalf("cancel failed: %v", err)
+	}
+
+	err := order.AddLine("product-1", 1, price)
+	if err != domain.ErrOrderNotPending {
+		t.Fatalf("want ErrOrderNotPending, got %v", err)
+	}
+}
+
+func TestOrder_CannotShipWithoutPayment(t *testing.T) {
+	order := domain.NewOrder("order-1", "cust-1")
+
+	err := order.Ship()
+	if err != domain.ErrOrderNotPaid {
+		t.Fatalf("want ErrOrderNotPaid, got %v", err)
+	}
+}
+```
+
+Esses testes rodam mais rápido que os do capítulo 6.40, porque nem precisam de um adaptador em memória no lugar de um repositório — o agregado sob teste não tem colaborador nenhum. Esta é a camada mais interna da pirâmide de testes para a qual todo este arco de quatro capítulos vem construindo: testes de domínio puros não precisando de nada, testes de caso de uso precisando de fakes para portas (capítulo 6.40), e um número menor de testes de adaptador precisando da maquinaria real de Postgres ou HTTP (capítulo 6.42).
+
+Isso também é um sinal útil para fronteiras de agregado: se testar uma regra de repente parece precisar de um segundo agregado carregado junto com `Order`, muitas vezes é sinal de que a fronteira está mal desenhada, não de que o teste precisa de mais preparação. Mudanças de preço de um agregado `Product`, por exemplo, não deveriam exigir carregar todo `Order` que referenciou aquele produto no momento da compra — e é exatamente por isso que `OrderLine.UnitPrice` é capturado como valor `Money` no momento em que uma linha é adicionada, e não consultado ao vivo em `Product` a cada leitura. Agregados que permanecem pequenos e autocontidos continuam fáceis de testar assim; agregados que crescem para referenciar vários outros geralmente deixam de ser.
+
+---
+
+## Serviços de Domínio: Lógica Que Não Pertence a Uma Única Entidade
+
+Cancelar um pedido enviado precisa de um reembolso antes — e processar um reembolso não é algo que o próprio `Order` consegue fazer; exige chamar um gateway de pagamento, que é exatamente o tipo de dependência que uma entidade de domínio nunca deve ter (a regra de dependências apontando para dentro do capítulo 6.39 de novo). É para isso que serve um **serviço de domínio**: um pedaço de lógica de negócio que abrange mais de uma coisa, expresso como função simples ou struct pequena, ainda morando no pacote de domínio, ainda livre de framework — sua dependência é uma interface definida pelo domínio, não um framework.
+
+```go
+// internal/domain/refund_service.go
+package domain
+
+import "context"
+
+type Refunder interface {
+	Refund(ctx context.Context, orderID string) (refundID string, err error)
+}
+
+type CancellationService struct {
+	Refunder Refunder
+}
+
+func (s *CancellationService) CancelShippedOrder(
+	ctx context.Context, o *Order,
+) error {
+	if o.Status() != StatusShipped {
+		return o.Cancel()
+	}
+	refundID, err := s.Refunder.Refund(ctx, o.ID())
+	if err != nil {
+		return err
+	}
+	o.cancelWithRefund(refundID)
+	return nil
+}
+```
+
+`Refunder` é uma porta no sentido do capítulo 6.40, pertencente ao próprio pacote de domínio em vez do pacote de caso de uso, porque a regra que ela protege ("pedidos enviados precisam de um reembolso confirmado antes de cancelar") é lógica de domínio, não orquestração de aplicação. O caso de uso que trata uma requisição HTTP de cancelamento chama `CancellationService.CancelShippedOrder`, que chama o `cancelWithRefund` privado — um método que código chamador comum não consegue alcançar diretamente, só este serviço confiável no mesmo pacote consegue.
+
+---
+
+## Eventos de Domínio
+
+`Ship()` e `Cancel()` acima ambos acrescentam a `o.events` — fatos pequenos e imutáveis sobre o que já aconteceu, não comandos:
+
+```go
+// internal/domain/events.go
+package domain
+
+import "time"
+
+type DomainEvent interface {
+	EventName() string
+}
+
+type OrderShipped struct {
+	OrderID   string
+	ShippedAt time.Time
+}
+
+func (OrderShipped) EventName() string { return "OrderShipped" }
+
+type OrderCancelled struct {
+	OrderID  string
+	RefundID string
+}
+
+func (OrderCancelled) EventName() string { return "OrderCancelled" }
+```
+
+O caso de uso que chama `order.Ship()`, depois salva o pedido, depois chama `order.PullEvents()` e entrega cada um a uma porta `EventPublisher` — esta é a mesma porta de publicação introduzida no capítulo 6.40 — é exatamente a costura onde o capítulo 6.23, de webhooks e design orientado a eventos, retoma: um evento de domínio `OrderShipped`, publicado internamente, é um payload natural para um webhook de saída para a integração de um cliente, sem acoplamento entre "o agregado decidiu que foi enviado" e "algum outro sistema ficou sabendo."
+
+```go
+// internal/usecase/ship_order.go (excerpt)
+if err := order.Ship(); err != nil {
+	return err
+}
+if err := repo.Save(ctx, order); err != nil {
+	return err
+}
+for _, event := range order.PullEvents() {
+	if err := publisher.Publish(ctx, event); err != nil {
+		return err
+	}
+}
+```
+
+A interface de repositório, expressa em termos de domínio em vez de SQL bruto, é o que torna o próprio agregado persistível sem vazar seus internos:
+
+```go
+// internal/domain/repository.go
+package domain
+
+import "context"
+
+type OrderRepository interface {
+	NextID(ctx context.Context) (string, error)
+	FindByID(ctx context.Context, id string) (*Order, error)
+	Save(ctx context.Context, o *Order) error
+}
+```
+
+Sem `Scan`, sem `*sql.Rows`, sem nomes de tabela — a interface fala `Order`, porque o adaptador que a implementa (o capítulo 6.42 constrói a versão Postgres) é responsável por traduzir de e para linhas, não o contrário.
+
+<DeepDive title="Por que a linguagem ubíqua importa na prática">DDD chama isso de "linguagem ubíqua" (ubiquitous language) — as mesmas palavras que um gerente de produto, um engenheiro de suporte e o código usam para o mesmo conceito. Parece conselho de processo, mas tem um retorno direto e sem graça em Go: nomeie o tipo `Order`, não `OrderDTO`, `OrderRow` ou `OrderModel`. Quando um ticket de suporte diz "o pedido não vai ser enviado", e o código tem um tipo literalmente chamado `Order` com um método literalmente chamado `Ship`, a distância entre o relato de bug e as quinze linhas de código relevantes é quase zero. No momento em que uma base de código tem `Order` (domínio), `OrderEntity` (ORM) e `OrderResponse` (API) todos descrevendo a mesma coisa com três nomes diferentes, toda conversa sobre ela precisa de um passo de tradução, e é nesse passo de tradução que os bugs se escondem.</DeepDive>
+
+<Axiom>O trabalho de um agregado é tornar estados inválidos irrepresentáveis através da fronteira do próprio pacote, não confiar que todo chamador lembre das regras.</Axiom>
+
+---
+
+## Perguntas Frequentes
+
+**Por que `Lines()` copia o slice em vez de simplesmente retornar `o.lines` diretamente — isso não é desperdício?**
+Custa uma pequena alocação para fechar um buraco muito maior: se `Lines()` devolvesse o slice interno do próprio agregado, um chamador poderia acrescentar a ele ou sobrescrever um elemento no lugar, mutando o estado interno de `Order` sem nunca passar por `AddLine` e sua verificação de status pendente. O aviso no início do capítulo chama atenção especificamente para isso porque é um erro fácil de cometer — o código compila bem dos dois jeitos, e só uma cópia realmente protege a invariante.
+
+**Por que `cancelWithRefund` existe como método não exportado em vez de simplesmente fazer `Cancel` tratar o reembolso sozinho?**
+Porque `Order` não pode chamar um gateway de pagamento — isso violaria a mesma regra de dependência apontando para dentro do capítulo 6.39, só aplicada uma camada mais fundo. `cancelWithRefund` é deliberadamente não exportado para que só `CancellationService`, morando no mesmo pacote, consiga alcançá-lo depois de confirmar que um reembolso realmente deu certo; nada fora do pacote de domínio pode pular esse passo de confirmação e cancelar um pedido enviado de graça.
+
+**`Refunder` é o mesmo tipo de coisa que uma porta da Arquitetura Hexagonal do capítulo 6.40?**
+Sim, mecanicamente idêntica — é uma interface que a camada de domínio define e algo fora dela implementa. O que difere é a posse: `Refunder` mora no próprio pacote `domain`, e não em `usecase`, porque a regra que ela protege ("um pedido enviado precisa de um reembolso confirmado antes de cancelar") é lógica de domínio, não orquestração de aplicação. As portas do capítulo 6.40 moravam quase todas uma camada mais para fora, na fronteira do caso de uso.
+
+**Por que os testes de agregado deste capítulo não precisam de nenhum dos adaptadores em memória do capítulo 6.40?**
+Porque `Order` não tem colaborador nenhum — toda regra que ele impõe (`ErrOrderNotPending`, `ErrOrderNotPaid`) mora dentro dos próprios métodos, operando só sobre seus próprios campos não exportados. Esse é o ponto inteiro de empurrar invariantes para dentro do agregado: a camada mais interna da pirâmide de testes que este arco vem construindo precisa de nada além de `go test`, enquanto testes de caso de uso ainda precisam de fakes para portas e testes de adaptador ainda precisam da maquinaria real de Postgres ou HTTP.
+
+**Por que `OrderRepository.FindByID` não pode simplesmente chamar `NewOrder` e depois usar os métodos exportados para restaurar o resto do estado?**
+Porque os métodos exportados todos impõem uma transição de status, não uma atribuição direta — `MarkPaid` só funciona a partir de `StatusPending`, e não há jeito exportado de anexar um lote de `OrderLine`s já existentes sem percorrer a verificação de pendência do `AddLine` uma por vez, o que é tanto desajeitado quanto errado para o caso de carregar um pedido que já está `shipped` com linhas que eram válidas no momento em que foram salvas. `Rehydrate` existe precisamente porque reconstrução é uma operação diferente de fazer um pedido novo, com regras diferentes, e fingir o contrário reutilizando `NewOrder` e os métodos de transição ou falharia de vez ou silenciosamente rodaria regras de negócio de novo contra dados que já passaram por elas uma vez.
+
+**O que há de realmente errado em ter `Order`, `OrderEntity` e `OrderResponse` todos descrevendo o mesmo pedido em uma única base de código?**
+Nada quebra, mas toda conversa sobre esse pedido agora precisa de um passo de tradução mental entre três nomes para uma ideia — e é exatamente nesse passo de tradução que os bugs se escondem, como diz o aprofundamento sobre linguagem ubíqua acima. Quando um ticket de suporte diz "o pedido não vai ser enviado" e o código tem um tipo chamado `Order` com um método chamado `Ship`, a distância entre o relato e o código relevante é quase zero; três nomes concorrentes alargam essa distância toda vez.
+
+---
+
+## Principais Aprendizados
+
+- Entidades têm identidade que persiste através da mudança; objetos de valor (`Money`, `OrderLine`) são definidos inteiramente pelos seus campos e são mais seguros como imutáveis.
+- Uma raiz de agregado (`Order`) é o único objeto que código externo referencia diretamente — invariantes são impostas pelos seus métodos exportados, nunca por mutação externa dos seus campos, e é por isso que todo campo de `Order` aqui é não exportado.
+- Um serviço de domínio (`CancellationService`) guarda lógica que abrange mais de uma entidade ou precisa de uma dependência externa, expressa através de uma interface pertencente ao domínio (`Refunder`), nunca de um framework ou SDK concreto.
+- Eventos de domínio (`OrderShipped`, `OrderCancelled`) são fatos registrados pelo agregado e drenados pelo caso de uso após um salvamento bem-sucedido — a ponte natural para os padrões de webhook e orientados a eventos do capítulo 6.23.
+- Uma interface de repositório em termos de domínio (retornando `*Order`, não `*sql.Rows`) mantém detalhes de persistência fora do tipo que engenheiros de suporte, gerentes de produto e outros desenvolvedores todos precisam ler da mesma forma.
+- `NewOrder` não consegue reconstruir um `Order` já persistido porque suas verificações de invariante assumem um pedido novo — `Rehydrate` é um segundo construtor exportado, mais estreito, que deixa um adaptador de repositório reconstruir estado a partir do armazenamento sem rodar de novo (nem ser bloqueado por) essas verificações.

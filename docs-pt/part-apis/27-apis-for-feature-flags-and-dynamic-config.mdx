@@ -1,0 +1,215 @@
+---
+id: "[6.27.0]"
+title: "APIs para Feature Flags e Configuração Dinâmica"
+---
+
+# APIs para Feature Flags e Configuração Dinâmica
+
+Todo deploy costumava significar “este código agora está no ar para todo mundo”. Feature flags desacoplam essas duas coisas: o código pode ser implantado desligado e ativado para 1% dos usuários, depois 50%, depois todo mundo — ou desligado de volta na hora se algo parecer errado, sem um deploy de rollback. Este capítulo cobre os dois extremos desse espectro: um sistema de flags minimalista, faça-você-mesmo, que você monta em uma tarde, e a integração com um serviço dedicado de flags (Unleash) quando suas necessidades superarem isso.
+
+## O mais simples que funciona
+
+No fundo, uma feature flag é um booleano com nome (ou, mais útil, um booleano com nome avaliado por usuário) que seu código consulta antes de ramificar. Uma versão faça-você-mesmo apoiada em um map compartilhado e atualizada periodicamente a partir de um banco de dados costuma ser tudo o que uma equipe pequena precisa:
+
+```go
+package main
+
+import (
+	"database/sql"
+	"log"
+	"sync"
+	"time"
+)
+
+type FlagStore struct {
+	mu     sync.RWMutex
+	flags  map[string]bool
+	config RuntimeConfig
+}
+
+func (s *FlagStore) IsEnabled(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.flags[name]
+}
+
+func (s *FlagStore) refresh(db *sql.DB) {
+	rows, err := db.Query(`SELECT name, enabled FROM feature_flags`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	next := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		var enabled bool
+		if err := rows.Scan(&name, &enabled); err != nil {
+			log.Printf("scan feature flag row: %v", err)
+			return
+		}
+		next[name] = enabled
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("iterate feature flag rows: %v", err)
+		return
+	}
+
+	s.mu.Lock()
+	s.flags = next
+	s.mu.Unlock()
+}
+
+func (s *FlagStore) startPolling(db *sql.DB, interval time.Duration) {
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			s.refresh(db)
+		}
+	}()
+}
+```
+
+O `sync.RWMutex` importa aqui: `IsEnabled` é chamado em toda requisição que passa por um caminho de código marcado por flag, potencialmente milhares de vezes por segundo, enquanto `refresh` só roda a cada poucos segundos — um `RWMutex` deixa todas essas leituras seguirem em paralelo e só bloqueia por um instante durante a troca periódica. Handlers consultam flags direto no código:
+
+```go
+func checkoutHandler(w http.ResponseWriter, r *http.Request) {
+	if flags.IsEnabled("new-checkout-flow") {
+		newCheckout(w, r)
+		return
+	}
+	legacyCheckout(w, r)
+}
+```
+
+## Rollout por usuário, não só liga/desliga
+
+Um interruptor plano de liga/desliga raramente basta — normalmente você quer “10% dos usuários” ou “usuários da coorte beta”, o que significa que a decisão precisa ser uma função determinística do usuário, não um cara-ou-coroa reavaliado a cada requisição (senão o mesmo usuário alterna entre o comportamento antigo e o novo a cada carregamento de página). Fazer o hash do ID do usuário junto com o nome da flag dá uma resposta estável e uniformemente distribuída:
+
+```go
+import (
+	"crypto/sha256"
+	"encoding/binary"
+)
+
+func isEnabledForUser(flagName, userID string, rolloutPercent int) bool {
+	h := sha256.Sum256([]byte(flagName + ":" + userID))
+	bucket := binary.BigEndian.Uint32(h[:4]) % 100
+	return int(bucket) < rolloutPercent
+}
+```
+
+Como o hash é determinístico, `alice` sempre cai no mesmo bucket para `new-checkout-flow`, não importa qual servidor atenda a requisição dela nem quantas vezes ela recarregue — a porcentagem do rollout pode subir ao longo de dias sem que a experiência de nenhum usuário fique oscilando.
+
+<Warning title="Uma flag ligada para sempre é só código morto com etapas extras">As flags se acumulam rápido, e um ramo `if` que ninguém nunca desliga de volta vira complexidade permanente que ninguém ousa apagar. Trate toda flag como tendo um tempo de vida esperado — quando um rollout chega a 100% e fica lá por uma sprint ou duas, remova a flag e o caminho de código antigo na mesma mudança.</Warning>
+
+## Recorrendo a um serviço dedicado
+
+Quando você precisa de logs de auditoria de quem mudou uma flag e quando, de agendar mudanças, ou de regras de segmentação mais complexas que um rollout percentual (usuários de uma região específica, em um plano específico), um serviço dedicado de flags se paga. O Unleash é open-source, pode ser auto-hospedado e tem um cliente Go oficial, `github.com/Unleash/unleash-client-go`:
+
+```go
+import "github.com/Unleash/unleash-client-go/v4"
+
+func initUnleash() error {
+	return unleash.Initialize(
+		unleash.WithAppName("my-api"),
+		unleash.WithUrl("https://unleash.internal/api"),
+		unleash.WithListener(&unleash.DebugListener{}),
+	)
+}
+
+func checkoutHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := unleash.Context{UserId: currentUserID(r)}
+	if unleash.IsEnabled("new-checkout-flow", unleash.WithContext(ctx)) {
+		newCheckout(w, r)
+		return
+	}
+	legacyCheckout(w, r)
+}
+```
+
+O cliente consulta o servidor do Unleash periodicamente e cacheia as definições das flags localmente, então as chamadas a `IsEnabled` são verificações rápidas em memória — a ida e volta pela rede até o Unleash acontece em segundo plano, não no caminho crítico da requisição, o que é o mesmo desenho da versão faça-você-mesmo com polling acima, só que com um motor de regras muito mais rico (região, plano, porcentagem e combinações dos três) por trás.
+
+## Configuração dinâmica além de booleanos
+
+A mesma infraestrutura que liga e desliga features é um lugar natural para outros valores que precisam mudar sem deploy — o timeout de uma API de terceiros, um número de retries, um tamanho máximo de página. Modele esses valores do mesmo jeito: uma struct de configuração tipada, atualizada no mesmo loop de polling, lida por meio de um método de acesso em vez de chamadas espalhadas de `os.Getenv` que só são avaliadas uma vez na inicialização do processo:
+
+```go
+type RuntimeConfig struct {
+	MaxPageSize       int
+	DownstreamTimeout time.Duration
+}
+
+// refreshConfig loads the current config row on the same polling cadence as
+// refresh above, and populates the config field added to FlagStore's struct
+// definition earlier in this chapter.
+func (s *FlagStore) refreshConfig(db *sql.DB) {
+	var cfg RuntimeConfig
+	var timeoutMs int
+	row := db.QueryRow(`SELECT max_page_size, downstream_timeout_ms
+		FROM runtime_config WHERE id = 1`)
+	if err := row.Scan(&cfg.MaxPageSize, &timeoutMs); err != nil {
+		return
+	}
+	cfg.DownstreamTimeout = time.Duration(timeoutMs) * time.Millisecond
+
+	s.mu.Lock()
+	s.config = cfg
+	s.mu.Unlock()
+}
+
+func (s *FlagStore) Config() RuntimeConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.config
+}
+```
+
+Chame `refreshConfig` a partir de `startPolling` junto com `refresh`, para que tanto as flags quanto a configuração fiquem atualizadas no mesmo intervalo.
+
+## Expondo o estado das flags pela sua própria API
+
+Clientes de frontend e apps mobile muitas vezes precisam saber quais flags se aplicam ao usuário atual antes de renderizar qualquer coisa, o que significa que seu sistema de flags precisa do próprio endpoint de leitura em vez de exigir que todo cliente embuta uma biblioteca de polling:
+
+```go
+func flagsHandler(w http.ResponseWriter, r *http.Request) {
+	userID := currentUserID(r)
+	active := map[string]bool{
+		"new-checkout-flow": isEnabledForUser(
+			"new-checkout-flow", userID, 25,
+		),
+		"dark-mode-default": isEnabledForUser(
+			"dark-mode-default", userID, 100,
+		),
+	}
+	writeJSON(w, http.StatusOK, active)
+}
+```
+
+Um cliente mobile que busca isso uma vez na abertura do app e cacheia para a sessão evita consultar flags a cada renderização de tela, e ainda assim pega mudanças na próxima abertura ou em um refresh periódico — um trade-off razoável entre frescor e não martelar o endpoint de flags a cada navegação.
+
+<DeepDive title="Checagens de flag no servidor e no cliente precisam concordar">Se uma página de checkout renderiza diferente com base em uma flag avaliada no cliente, mas o endpoint da API de checkout avalia a mesma flag de forma independente, o usuário pode acabar com uma UI do fluxo novo enviando para uma API que ainda roda o antigo. Avalie a flag uma vez por requisição, o mais perto possível do início da requisição, e passe a decisão resolvida adiante em vez de rechecá-la em vários lugares que poderiam discordar.</DeepDive>
+
+## Testando com flags no código
+
+Flags multiplicam o número de caminhos de código que seus testes precisam cobrir — um handler de checkout com uma flag tem dois comportamentos para verificar, e um handler com três flags independentes tem até oito. Mantenha isso administrável testando a lógica dependente de flag isolada da avaliação de flag em si: extraia `newCheckout` e `legacyCheckout` como funções que não dependem de `FlagStore` de jeito nenhum, e teste cada uma diretamente, reservando um conjunto bem menor de testes para `IsEnabled` e para o `if` de roteamento que escolhe entre elas.
+
+## Perguntas Frequentes
+
+**Por que fazer hash do ID do usuário com o nome da flag em vez de simplesmente gerar um número aleatório para decidir o rollout?**
+Um número aleatório novo a cada requisição significa que o mesmo usuário poderia ver o novo fluxo de checkout em um carregamento de página e o antigo no seguinte, o que é uma experiência confusa e às vezes quebrada. Fazer hash de `flagName + ":" + userID` com SHA-256 dá um bucket determinístico, então `alice` sempre cai do mesmo lado da porcentagem de rollout para aquela flag específica, não importa qual servidor atenda a requisição dela.
+
+**Por que `IsEnabled` usa um `RWMutex` em vez de um `Mutex` simples?**
+Porque aqui as leituras superam em muito as escritas — `IsEnabled` é chamado potencialmente em toda requisição que toca um caminho com flag, enquanto `refresh` só troca o map a cada poucos segundos, no intervalo de polling. Um `RWMutex` deixa todas essas leituras frequentes seguirem em paralelo e só bloqueia brevemente durante a escrita rara, que um `Mutex` simples serializaria sem necessidade.
+
+**Quando devo sair do `FlagStore` faça-você-mesmo para algo como o Unleash?**
+Quando você precisa de coisas que a abordagem de map com polling não expressa direito — logs de auditoria de quem ligou ou desligou uma flag e quando, mudanças agendadas, ou regras de segmentação mais ricas que um rollout percentual, como “usuários na UE no plano enterprise”. Os dois desenhos têm o mesmo formato (consultar periodicamente, cachear localmente, avaliar em memória), então trocar depois não significa rearquitetar seus handlers, só trocar o que está por trás de `IsEnabled`.
+
+**Qual é o risco de checar uma feature flag no meu código de frontend e de novo na API que o sustenta?**
+As duas checagens podem discordar — uma UI renderizada com o novo fluxo de checkout habilitado pode enviar para um endpoint de API que avaliou a mesma flag de forma independente e obteve o comportamento antigo, já que o momento da avaliação, o cache ou as regras de segmentação podem divergir entre os dois. Avalie a flag uma vez, o mais cedo possível na requisição, e passe a decisão resolvida adiante em vez de rechecá-la em vários lugares.
+
+**Meu código não vai acabar cheio de flags cujo propósito ninguém lembra?**
+Vai, se ninguém tratar flags como temporárias — é a armadilha que o capítulo aponta explicitamente: um ramo `if` deixado para sempre é código morto com etapas extras. Dê a cada flag um tempo de vida esperado e, quando um rollout estiver parado em 100% por uma sprint ou duas, apague a flag e o caminho de código antigo na mesma mudança, em vez de deixá-los se arrastando.
+
+<Axiom>Uma feature flag é um valor de configuração com exatamente dois estados; quando você constrói a maquinaria para mudar um valor com segurança sem deploy, você construiu a maquinaria para todos eles.</Axiom>

@@ -1,0 +1,182 @@
+---
+id: "[6.18.0]"
+title: "Rate Limiting Avançado de API e Antiabuso"
+---
+
+# Rate Limiting Avançado de API e Antiabuso
+
+O rate limiting de um capítulo anterior usava um `rate.Limiter` em memória por cliente — o suficiente para uma única instância, mas desmorona no momento em que você roda mais de uma, já que cada instância controla seus próprios limites de forma independente. Este capítulo cobre rate limiting distribuído, limites por nível e os padrões de antiabuso mais amplos que vão além da simples contagem de requisições.
+
+---
+
+## Por que a limitação em memória desmorona em escala
+
+Com 3 réplicas atrás de um load balancer, e um limite por cliente de 5 requisições/segundo aplicado com um mapa de `rate.Limiter` em memória, um cliente martelando a API pode na verdade passar até 15 requisições/segundo — um terço caindo em cada instância, cada uma achando que o cliente está bem dentro do seu limite individual. A correção é um contador compartilhado do qual toda instância lê e no qual escreve.
+
+---
+
+## Rate limiting distribuído com Redis
+
+O Redis é o armazenamento compartilhado padrão para isso, já que é rápido o suficiente para checar em cada requisição e suporta as operações atômicas necessárias para evitar condições de corrida entre instâncias que checam e incrementam um contador concorrentemente.
+
+Um contador de janela fixa usando `INCR` e `EXPIRE`, via `github.com/redis/go-redis/v9`:
+
+```go
+import (
+	"context"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func allow(
+	ctx context.Context, rdb *redis.Client, key string,
+	limit int, window time.Duration,
+) (bool, error) {
+	count, err := rdb.Incr(ctx, key).Result()
+	if err != nil {
+		return false, err
+	}
+	if count == 1 {
+		rdb.Expire(ctx, key, window)
+	}
+	return count <= int64(limit), nil
+}
+```
+
+```go
+allowed, err := allow(r.Context(), rdb, "ratelimit:"+apiKey, 100, time.Minute)
+if err != nil {
+	// fail open or closed depending on your risk tolerance — see below
+}
+if !allowed {
+	http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+	return
+}
+```
+
+`INCR` é atômico no Redis mesmo sob acesso concorrente pesado de múltiplas instâncias da API, e definir a expiração da chave apenas no primeiro incremento (`count == 1`) transforma isso em um contador simples de janela fixa que reinicia a cada `window`. Para um limite mais suave e preciso que não permita uma rajada de `2 * limit` bem na virada de uma janela, um log de janela deslizante (guardando timestamps em um sorted set e descartando os mais antigos que a janela) ou um script Lua implementando token bucket atomicamente do lado do Redis são os upgrades usuais — bibliotecas como `github.com/go-redis/redis_rate` empacotam essa lógica de token bucket para você.
+
+<Warning title="Decida explicitamente: fail open ou fail closed">Se o Redis estiver inacessível, o que deve acontecer com a requisição? Falhar aberto (fail open, deixar passar) prioriza a disponibilidade, mas desativa temporariamente seu rate limiting exatamente quando algo já está dando errado. Falhar fechado (fail closed, rejeitar) prioriza a proteção, mas transforma uma indisponibilidade do Redis em uma indisponibilidade total da API. A maioria das APIs públicas falha aberto durante um breve soluço do Redis e dispara alertas em alto volume, já que um minuto desprotegido costuma ser um risco menor do que uma indisponibilidade total desnecessária — mas isso é uma decisão de julgamento específica do seu modelo de ameaças, não um padrão universal.</Warning>
+
+---
+
+## Rate limits por nível
+
+Nem todo cliente deveria receber o mesmo limite. Um padrão comum faz o próprio limite depender do plano do cliente autenticado, não apenas da identidade dele:
+
+```go
+func limitFor(plan string) (limit int, window time.Duration) {
+	switch plan {
+	case "enterprise":
+		return 10000, time.Minute
+	case "pro":
+		return 1000, time.Minute
+	default:
+		return 60, time.Minute
+	}
+}
+```
+
+Combinado com o limitador distribuído acima, isso dá a cada cliente um limite proporcional ao que ele está pagando (ou ao nível de confiança que conquistou), em vez de um número único e geral para toda a API.
+
+---
+
+## Além da contagem de requisições: padrões de antiabuso
+
+O rate limiting protege contra volume; não protege contra um cliente que fica abaixo do limite mas ainda se comporta de forma maliciosa — credential stuffing em um ritmo lento e deliberado, ou scraping de conteúdo uma requisição por vez, pacientemente, por dias. Algumas camadas adicionais:
+
+### Sinalização de backoff exponencial
+
+Em vez de um `Retry-After: 1` fixo, escale a espera sugerida conforme as violações se repetem, desencorajando loops de retry apertados:
+
+```go
+violations := getViolationCount(clientKey) // tracked alongside the rate limit itself
+retryAfter := time.Duration(1<<min(violations, 6)) * time.Second
+w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+```
+
+### Circuit breakers para proteção a jusante
+
+O rate limiting protege sua API dos clientes; um circuit breaker protege sua API (e quem a chama) de uma dependência a jusante em dificuldade. `github.com/sony/gobreaker` envolve uma chamada e abre o circuito depois de falhas recentes demais, falhando rápido em vez de acumular requisições lentas e fadadas ao fracasso:
+
+```go
+import "github.com/sony/gobreaker/v2"
+
+cb := gobreaker.NewCircuitBreaker[*http.Response](gobreaker.Settings{
+	Name:        "payment-provider",
+	MaxRequests: 5,
+	Timeout:     30 * time.Second,
+})
+
+resp, err := cb.Execute(func() (*http.Response, error) {
+	return httpClient.Do(req)
+})
+```
+
+Assim que a taxa de falha cruza o limiar do breaker, ele "abre" e rejeita chamadas imediatamente pela duração do `Timeout`, dando espaço para o serviço a jusante se recuperar em vez de ser atingido por uma enxurrada contínua de retries de cada uma das instâncias da sua API.
+
+### Sinais comportamentais além de IP e API key
+
+Abuso sofisticado roda IPs e API keys, então limites baseados só em identidade acabam não pegando. Sinais adicionais que valem a pena rastrear por requisição: timing de requisições incomumente regular (um script, não um humano), um endpoint de login recebendo muitos usernames distintos de uma mesma origem, ou um padrão de scraping que percorre IDs de recursos sequencialmente. Esses sinais normalmente alimentam um pipeline de detecção separado — muitas vezes construído sobre os mesmos logs estruturados do capítulo de observabilidade — em vez de uma checagem síncrona em cada requisição, já que a análise é inerentemente sobre padrões ao longo do tempo, não sobre qualquer requisição isolada.
+
+### CAPTCHA como portão direcionado, não padrão
+
+Reserve desafios de CAPTCHA para requisições que já acionaram um sinal de suspeita — logins falhos repetidos, uma taxa de requisições incomum vinda de um cliente novo — em vez de exigir um para toda requisição, o que só degrada a experiência do tráfego legítimo sem atrasar de forma significativa um atacante disposto a resolver alguns desafios.
+
+---
+
+## Exemplo do mundo real: um limite distribuído e por nível em ação
+
+**Requisição de um cliente do nível "pro", dentro do seu limite:**
+
+```http
+GET /api/v1/products HTTP/1.1
+Authorization: Bearer <pro-tier-token>
+```
+
+```http
+HTTP/1.1 200 OK
+X-RateLimit-Limit: 1000
+X-RateLimit-Remaining: 998
+```
+
+**O mesmo cliente, depois de exceder o limite:**
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 4
+X-RateLimit-Limit: 1000
+X-RateLimit-Remaining: 0
+
+{"error": "rate limit exceeded for your plan"}
+```
+
+Expor `X-RateLimit-Limit` e `X-RateLimit-Remaining` (um padrão de fato, embora não um RFC formal único) permite que clientes bem comportados se limitem proativamente em vez de descobrirem o limite só batendo em um `429`.
+
+---
+
+## Juntando tudo
+
+Um rate limiter de nível de produção combina cada peça deste capítulo: um contador apoiado no Redis para que todas as réplicas compartilhem uma única visão do uso de um cliente, limites cientes do nível para que um cliente pagante e um cliente do nível gratuito não sejam mantidos no mesmo teto, headers de resposta `X-RateLimit-*` para que clientes bem comportados possam se limitar antes de bater em um `429`, e uma resposta explícita e deliberada sobre o que acontece quando o próprio Redis fica inacessível. Nenhuma dessas peças é opcional em uma implantação multi-instância — tire o contador compartilhado e você volta à contagem a menos por instância com que este capítulo abriu; tire a decisão de fail-open/fail-closed e um soluço do Redis silenciosamente se torna ou uma indisponibilidade ou uma API totalmente aberta.
+
+## Perguntas Frequentes
+
+**Meu rate limiter em memória funcionou bem nos testes — por que um cliente de repente passou a três vezes o limite configurado em produção?**
+Quase certamente porque produção está rodando múltiplas réplicas atrás de um load balancer, exatamente o cenário com que este capítulo abre. Com 3 instâncias rastreando cada uma, de forma independente, um limite por cliente de 5 requisições/segundo em memória, um cliente pode colocar aproximadamente um terço do tráfego em cada uma, e toda instância se vê bem dentro do limite enquanto o cliente na verdade passa até 15 requisições/segundo. A correção é um contador compartilhado como o apoiado em Redis deste capítulo, não um mapa em memória maior.
+
+**Por que incrementar primeiro e só definir a expiração em `count == 1`, em vez de sempre chamar `EXPIRE` depois de cada `INCR`?**
+Porque chamar `EXPIRE` incondicionalmente ficaria reiniciando o time-to-live da chave a cada requisição, o que significa que a janela de um cliente ativo nunca fecharia de fato — o contador simplesmente continuaria deslizando para frente para sempre em vez de reiniciar a cada `window`. Definir a expiração apenas no primeiro incremento é o que transforma isso em um contador de janela fixa de verdade, com uma fronteira de reinício real.
+
+**Eu deveria sempre falhar aberto quando o Redis fica inacessível, já que o capítulo diz que a maioria das APIs públicas faz isso?**
+Não — o capítulo é explícito que essa é uma decisão de julgamento amarrada ao seu próprio modelo de ameaças, não um padrão universal. Falhar aberto mantém a API disponível mas remove temporariamente sua proteção de rate limiting exatamente no momento em que algo já está errado; falhar fechado te protege mas transforma um soluço do Redis em uma indisponibilidade total. A orientação "a maioria das APIs falha aberto e alerta em alto volume" é um ponto de partida comum, não uma regra a aplicar cegamente independentemente do que você está de fato defendendo.
+
+**Se um cliente fica abaixo do meu rate limit o tempo todo, posso assumir que não está abusando da API?**
+Não, e essa é exatamente a lacuna que a seção "Além da contagem de requisições" aborda. Credential stuffing em ritmo deliberadamente lento, ou scraping de conteúdo uma requisição por vez ao longo de dias, ambos ficam confortavelmente abaixo de um limite numérico enquanto continuam claramente maliciosos — é por isso que sinais comportamentais como timing incomumente regular, muitos usernames vindos de uma única origem, ou caminhada sequencial por IDs de recursos existem como uma camada separada da contagem de requisições.
+
+**Qual é a diferença real entre um rate limiter e um circuit breaker como o `gobreaker` — os dois não apenas rejeitam requisições?**
+Eles protegem coisas diferentes, em direções diferentes. Um rate limiter protege sua API de um cliente enviando tráfego demais; um circuit breaker protege sua API — e quem a chama — de uma dependência a jusante que já está em dificuldade, falhando rápido em vez de acumular requisições lentas e fadadas ao fracasso assim que a taxa de falha cruza um limiar. Um protege contra demanda excessiva, o outro contra uma dependência que não consegue atender demanda nenhuma no momento.
+
+Uma estratégia madura de antiabuso empilha vários desses mecanismos em vez de confiar em um só: um rate limiter distribuído e por nível como primeira linha de defesa, circuit breakers protegendo chamadas a jusante de falhas em cascata, e análise comportamental pegando padrões que ficam abaixo do limite numérico mas ainda são claramente abusivos. Nenhum deles substitui o rate limiting básico e o CORS do capítulo anterior — eles o estendem para APIs operando em uma escala onde a simples contagem por IP já não basta.
+
+Isso encerra a seção central de blocos de construção da Parte APIs — de URLs limpas passando por serialização, frameworks, recursos em tempo real, segurança, documentação, testes, versionamento, implantação, e agora proteção contra abuso em escala. Os capítulos à frente vão mais fundo em território especializado: gateways avançados, protocolos de dados alternativos, jobs em segundo plano, e as preocupações operacionais de rodar APIs Go em ambientes cada vez mais complexos, multi-tenant e distribuídos.

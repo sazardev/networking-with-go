@@ -1,0 +1,260 @@
+---
+id: "[6.7.0]"
+title: "Servindo HTML, Templates e Arquivos Estáticos"
+---
+
+# Servindo HTML, Templates e Arquivos Estáticos
+
+Nem todo servidor Go é uma API JSON pura. Às vezes você precisa renderizar uma página web de verdade — um dashboard, um painel administrativo, uma prévia de email — e servir o CSS, as imagens e o JavaScript que acompanham. A biblioteca padrão do Go cobre as duas tarefas: `html/template` para renderização segura de HTML, e os helpers de servir arquivos do `net/http` para assets estáticos.
+
+---
+
+## html/template vs text/template
+
+O Go traz dois pacotes de template com uma API quase idêntica: `text/template` e `html/template`. Para qualquer coisa que acabe em um navegador, use sempre `html/template` — ele entende contextos de HTML, CSS e JavaScript e escapa automaticamente dados não confiáveis para evitar ataques de injeção. O `text/template` não faz esse escaping e se destina a saída de texto puro (arquivos de config, emails em texto puro, geração de código).
+
+```go
+import "html/template"
+
+tmpl := template.Must(template.ParseFiles("templates/profile.html"))
+```
+
+`template.Must` entra em panic em caso de erro de parsing, o que é o comportamento certo para templates parseados uma única vez na inicialização — um arquivo de template quebrado deve falhar ruidosamente e de imediato, não na primeira requisição que esbarrar nele.
+
+---
+
+## Um Template Básico
+
+```html
+<!-- templates/profile.html -->
+<!doctype html>
+<html>
+<head><title>{{.Name}}'s Profile</title></head>
+<body>
+  <h1>{{.Name}}</h1>
+  <p>Joined: {{.JoinedAt.Format "January 2006"}}</p>
+  {{if .IsAdmin}}<p><strong>Administrator</strong></p>{{end}}
+  <ul>
+    {{range .Posts}}
+    <li>{{.}}</li>
+    {{end}}
+  </ul>
+</body>
+</html>
+```
+
+```go
+type ProfileData struct {
+	Name     string
+	JoinedAt time.Time
+	IsAdmin  bool
+	Posts    []string
+}
+
+func profileHandler(w http.ResponseWriter, r *http.Request) {
+	data := ProfileData{
+		Name:     "Ada Lovelace",
+		JoinedAt: time.Date(2024, time.March, 1, 0, 0, 0, 0, time.UTC),
+		IsAdmin:  true,
+		Posts:    []string{"Hello, world", "On analytical engines"},
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	tmpl.Execute(w, data)
+}
+```
+
+`{{.Name}}` acessa um campo, `{{if}}`/`{{range}}` cuidam de condicionais e laços, e todo valor é escapado para HTML automaticamente — se `Name` contivesse `<script>`, seria renderizado como texto escapado inofensivo, não como marcação executável.
+
+<Warning title="O escaping do html/template depende do contexto e não substitui a validação">O auto-escaping protege contra injeção de HTML/JS pela saída do template, mas não valida nem sanitiza os dados em si. Nunca confie apenas no escaping do template para tornar uma entrada não confiável "segura" para armazenamento, logging ou uso fora do template — valide e sanitize também no ponto de entrada.</Warning>
+
+---
+
+## Compondo Templates com Layouts
+
+Aplicações reais compartilham um layout (header, nav, footer) entre muitas páginas. O `html/template` dá suporte a isso com templates nomeados e `{{define}}` / `{{template}}`:
+
+```html
+<!-- templates/layout.html -->
+{{define "layout"}}
+<!doctype html>
+<html>
+<head><title>{{.Title}}</title></head>
+<body>
+  <nav>My Site</nav>
+  {{template "content" .}}
+</body>
+</html>
+{{end}}
+```
+
+```html
+<!-- templates/home.html -->
+{{define "content"}}
+<h1>Welcome, {{.Name}}</h1>
+{{end}}
+```
+
+```go
+tmpl := template.Must(template.ParseFiles(
+	"templates/layout.html", "templates/home.html",
+))
+tmpl.ExecuteTemplate(w, "layout", data)
+```
+
+`ParseGlob("templates/*.html")` é o atalho de sempre quando você tem muitas páginas, em vez de listar cada arquivo pelo nome.
+
+---
+
+## Servindo Arquivos Estáticos
+
+Para CSS, JavaScript e imagens, o `http.FileServer` combinado com o `http.StripPrefix` mapeia um prefixo de URL para um diretório no disco:
+
+```go
+mux := http.NewServeMux()
+mux.Handle("/static/", http.StripPrefix(
+	"/static/", http.FileServer(http.Dir("public")),
+))
+```
+
+Uma requisição para `/static/app.css` é servida a partir de `public/app.css`. O `StripPrefix` é essencial aqui — sem ele, o `http.FileServer` procuraria um arquivo literalmente chamado `static/app.css` dentro de `public/`.
+
+---
+
+## Embutindo Assets com embed.FS
+
+Distribuir templates e arquivos estáticos como arquivos soltos ao lado do binário é frágil — as ferramentas de deploy precisam lembrar de copiá-los. Desde o Go 1.16, o `embed.FS` os embute direto no binário compilado:
+
+```go
+import "embed"
+
+//go:embed templates/* public/*
+var assets embed.FS
+
+func main() {
+	tmpl := template.Must(template.ParseFS(assets, "templates/*.html"))
+
+	staticFS, _ := fs.Sub(assets, "public")
+	mux := http.NewServeMux()
+	mux.Handle("/static/", http.StripPrefix(
+		"/static/", http.FileServer(http.FS(staticFS)),
+	))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		tmpl.ExecuteTemplate(w, "layout", nil)
+	})
+	http.ListenAndServe(":8080", mux)
+}
+```
+
+Agora `go build` produz um único binário autocontido — nenhum diretório `templates/` ou `public/` separado precisa viajar junto com ele em produção.
+
+---
+
+## Funções Personalizadas de Template
+
+Templates podem chamar funções auxiliares além das nativas, registradas com `Funcs` antes do parsing — útil para formatação que não pertence ao próprio handler:
+
+```go
+funcMap := template.FuncMap{
+	"currency": func(cents int) string {
+		return fmt.Sprintf("$%.2f", float64(cents)/100)
+	},
+}
+
+tmpl := template.Must(
+	template.New("profile.html").
+		Funcs(funcMap).
+		ParseFiles("templates/profile.html"),
+)
+```
+
+```html
+<p>Total: {{currency .TotalCents}}</p>
+```
+
+`Funcs` precisa ser chamado antes de `ParseFiles`/`ParseGlob`, já que o parser precisa saber quais nomes de função são válidos enquanto interpreta as ações `{{...}}` do template.
+
+---
+
+## Exemplo do Mundo Real: Servindo um Dashboard
+
+**Requisição:**
+
+```http
+GET /dashboard HTTP/1.1
+Host: admin.example.com
+```
+
+**Resposta:**
+
+```http
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+
+<!doctype html>
+<html>
+<head><title>Dashboard</title></head>
+<body><h1>12 active tasks</h1></body>
+</html>
+```
+
+O CSS estático referenciado por aquela página (`<link rel="stylesheet" href="/static/dashboard.css">`) é servido pelo mesmo processo via `http.FileServer`, sem precisar de um servidor web separado.
+
+---
+
+## Servindo uma Single-Page App
+
+Se o seu front end é uma SPA JavaScript (React, Vue, Svelte), o padrão inverte um pouco: sirva os assets estáticos compilados normalmente, mas caia para o `index.html` em qualquer caminho que não seja um asset conhecido ou uma rota de API, para que o roteamento no lado do cliente funcione em um hard refresh:
+
+```go
+mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	path := filepath.Join("dist", filepath.Clean(r.URL.Path))
+	if _, err := os.Stat(path); err == nil {
+		http.ServeFile(w, r, path)
+		return
+	}
+	http.ServeFile(w, r, "dist/index.html")
+})
+```
+
+`filepath.Clean` importa aqui — sem ele, um caminho como `/../../etc/passwd` poderia escapar do diretório pretendido; sempre limpe e valide qualquer caminho fornecido pelo usuário antes de tocar no sistema de arquivos.
+
+---
+
+## Cacheando Arquivos Estáticos
+
+Navegadores e CDNs fazem cache agressivo com base nos headers de resposta, e assets estáticos — CSS, JavaScript, imagens — são exatamente o tipo de conteúdo que vale a pena cachear com força, já que raramente mudam entre deploys:
+
+```go
+func cachedStatic(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cacheControl := "public, max-age=31536000, immutable"
+		w.Header().Set("Cache-Control", cacheControl)
+		next.ServeHTTP(w, r)
+	})
+}
+
+mux.Handle("/static/", cachedStatic(
+	http.StripPrefix("/static/", http.FileServer(http.Dir("public"))),
+))
+```
+
+Um `max-age` de um ano só é seguro se o nome do arquivo mudar sempre que o conteúdo mudar — a convenção comum é acrescentar um hash de conteúdo ao nome do arquivo em tempo de build (`app.a3f9c1.css` em vez de `app.css`), de modo que um novo deploy naturalmente produza uma nova URL, em vez de depender de os clientes perceberem um arquivo alterado no mesmo caminho antigo.
+
+## Perguntas Frequentes
+
+**Usei `text/template` para uma página HTML e agora as tags `<b>` aparecem como texto literal no navegador — o que aconteceu?**
+Isso é o `text/template` fazendo exatamente o que promete: substituição pura de strings, sem nenhuma consciência de contexto HTML, CSS ou JavaScript. No momento em que a saída se destina a um navegador, troque pelo `html/template` — a API é quase idêntica, mas ele entende que está produzindo HTML e escapa valores não confiáveis automaticamente, o que também impede que um `<script>` injetado por um campo como `Name` chegue a executar.
+
+**O auto-escaping do `html/template` significa que posso pular a validação da entrada do usuário?**
+Não, e essa é exatamente a armadilha que o `<Warning>` no início do capítulo aponta. O escaping só protege o momento em que os dados são renderizados em uma página — ele não impede que dados ruins sejam armazenados, logados ou reutilizados em outro contexto que o template nem toca, então a validação de entrada ainda precisa acontecer onde os dados entram, não só onde são exibidos.
+
+**Por que `mux.Handle("/static/", ...)` precisa de `http.StripPrefix` — o `http.FileServer` não consegue descobrir o mapeamento sozinho?**
+`http.FileServer(http.Dir("public"))` mapeia os caminhos da requisição diretamente para arquivos dentro de `public/`, sem saber que a sua rota está montada sob `/static/`. Sem o `StripPrefix`, uma requisição para `/static/app.css` faria ele procurar um arquivo literalmente chamado `static/app.css` dentro de `public/`, que não existe — o `StripPrefix` remove esse segmento inicial antes que o file server sequer veja o caminho.
+
+**Por que se dar ao trabalho de usar `embed.FS` se arquivos soltos em um diretório `templates/` já funcionam bem localmente?**
+Funciona bem até o deploy, que é exatamente onde costuma quebrar — um passo de cópia é esquecido, um diretório de trabalho está errado, ou uma imagem de container não inclui o diretório que você esperava. `//go:embed` embute esses arquivos no próprio binário compilado, então `go build` produz um único artefato que garantidamente tem seus templates e assets estáticos, sem nada extra para lembrar de enviar junto.
+
+**O padrão de fallback da SPA (servir `index.html` para caminhos desconhecidos) é específico do `net/http`, ou vale também para Gin e Fiber?**
+A ideia por trás vale diretamente — sirva os assets estáticos conhecidos normalmente e caia para o `index.html` em qualquer outra coisa, para que o roteamento no lado do cliente sobreviva a um hard refresh — só a sintaxe para registrar essa rota catch-all muda entre frameworks. O único detalhe que vale manter independentemente do framework é a chamada a `filepath.Clean` antes de tocar no sistema de arquivos, já que um caminho não limpo é um risco de path traversal seja qual for o router que atendeu a requisição.
+
+Com renderização de HTML e assets estáticos cobertos, o próximo capítulo adiciona um channel ao vivo de volta ao navegador: WebSockets, para comunicação bidirecional em tempo real.

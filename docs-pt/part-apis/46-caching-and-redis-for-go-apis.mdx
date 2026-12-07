@@ -1,0 +1,221 @@
+---
+id: "[6.46.0]"
+title: "Cache e Redis para APIs em Go"
+---
+
+# Cache e Redis para APIs em Go
+
+Cada capítulo sobre banco de dados até aqui assumiu que toda requisição merece a própria ida e volta ao PostgreSQL ou ao SQLite. Para muitos endpoints isso é perfeitamente adequado — mas algumas consultas são feitas milhares de vezes por minuto para dados que quase não mudam: um catálogo de produtos, o perfil de um usuário, um ranking. Bater no banco do zero para cada uma dessas requisições é trabalho que o banco não precisava refazer. Cache é a prática de guardar uma resposta em algum lugar muito mais rápido que o banco, por exatamente todo o tempo em que essa resposta pode se permitir ficar um pouco desatualizada — e Redis é o lugar padrão onde a maioria dos serviços Go mantém essa memória.
+
+## Por Que um Cache em Memória, e Não Só um Banco Maior
+
+O Redis mantém todo o seu conjunto de dados na RAM, e é isso que faz uma busca levar microssegundos em vez dos milissegundos que custa uma consulta apoiada em disco, mesmo uma rápida. Essa velocidade vem junto de uma troca que você deveria fazer de propósito, não por acidente: a RAM é menor e mais cara que o disco, e por padrão nada no Redis tem garantia de sobreviver a um reinício. O Redis não é um segundo banco competindo com o Postgres — é uma camada deliberadamente descartável e extremamente rápida na frente de um, cujo trabalho inteiro é responder a uma pergunta antes que o banco de verdade precise.
+
+<Axiom>Um cache que nunca pode ser jogado fora com segurança e reconstruído a partir da fonte de dados real não é um cache — é um segundo banco de dados não documentado.</Axiom>
+
+## Conectando com go-redis
+
+`github.com/redis/go-redis/v9` é o cliente Go padrão para Redis — já apresentado no capítulo de visão geral dos pacotes de rede como `go-redis/redis`; o projeto desde então passou para a própria organização do Redis no GitHub, mas o caminho de import e a API descritos aqui são os atuais.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func newRedisClient(addr string) *redis.Client {
+	return redis.NewClient(&redis.Options{
+		Addr:         addr,
+		Password:     "",
+		DB:           0,
+		DialTimeout:  5 * time.Second,
+		ReadTimeout:  2 * time.Second,
+		WriteTimeout: 2 * time.Second,
+	})
+}
+
+func main() {
+	rdb := newRedisClient("localhost:6379")
+	ctx := context.Background()
+
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		fmt.Println("redis unreachable:", err)
+		return
+	}
+	fmt.Println("connected to redis")
+}
+```
+
+Toda chamada do `go-redis` recebe um `context.Context` como primeiro argumento, exatamente como as chamadas de banco dos capítulos de PostgreSQL e SQLite — a mesma propagação de cancelamento e deadline em que você já confia lá funciona de forma idêntica aqui.
+
+<Warning title="Uma chamada de cache ainda é uma ida e volta pela rede">É fácil recorrer ao Redis assumindo que ele é praticamente de graça, mas todo `Get` ou `Set` ainda atravessa a rede e paga latência real, ainda que pequena — tipicamente muito menor que uma consulta SQL, mas nunca zero. `DialTimeout`, `ReadTimeout` e `WriteTimeout` acima importam pelo mesmo motivo pelo qual `http.Client.Timeout` importava no capítulo de HTTP: uma instância de Redis inacessível ou sobrecarregada deve falhar rápido, não travar todas as requisições que tocam o cache.</Warning>
+
+## O Padrão Cache-Aside
+
+A forma mais comum de usar um cache é **cache-aside**: em uma leitura, consulte o cache primeiro; em um miss, volte ao banco de dados, depois popule o cache para que a próxima requisição seja mais rápida.
+
+```go
+func getUser(
+	ctx context.Context, rdb *redis.Client, db *pgxpool.Pool, id int64,
+) (User, error) {
+	key := fmt.Sprintf("user:%d", id)
+
+	cached, err := rdb.Get(ctx, key).Result()
+	if err == nil {
+		var u User
+		if err := json.Unmarshal([]byte(cached), &u); err == nil {
+			return u, nil // cache hit
+		}
+	}
+
+	var u User
+	row := db.QueryRow(ctx,
+		"SELECT id, name, email FROM users WHERE id = $1", id)
+	if err := row.Scan(&u.ID, &u.Name, &u.Email); err != nil {
+		return User{}, fmt.Errorf("query: %w", err)
+	}
+
+	data, _ := json.Marshal(u)
+	rdb.Set(ctx, key, data, 5*time.Minute)
+
+	return u, nil
+}
+```
+
+Duas trilhas de falha são tratadas de propósito aqui em vez de ignoradas: `rdb.Get` retornando `redis.Nil` (a chave não existe) ou qualquer outro erro caem ambas na consulta ao banco, e um valor em cache corrompido ou inesperado falha no seu `json.Unmarshal` e cai pelo mesmo caminho. Um cache pode falhar; a requisição que ele serve, não.
+
+<DeepDive title="Por que checar err == nil em vez de err == redis.Nil especificamente">`redis.Nil` é o sentinela que o `go-redis` retorna para "chave não encontrada", e uma versão mais rigorosa desta função o checaria explicitamente para distinguir "cache miss" de "Redis fora do ar". Na prática os dois casos querem o mesmo fallback — ler do banco de dados — então tratar qualquer erro como motivo para cair no fallback mantém o caminho feliz simples. A distinção importa mais para observabilidade (você ia querer uma métrica que contasse especificamente erros reais do Redis, separada dos misses comuns) do que para correção aqui.</DeepDive>
+
+**Tente Você Mesmo:** estenda isso para um pequeno handler HTTP que serve `GET /users/{id}` por esse mesmo caminho cache-aside, depois use `curl` duas vezes seguidas e observe a segunda resposta voltar consideravelmente mais rápido — a mesma comparação antes/depois que a seção de benchmarking do capítulo de Otimização de Desempenho ensina a procurar. Ainda não há arquivo de exercício incluído para este capítulo — o trecho acima é tudo o que você precisa para começar.
+
+## TTL e Por Que o Redis Não É a Fonte da Verdade
+
+O `5*time.Minute` passado para `Set` acima é um **TTL** (time to live) — depois que ele passa, o Redis apaga a chave sozinho, e a leitura seguinte simplesmente repete o caminho de miss do cache-aside. O TTL é a ferramenta principal para limitar o desatualizado: um TTL menor significa dados mais frescos e mais carga no banco; um maior significa menos carga, mas uma janela maior em que a resposta em cache pode não corresponder mais à realidade.
+
+O Redis também impõe um limite de `maxmemory` em produção, e quando o conjunto de dados atinge esse teto, uma política de eviction decide o que é descartado para abrir espaço para novas escritas — comumente `allkeys-lru` (remove a chave usada menos recentemente, independentemente de ela ter TTL) ou `volatile-lru` (remove apenas chaves que têm TTL definido, deixando intocado o que era para ser permanente). De qualquer forma, a lição é a mesma do axioma acima: tudo o que você coloca no Redis precisa ser reconstruível de outro lugar, porque o próprio Redis pode decidir esquecê-lo antes mesmo que seu TTL expire.
+
+<Warning title="A persistência do Redis (RDB/AOF) não é uma estratégia de backup para este caso de uso">O Redis pode ser configurado para tirar snapshots em disco (RDB) ou registrar cada escrita (AOF) para que um reinício não perca tudo. Isso é valioso para cargas que tratam o Redis como mais do que um cache — filas de jobs, contadores em tempo real — mas para o padrão cache-aside deste capítulo, não se apoie nisso. Perder o cache inteiro em um reinício deveria ser um não evento: a próxima requisição para cada chave segue apenas uma vez o caminho lento, apoiado no banco, e o repopula.</Warning>
+
+## Invalidando um Cache na Escrita
+
+O TTL sozinho significa que uma escrita no banco pode deixar um valor desatualizado no cache por todo o tempo de TTL que ainda resta. Sempre que um caminho de escrita é conhecido — um endpoint de update, não algum processo externo tocando o banco diretamente — invalide a chave em cache explicitamente em vez de esperar o TTL passar:
+
+```go
+func updateUserEmail(
+	ctx context.Context, rdb *redis.Client, db *pgxpool.Pool,
+	id int64, email string,
+) error {
+	_, err := db.Exec(ctx,
+		"UPDATE users SET email = $1 WHERE id = $2", email, id)
+	if err != nil {
+		return fmt.Errorf("update: %w", err)
+	}
+
+	key := fmt.Sprintf("user:%d", id)
+	if err := rdb.Del(ctx, key).Err(); err != nil {
+		// Not fatal: the stale entry just lives until its TTL expires.
+		fmt.Println("cache invalidation failed:", err)
+	}
+	return nil
+}
+```
+
+Apagar a chave em vez de tentar atualizá-la no lugar é o padrão mais seguro: recalcular e recachear o novo valor inline acopla o caminho de escrita à exata mesma lógica de serialização que o caminho de leitura usa, e qualquer divergência entre os dois se torna um bug sutil. Apagar apenas força a próxima leitura a pegar o caminho normal de miss do cache-aside e reconstruir a entrada corretamente do zero.
+
+<Axiom>Só existem mesmo dois problemas difíceis em cache: a invalidação, e se convencer de que você não precisa pensar em invalidação.</Axiom>
+
+## O Problema da Cache Stampede
+
+Imagine um valor em cache com TTL de cinco minutos que sustenta uma consulta genuinamente cara, atrás de um endpoint recebendo centenas de requisições por segundo. No instante em que essa chave expira, cada uma dessas requisições em voo dá miss no mesmo momento e todas batem no banco simultaneamente, tentando recalcular a resposta idêntica — uma **cache stampede** (também chamada de thundering herd ou dogpile). O cache, cujo propósito inteiro era proteger o banco, momentaneamente deixa as coisas piores do que não ter cache nenhum.
+
+`golang.org/x/sync/singleflight` resolve isso diretamente: ele colapsa vários chamadores concorrentes pedindo a mesma chave em uma única chamada subjacente, e entrega o único resultado de volta para todos eles.
+
+```go
+var group singleflight.Group
+
+func getUserSingleflight(
+	ctx context.Context, rdb *redis.Client, db *pgxpool.Pool, id int64,
+) (User, error) {
+	key := fmt.Sprintf("user:%d", id)
+
+	cached, err := rdb.Get(ctx, key).Result()
+	if err == nil {
+		var u User
+		if err := json.Unmarshal([]byte(cached), &u); err == nil {
+			return u, nil
+		}
+	}
+
+	v, err, _ := group.Do(key, func() (interface{}, error) {
+		var u User
+		row := db.QueryRow(ctx,
+			"SELECT id, name, email FROM users WHERE id = $1", id)
+		if err := row.Scan(&u.ID, &u.Name, &u.Email); err != nil {
+			return User{}, fmt.Errorf("query: %w", err)
+		}
+		if data, err := json.Marshal(u); err == nil {
+			rdb.Set(ctx, key, data, 5*time.Minute)
+		}
+		return u, nil
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return v.(User), nil
+}
+```
+
+Toda goroutine que chama `group.Do` com a mesma chave enquanto uma chamada para essa chave já está em voo bloqueia e recebe o mesmo resultado, em vez de disparar uma consulta redundante própria — transformando cem misses simultâneos para a mesma chave em exatamente uma consulta ao banco, com noventa e nove goroutines esperando por ela em vez de duplicá-la.
+
+<DeepDive title="singleflight só colapsa chamadas dentro de um processo">`singleflight.Group` deduplica chamadas concorrentes dentro de um único processo Go — ele não faz nada entre múltiplas réplicas da sua API rodando atrás de um load balancer, cada uma com seu próprio `Group`. Uma stampede que atravessa réplicas (todas as dez dando miss na mesma chave no mesmo segundo) precisa de outra ferramenta, tipicamente uma chave de "lock" de vida curta no próprio Redis (`SET key value NX PX 5000`) que só uma réplica consegue adquirir, com as demais esperando brevemente ou servindo um valor levemente desatualizado enquanto a vencedora repopula o cache.</DeepDive>
+
+## Além do Cache: Sessões e Rate Limiting
+
+A velocidade e as estruturas de dados simples do Redis o tornam o armazenamento de apoio usual para mais do que cache de leitura:
+
+- **Sessões:** guardar um token de sessão como uma chave mapeando para um ID de usuário, com um TTL que acompanha o tempo de vida da sessão, é uma alternativa comum à abordagem baseada em JWT do Capítulo 6.10 — trocando uma ida e volta ao Redis por requisição pela capacidade de revogar uma sessão instantaneamente, algo que um JWT assinado e sem estado não consegue fazer sozinho.
+- **Rate limiting:** os contadores de token bucket e de janela deslizante dos capítulos de Rate Limiting e Advanced Rate Limiting precisam de um lugar rápido e compartilhado entre réplicas para manter a contagem; o `INCR` atômico e a expiração de chaves do Redis são exatamente as primitivas sobre as quais esse padrão é construído.
+- **Feature flags:** a configuração dinâmica do capítulo de Feature Flags se beneficia da mesma busca de baixa latência que este capítulo constrói para dados de usuário — uma checagem de flag em cada requisição só permanece barata se for uma busca em memória, não uma consulta ao banco.
+
+Nenhuma dessas coisas é exatamente "mais cache" — elas são o mesmo armazenamento chave-valor rápido, compartilhado e ciente de TTL resolvendo um problema diferente do que este capítulo abriu.
+
+---
+
+## Perguntas Frequentes
+
+**Devo cachear absolutamente tudo o que consulto do banco de dados?**
+Não — cache compensa para dados que são lidos muito mais vezes do que mudam e caros o suficiente de calcular para que pular o recálculo realmente importe. Dados altamente únicos por requisição (um relatório calculado uma única vez, algo que já é rápido de consultar) ganham pouco com um cache e só adicionam mais uma coisa que pode ficar desatualizada ou falhar. Recorra a cache quando você consegue apontar uma consulta específica, repetida e cara, não como padrão sobre todo caminho de código.
+
+**Se o Redis perde todos os meus dados no reinício, por que isso não é um desastre?**
+Porque no padrão cache-aside que este capítulo constrói, nada no Redis é a única cópia de coisa nenhuma — todo valor em cache é reconstruível a partir do banco na própria próxima requisição que precisar dele. Perder o cache inteiro em um reinício só significa que a próxima requisição de cada chave segue uma vez o caminho mais lento, apoiado no banco, e o repopula, exatamente como um miss comum. No momento em que você começar a guardar no Redis algo que *não* é reconstruível em outro lugar, esse axioma deixa de valer e você acabou de construir silenciosamente um segundo banco, menos durável.
+
+**Apagar uma chave de cache na escrita é sempre melhor do que atualizá-la no lugar?**
+Quase sempre, sim, pelo mesmo motivo que é mais fácil de raciocinar: recalcular e recachear um valor inline duplica a exata lógica de serialização que o caminho de leitura já tem, e qualquer divergência entre os dois se torna um bug sutil e difícil de enxergar. Apagar a chave apenas força a próxima leitura a pegar o caminho comum de miss do cache-aside e reconstruir a entrada do mesmo jeito que sempre faz, sem um segundo caminho de código para manter em sincronia.
+
+**O `singleflight` resolve completamente o problema da cache stampede?**
+Só dentro de um processo. Ele colapsa chamadas concorrentes duplicadas dentro de uma única réplica da sua API, o que resolve bem o caso comum, mas se sua API roda atrás de um load balancer com várias réplicas, cada uma tem seu próprio `singleflight.Group` independente e nenhuma sabe das outras. Uma stampede que atravessa réplicas precisa de um mecanismo entre processos, tipicamente uma chave de lock de curta duração no Redis que só uma réplica adquire enquanto as demais esperam ou servem um valor levemente desatualizado.
+
+**Posso usar o Redis como meu único banco de dados em vez de combiná-lo com Postgres ou SQLite?**
+Você pode, para cargas que são genuinamente tolerantes às garantias de persistência e às trocas de estrutura de dados do Redis, mas essa é uma decisão de design diferente de tudo neste capítulo — o padrão cache-aside inteiro deste capítulo assume que o Redis é descartável e que Postgres ou SQLite continuam sendo a fonte da verdade durável. Usar o Redis como armazenamento primário significa levar a sério sua persistência RDB/AOF e aceitar suas trocas (limites de tamanho do conjunto de dados em memória, um modelo de consulta mais simples) como trocas do seu banco, não apenas do seu cache.
+
+---
+
+## Pontos-Chave
+
+- O Redis é rápido porque é em memória, e descartável por design — trate tudo o que você guarda lá como reconstruível a partir de uma fonte da verdade real, não como a única cópia.
+- O padrão cache-aside (consultar o cache, voltar ao banco em um miss, depois popular o cache) é o formato padrão de cache no nível da aplicação.
+- O TTL limita o desatualizado automaticamente; a invalidação explícita (apagar uma chave na escrita) fecha a lacuna que o TTL sozinho deixa aberta.
+- Uma cache stampede acontece quando a expiração de uma chave quente faz muitos misses concorrentes baterem no banco ao mesmo tempo; o `singleflight` colapsa isso dentro de um processo, e um lock baseado em Redis é necessário entre réplicas.
+- Toda chamada do `go-redis` recebe um `context.Context` e uma ida e volta real pela rede — defina timeouts explícitos, do mesmo jeito que faria para um cliente HTTP ou um pool de banco.
+- A velocidade do Redis também o torna o armazenamento de apoio usual para sessões, rate limiting e feature flags — a mesma primitiva, aplicada a problemas diferentes de cachear uma leitura de banco.
+
+---
+
+## Encerrando Esta Parte, e Este Livro
+
+Este é o último capítulo da Parte APIs, e do livro. É um lugar adequado para parar: cache é o que você usa quando uma API já funciona e precisa sobreviver a tráfego real, e é esse o arco inteiro que esta parte percorreu — fundamentos de REST, frameworks, autenticação, rate limiting, arquitetura, bancos de dados, deploy, e agora a camada que mantém tudo rápido sob carga. Combine isso com tudo o que a Parte 3 ensinou sobre defender o que você constrói, e você tem as duas metades de rodar software em produção: fazer funcionar, e manter funcionando. Daqui para frente, a única coisa que resta é ir construir algo real com isso.

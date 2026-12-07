@@ -1,0 +1,320 @@
+---
+id: "[6.38.0]"
+title: "Containerizando APIs Go com Docker"
+---
+
+# Containerizando APIs Go com Docker
+
+Toda API construída até agora neste livro roda do jeito que você resolver
+iniciá-la: `go run main.go` no seu laptop, ou um binário copiado à mão para um
+servidor. Isso funciona até você precisar que exatamente o mesmo artefato rode
+de forma idêntica na máquina de um colega, no CI e em produção. O Docker resolve
+isso empacotando sua API e tudo o que ela precisa em uma única imagem portátil.
+Este capítulo é deliberadamente prático: todo comando mostrado foi feito para
+ser copiado, colado e executado exatamente como está escrito.
+
+## Por que builds multi-stage
+
+Um Dockerfile ingênuo começa com `FROM golang:1.23`, copia seu código-fonte para
+dentro e roda a API a partir dessa mesma imagem. Funciona, mas essa imagem
+contém todo o toolchain do Go, um userland Linux completo e sua árvore de
+código-fonte -- muitas vezes centenas de megabytes, a maior parte inútil em
+tempo de execução. O Go já compila para um único binário estático; o contêiner
+em volta dele deveria ser igualmente mínimo.
+
+Um **build multi-stage** resolve isso usando uma imagem para compilar o binário
+e uma imagem completamente diferente, muito menor, para executá-lo. O Docker
+descarta tudo do estágio de build exceto os arquivos que você copia
+explicitamente para frente, então a imagem final nunca vê o compilador Go, seu
+cache de módulos ou seu código-fonte -- apenas o binário.
+
+## O Dockerfile
+
+Crie um arquivo chamado `Dockerfile` na raiz do seu projeto:
+
+```dockerfile
+# ---- build stage ----
+FROM golang:1.23 AS build
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -ldflags="-s -w" -o /out/api ./cmd/api
+
+# ---- final stage ----
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/api /api
+
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/api"]
+```
+
+Alguns detalhes aqui merecem explicação:
+
+- Copiar `go.mod`/`go.sum` e rodar `go mod download` **antes** de copiar o resto
+  do código-fonte permite que o Docker faça cache dessa camada. Enquanto suas
+  dependências não mudarem, reconstruir depois de uma edição comum no código
+  reutiliza os módulos baixados em vez de buscá-los de novo.
+- `CGO_ENABLED=0` produz um binário totalmente estático, sem dependências da
+  biblioteca C dinâmica -- obrigatório se o estágio final não tiver nenhum
+  runtime C, como não têm `scratch` e imagens distroless.
+- `-ldflags="-s -w"` remove os símbolos de depuração, encolhendo o binário de
+  forma perceptível; pule isso se precisar anexar um depurador a um contêiner.
+- `gcr.io/distroless/static-debian12:nonroot` não traz nada além de um sistema
+  de arquivos raiz mínimo, certificados CA (necessários para qualquer conexão
+  HTTPS ou TLS de saída que sua API faça, incluindo com um Postgres com TLS
+  habilitado) e um usuário não-root já configurado -- um padrão mais seguro que
+  `scratch` para a maioria das APIs reais.
+
+Se você realmente quer a menor imagem possível e sua API não faz chamadas TLS
+de saída, `FROM scratch` também funciona, mas você precisa copiar certificados
+CA para dentro manualmente se algum dia adicionar uma:
+
+```dockerfile
+FROM scratch
+COPY --from=build /out/api /api
+COPY --from=build /etc/ssl/certs/ca-certificates.crt \
+    /etc/ssl/certs/ca-certificates.crt
+EXPOSE 8080
+ENTRYPOINT ["/api"]
+```
+
+Qualquer um dos estágios finais reduz uma imagem que pesaria centenas de
+megabytes para poucos megabytes -- muitas vezes apenas o tamanho do seu binário
+compilado mais alguns kilobytes de certificados.
+
+<DeepDive title="Por que scratch e distroless não têm shell">Nem `scratch` nem uma imagem distroless incluem `/bin/sh`, `ls` ou qualquer outra ferramenta de userland -- não há nada para explorar mesmo que um atacante consiga execução de código dentro do contêiner, e nada para um `ENTRYPOINT` mal configurado invocar por acidente. A troca é que você não pode fazer `docker exec` em um contêiner em execução e fuçar com um shell como faria com uma imagem completa baseada em `ubuntu`; a depuração se apoia, em vez disso, em logs estruturados emitidos pelo processo e, quando você realmente precisa de um shell, em anexar um contêiner de depuração efêmero ao lado dele.</DeepDive>
+
+## Escolhendo uma imagem base
+
+`scratch` e distroless não são as únicas opções, e vale saber o que você abre
+mão à medida que as imagens ficam menores:
+
+| Imagem base | Tamanho (aprox.) | Shell/ferramentas | Uso típico |
+|---|---|---|---|
+| `golang:1.23` | 800MB+ | Toolchain completo | Só estágio de build, nunca envie |
+| `alpine:3.20` | ~7MB | Shell mínimo, `apk` | Estágio final depurável |
+| `distroless/static` | ~2MB | Nenhum | Binários Go estáticos, sem cgo |
+| `scratch` | 0MB | Nenhum | O menor possível, certificados CA manuais |
+
+`alpine` é um meio-termo comum: tem um shell de verdade, então `docker exec
+-it myapi sh` funciona para depuração, ao custo de alguns megabytes extras e,
+historicamente, de algumas diferenças sutis de resolução DNS sob sua libc
+`musl` que um binário Go totalmente estático e sem cgo evita por completo. Para
+um binário com `CGO_ENABLED=0` e sem necessidade de depuração via shell,
+distroless ou `scratch` é o melhor padrão; recorra ao `alpine` quando sua equipe
+realmente quiser um shell interativo dentro do contêiner durante o
+desenvolvimento.
+
+## Sinais e encerramento gracioso
+
+Escreva o `ENTRYPOINT` na forma de array JSON ("exec"), `["/api"]`, e não na
+forma shell, `ENTRYPOINT /api`. A forma shell roda seu binário como filho de
+`/bin/sh`, que se torna o processo de ID 1 dentro do contêiner; o Docker envia
+`SIGTERM` ao PID 1 no `docker stop`, e um shell não repassa sinais ao filho por
+padrão, então sua API nunca vê o sinal de encerramento e o Docker eventualmente
+a mata com `SIGKILL` após um período de carência, pulando qualquer drenagem de
+requisições em andamento que seu código faria. A forma exec torna seu binário Go
+o PID 1 diretamente, então o encerramento gracioso no estilo
+`signal.NotifyContext` que você já escreveria para um servidor `net/http` puro
+recebe `SIGTERM` exatamente como receberia rodando fora de um contêiner.
+
+## Um health check no nível do Dockerfile
+
+Além do `healthcheck` no nível do Compose mostrado para o Postgres, você pode
+adicionar um diretamente ao Dockerfile da sua API para que `docker ps` reporte
+a saúde do contêiner sem nenhuma configuração específica de orquestrador:
+
+```dockerfile
+HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
+    CMD ["/api", "-healthcheck"]
+```
+
+Isso assume que seu binário suporta uma flag `-healthcheck` que faz ping no
+próprio endpoint `/healthz` e sai com `0` ou `1` conforme o caso -- uma pequena
+adição ao parsing de flags do `main()` que transforma o `docker ps` em um sinal
+de relance para saber se a API lá dentro está de fato servindo tráfego, e não
+apenas rodando.
+
+## .dockerignore
+
+Sem um arquivo `.dockerignore`, o `COPY . .` envia seu diretório de trabalho
+inteiro -- incluindo `.git`, binários locais e estado de editor -- para o
+contexto de build, deixando todo build mais lento e ocasionalmente vazando
+arquivos que você não pretendia incluir. Crie o `.dockerignore` ao lado do
+Dockerfile:
+
+```
+.git
+.gitignore
+*.md
+docs/
+exercises/
+bin/
+tmp/
+.env
+Dockerfile
+.dockerignore
+```
+
+`.env` pertence aqui especificamente: ele normalmente guarda segredos locais, e
+nunca deveria ser enviado a um contexto de build, muito menos embutido em uma
+camada da imagem.
+
+## Construindo e executando a imagem
+
+Construa a imagem, marcando-a com um nome e uma versão:
+
+```sh
+docker build -t myapi:1.0 .
+```
+
+Rode um contêiner a partir dela, mapeando a porta 8080 do contêiner para o host
+e passando configuração como variáveis de ambiente:
+
+```sh
+docker run -d --name myapi -p 8080:8080 \
+  -e DATABASE_URL="postgres://app:secret@db:5432/appdb" \
+  -e LOG_LEVEL="info" \
+  myapi:1.0
+```
+
+A flag `-d` roda o contêiner em modo detached, em segundo plano, então seu
+terminal fica livre imediatamente em vez de anexar ao stdout do processo.
+`-p 8080:8080` mapeia a porta 8080 do contêiner para a mesma porta no host --
+mude o lado esquerdo (`-p 9000:8080`) se precisar que o host escute em uma porta
+diferente enquanto a API interna continua usando 8080. Cada flag `-e` define uma
+variável de ambiente dentro do contêiner, que é exatamente como seu código Go
+deveria ler configuração, via `os.Getenv`, em vez de um valor hardcoded
+compilado no binário.
+
+Verifique se ele está rodando e veja os logs:
+
+```sh
+docker ps
+docker logs -f myapi
+```
+
+Pare e remova-o quando terminar:
+
+```sh
+docker stop myapi
+docker rm myapi
+```
+
+## Rodando ao lado do PostgreSQL com Compose
+
+Uma API real raramente roda sozinha -- o Capítulo 6.36 cobriu como falar com o
+Postgres a partir do Go, e `docker-compose` é a forma mais simples de rodar os
+dois contêineres juntos para desenvolvimento local. Crie o
+`docker-compose.yml`:
+
+```yaml
+services:
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: "postgres://app:${DB_PASSWORD}@db:5432/appdb"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: "${DB_PASSWORD}"
+      POSTGRES_DB: appdb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d appdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata:
+```
+
+O volume nomeado `pgdata` é o que faz os dados do Postgres sobreviverem a um
+reinício do contêiner -- sem ele, `docker compose down` apagaria a camada
+gravável do contêiner e todas as linhas nela junto. O bloco `healthcheck`,
+combinado com `depends_on: condition: service_healthy`, faz o Compose esperar
+até o Postgres estar realmente aceitando conexões (não apenas "iniciado") antes
+de subir o contêiner da API, o que evita uma condição de corrida em que a API
+tenta se conectar antes de o Postgres terminar de inicializar.
+
+Guarde `DB_PASSWORD` em um arquivo `.env` ao lado do `docker-compose.yml` -- o
+Compose o lê automaticamente -- e garanta que esse arquivo esteja no
+`.gitignore`, não commitado junto com o próprio arquivo compose:
+
+```sh
+echo "DB_PASSWORD=change-me-in-prod" > .env
+docker compose up -d --build
+docker compose logs -f api
+docker compose down
+```
+
+## Comandos de terminal essenciais, todos em um só lugar
+
+```sh
+docker build -t myapi:1.0 .
+docker run -d --name myapi -p 8080:8080 \
+  -e DATABASE_URL="postgres://app:secret@db:5432/appdb" \
+  myapi:1.0
+docker ps
+docker logs -f myapi
+docker stop myapi && docker rm myapi
+
+docker compose up -d --build
+docker compose ps
+docker compose logs -f api
+docker compose down
+```
+
+<Warning title="Nunca embuta um segredo em uma camada de imagem">Uma instrução como `ENV DATABASE_PASSWORD=supersecret` ou `RUN echo supersecret > /app/password` dentro de um Dockerfile grava esse valor no histórico de camadas da imagem permanentemente -- qualquer pessoa que consiga fazer pull da imagem, ou rodar `docker history`, pode lê-lo de volta, mesmo que uma camada posterior apague o arquivo, porque as camadas anteriores continuam armazenadas e recuperáveis. Segredos pertencem ao exterior da imagem por completo: passados em tempo de execução com `docker run -e`, por um `environment:`/`env_file:` do compose apontando para um `.env` no `.gitignore` ou, em produção, por um gerenciador de segredos de verdade (Vault, AWS Secrets Manager ou o objeto nativo de segredos do seu orquestrador) que o contêiner em execução lê na inicialização em vez de a imagem carregá-los desde o momento em que foi construída.</Warning>
+
+<Axiom>Uma imagem deve descrever como sua API roda, nunca o que sua API sabe -- configuração e segredos pertencem ao tempo de execução, não embutidos em uma camada.</Axiom>
+
+## Perguntas frequentes
+
+**Por que se dar ao trabalho de um Dockerfile multi-stage em vez de simplesmente rodar `go run` dentro de uma única imagem?**
+Porque uma imagem de estágio único construída `FROM golang:1.23` carrega todo o toolchain do Go, um userland Linux completo e sua árvore de código-fonte junto do binário que na verdade precisa rodar -- muitas vezes centenas de megabytes de coisas que sua API nunca toca em tempo de execução. Um build multi-stage compila em uma imagem e copia apenas o binário estático final para uma segunda imagem mínima, então o artefato final é só o binário mais alguns kilobytes de certificados.
+
+**Meu contêiner sai de forma não graciosa no `docker stop` mesmo com meu código Go tratando `SIGTERM` -- o que há de errado?**
+Verifique se o `ENTRYPOINT` está escrito na forma shell, `ENTRYPOINT /api`, em vez da forma de array exec, `ENTRYPOINT ["/api"]`. A forma shell roda seu binário como filho de `/bin/sh`, que se torna o PID 1 e não repassa sinais ao filho por padrão, então seu código de encerramento no estilo `signal.NotifyContext` nunca vê o `SIGTERM` que o Docker envia, e o Docker eventualmente escala para `SIGKILL` após o período de carência. A forma exec torna seu binário o PID 1 diretamente, então ele recebe o sinal exatamente como receberia rodando fora de um contêiner.
+
+**Se distroless e scratch não têm shell, como depuro um contêiner que está se comportando mal?**
+Você se apoia na mesma geração de logs estruturados que desejaria em produção de qualquer forma -- `docker logs -f myapi` -- em vez de entrar com `docker exec` e um shell, já que nenhuma das imagens traz um, justamente para que não haja nada para um atacante (ou um entrypoint mal configurado) invocar também. Se você realmente precisa de um shell interativo durante o desenvolvimento, `alpine` é o meio-termo documentado, trocando alguns megabytes extras e algumas esquisitices de DNS da libc `musl` por `docker exec -it myapi sh` funcionando normalmente.
+
+**Tudo bem definir `ENV DATABASE_PASSWORD=supersecret` no Dockerfile se eu apagá-lo em uma camada posterior?**
+Não -- toda instrução grava no histórico permanente de camadas da imagem, e as camadas anteriores continuam armazenadas e recuperáveis mesmo depois que uma camada posterior parece remover o arquivo, então qualquer pessoa que consiga fazer pull da imagem ou rodar `docker history` pode ler o segredo de volta. Segredos pertencem ao exterior da imagem por completo: passados em tempo de execução com `docker run -e`, por um `environment:`/`env_file:` do compose apontando para um `.env` no `.gitignore`, ou por um gerenciador de segredos de verdade em produção.
+
+**Por que o arquivo Compose precisa tanto de um volume nomeado quanto de um `healthcheck` para o Postgres?**
+Eles resolvem dois problemas não relacionados que ambos te atingem na primeira vez que você os ignora. O volume nomeado `pgdata` é o que faz os dados do Postgres sobreviverem a um reinício do contêiner -- sem ele, `docker compose down` apaga a camada gravável e todas as linhas junto. O `healthcheck`, combinado com `depends_on: condition: service_healthy`, faz o Compose esperar até o Postgres estar realmente aceitando conexões em vez de apenas "iniciado", o que evita uma condição de corrida em que o contêiner da API tenta se conectar antes de o Postgres terminar de inicializar.
+
+## Principais lições
+
+- Use um Dockerfile multi-stage: compile com a imagem `golang` completa e
+  depois copie apenas o binário estático (`CGO_ENABLED=0`) para uma imagem
+  final mínima como `distroless/static` ou `scratch`, reduzindo o tamanho da
+  imagem de centenas de megabytes para poucos megabytes.
+- Um arquivo `.dockerignore` mantém `.git`, segredos locais e arquivos não
+  relacionados fora do contexto de build e fora da imagem final.
+- `docker build -t <nome>:<tag> .` constrói a imagem; `docker run -d -p
+  <host>:<contêiner> -e KEY=value <nome>:<tag>` a executa com portas e
+  configuração fornecidas em tempo de execução, não embutidas.
+- `docker-compose.yml` pode rodar sua API ao lado do Postgres para
+  desenvolvimento local, com um volume nomeado para persistência de dados e um
+  `healthcheck` para que a API espere o banco estar realmente pronto.
+- Nunca embuta um segredo em uma instrução de Dockerfile -- toda camada que um
+  dia o conteve permanece recuperável a partir da imagem. Passe segredos em
+  tempo de execução, via variáveis de ambiente ou um gerenciador de segredos de
+  verdade.

@@ -1,0 +1,177 @@
+---
+id: "[6.11.0]"
+title: "Limitação de Taxa, CORS e API Gateways"
+---
+
+# Limitação de Taxa, CORS e API Gateways
+
+A autenticação responde quem pode chamar sua API. Este capítulo cobre três preocupações separadas, mas relacionadas, que moldam quanto eles podem chamar, de onde, e — conforme sua API cresce — se uma camada dedicada na frente dela deveria cuidar de tudo isso centralmente: limitação de taxa, Cross-Origin Resource Sharing (CORS) e API gateways.
+
+---
+
+## Por que limitar a taxa
+
+Sem um limite, um único cliente com mau comportamento — um loop de retry com bug, um scraper ou um atacante declarado — pode esgotar os recursos dos quais todos os outros clientes dependem. A limitação de taxa protege a disponibilidade e também é sua primeira linha de defesa para endpoints sensíveis como login, onde limitar a taxa de requisições atrasa diretamente tentativas de força bruta.
+
+### Token Bucket com golang.org/x/time/rate
+
+O pacote `golang.org/x/time/rate` do ecossistema da biblioteca padrão implementa um limitador de token bucket: os tokens são reabastecidos a uma taxa constante, e uma permissão de burst deixa picos curtos passarem sem rejeitá-los de imediato.
+
+```sh
+go get golang.org/x/time/rate
+```
+
+```go
+import "golang.org/x/time/rate"
+
+limiter := rate.NewLimiter(rate.Limit(5), 10) // 5 requests/sec, burst of 10
+
+if !limiter.Allow() {
+	http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+	return
+}
+```
+
+Um único limitador compartilhado limita o servidor inteiro; a maioria das APIs precisa de um limitador *por cliente*, indexado por endereço IP ou chave de API:
+
+```go
+type ClientLimiter struct {
+	mu       sync.Mutex
+	limiters map[string]*rate.Limiter
+}
+
+func (c *ClientLimiter) get(key string) *rate.Limiter {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l, ok := c.limiters[key]
+	if !ok {
+		l = rate.NewLimiter(rate.Limit(5), 10)
+		c.limiters[key] = l
+	}
+	return l
+}
+
+func (c *ClientLimiter) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-API-Key")
+		if key == "" {
+			key = r.RemoteAddr
+		}
+		if !c.get(key).Allow() {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "rate limit exceeded",
+				http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+`429 Too Many Requests` é o código de status correto, e o header `Retry-After` diz a clientes bem comportados quanto tempo recuar antes de tentar de novo.
+
+<DeepDive title="Token bucket vs janela deslizante">O token bucket (usado acima) permite picos curtos até a capacidade do bucket e depois se acomoda à taxa constante de reabastecimento — bom para tráfego de API típico, que é naturalmente em picos. Uma janela deslizante conta requisições em um intervalo de tempo rolante e é mais rígida quanto a não deixar nenhuma janela exceder o limite, ao custo de mais controle de estado. Para uma API de processo único, a simplicidade do token bucket geralmente vence; limitação de taxa distribuída, com múltiplas instâncias (coberta mais adiante), muitas vezes precisa de um armazenamento compartilhado independentemente do algoritmo.</DeepDive>
+
+Essa abordagem em memória funciona para uma única instância de servidor; quando você roda múltiplas instâncias atrás de um load balancer, cada uma tem seu próprio mapa e o limite efetivo se multiplica pelo número de instâncias. Um capítulo posterior cobre limitação de taxa distribuída com um armazenamento compartilhado como o Redis para esse caso.
+
+---
+
+## CORS: deixando os navegadores chamarem sua API
+
+A política de mesma origem bloqueia uma página web servida de `https://app.example.com` de chamar `https://api.example.com` via JavaScript, a menos que a API permita isso explicitamente. É isso que os headers CORS comunicam.
+
+Para uma requisição "simples" (GET, certos tipos de conteúdo), o navegador envia a requisição e verifica os headers da resposta. Para qualquer outra coisa — um `PUT`, um header personalizado, `Content-Type: application/json` em alguns navegadores — ele primeiro envia uma requisição `OPTIONS` de **preflight** para pedir permissão antes de mandar a real.
+
+```go
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin",
+			"https://app.example.com")
+		w.Header().Set("Access-Control-Allow-Methods",
+			"GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers",
+			"Content-Type, Authorization")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+A requisição `OPTIONS` de preflight nunca chega ao seu handler real — o middleware a responde diretamente com `204 No Content` e os métodos/headers permitidos, e o navegador só prossegue com a requisição real se essa resposta permitir.
+
+<Warning title="Evite Access-Control-Allow-Origin: * com credenciais">Uma origem wildcard é adequada para uma API totalmente pública e sem autenticação. No momento em que requisições carregam cookies ou um header `Authorization` que deve ser confiado, devolva uma origem específica e validada em vez de `*` — navegadores se recusam a combinar uma origem wildcard com `Access-Control-Allow-Credentials: true` exatamente por isso, e mesmo onde não se recusassem, um wildcard com credenciais deixaria qualquer site da internet agir em nome de um usuário logado.</Warning>
+
+Para uso em produção, recorrer a `github.com/rs/cors` geralmente é mais simples e seguro do que implementar na mão cada caso extremo:
+
+```go
+import "github.com/rs/cors"
+
+c := cors.New(cors.Options{
+	AllowedOrigins:   []string{"https://app.example.com"},
+	AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE"},
+	AllowedHeaders:   []string{"Content-Type", "Authorization"},
+	AllowCredentials: true,
+})
+handler := c.Handler(mux)
+```
+
+---
+
+## API Gateways
+
+Quando você roda mais de um serviço de backend, ou precisa de autenticação, limitação de taxa e registro de logs consistentes aplicados em todo lugar sem repetir isso em cada serviço, um API gateway fica na frente de tudo como um único ponto de entrada. Exemplos conhecidos incluem Kong, NGINX (como proxy reverso com módulos adicionais), Traefik e opções gerenciadas na nuvem como o AWS API Gateway.
+
+Um gateway normalmente centraliza:
+
+- **Roteamento**: mapear caminhos públicos para serviços internos, incluindo caminhos versionados (`/v1/orders` mapeia para o serviço `orders`).
+- **Autenticação**: validar tokens uma vez, na borda, em vez de em cada backend.
+- **Limitação de taxa e quotas**: aplicadas de forma consistente em todos os serviços atrás dele.
+- **Observabilidade**: um único lugar para coletar logs de requisição, métricas de latência e taxas de erro para toda a superfície da API.
+
+Para um único serviço Go, construir middleware de CORS e de limitação de taxa diretamente na aplicação, como mostrado acima, é totalmente razoável — você não precisa de um gateway no primeiro dia. Ele ganha seu lugar quando você tem múltiplos serviços que todos precisam das mesmas políticas transversais aplicadas de forma consistente, o que retomaremos em um capítulo posterior sobre padrões avançados de gateway.
+
+---
+
+## Exemplo do mundo real: uma requisição rejeitada
+
+**Requisição (acima do limite):**
+
+```http
+GET /api/v1/products HTTP/1.1
+X-API-Key: abc123
+```
+
+**Resposta:**
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 1
+Content-Type: application/json
+
+{"error": "rate limit exceeded, try again shortly"}
+```
+
+---
+
+## Perguntas frequentes
+
+**Por que o `ClientLimiter` mantém um `*rate.Limiter` por chave em vez de simplesmente compartilhar um para o servidor inteiro?**
+Um único limitador compartilhado limita o tráfego total do servidor, mas isso significa que um cliente barulhento pode consumir todo o orçamento e deixar todos os outros sem nada. Indexar por `X-API-Key` (ou recorrer a `r.RemoteAddr`) dá a cada cliente seu próprio bucket, então um chamador com mau comportamento dispara `429`s para si mesmo sem tocar na cota de ninguém mais.
+
+**Meu frontend recebe um erro de CORS mesmo com o servidor claramente enviando `Access-Control-Allow-Origin` — por quê?**
+Verifique primeiro se a requisição que falha é uma chamada `OPTIONS` de preflight — navegadores a enviam automaticamente antes de um `PUT`, de um header personalizado ou de certos valores de `Content-Type`, e se seu middleware não responde ao `OPTIONS` com um `204` e os headers `Access-Control-Allow-*` corretos antes que ela chegue ao seu handler real, o navegador bloqueia a requisição real sem que o código do seu handler chegue a rodar.
+
+**Por que não posso simplesmente definir `Access-Control-Allow-Origin: *` em todos os endpoints e resolver o CORS de uma vez?**
+Funciona até o momento em que você precisa de cookies ou de um header `Authorization` em que o servidor realmente confia. Navegadores se recusam a combinar uma origem wildcard com `Access-Control-Allow-Credentials: true`, e por um bom motivo — um wildcard com credenciais deixaria qualquer site da internet fazer requisições autenticadas em nome de quem estiver logado, então uma origem específica e validada é necessária no instante em que credenciais entram em jogo.
+
+**Preciso de um API gateway desde o primeiro dia para uma API Go pequena?**
+Não — o capítulo é explícito que middleware de CORS e de limitação de taxa feitos na mão na própria aplicação é totalmente razoável para um único serviço. Um gateway ganha seu lugar quando você roda múltiplos serviços de backend que todos precisam das mesmas políticas de roteamento, autenticação, limitação de taxa e observabilidade aplicadas de forma consistente, não antes.
+
+**A abordagem de token bucket daqui funciona quando eu rodo múltiplas instâncias atrás de um load balancer?**
+Não corretamente — cada instância mantém seu próprio mapa de limitadores em memória, então o limite efetivo de taxa se multiplica pelo número de instâncias em execução, já que um cliente que alterna entre instâncias ganha um bucket novo em cada uma. É exatamente essa lacuna que um armazenamento compartilhado como o Redis fecha, e é por isso que a limitação de taxa distribuída ganha um tratamento próprio em um capítulo posterior.
+
+Limitação de taxa, CORS e gateways todos respondem à mesma pergunta de fundo por ângulos diferentes: não apenas quem pode chamar esta API, mas quanto, de onde e por qual porta de entrada. A seguir, veremos como documentar a própria superfície da API, para que tanto humanos quanto ferramentas possam descobrir o que está realmente disponível para chamar.
