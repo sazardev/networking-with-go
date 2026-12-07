@@ -1410,6 +1410,15 @@
   }
 })();
 
+/* Language picker in the reader header. */
+(function () {
+  var sel = document.getElementById('lang-select');
+  if (!sel) return;
+  sel.addEventListener('change', function () {
+    if (sel.value) location.href = sel.value;
+  });
+})();
+
 /* Newsletter signup (reader index). Endpoint is configured per-site via
    window.SUBSCRIBE_ENDPOINT; until then the form directs to the RSS feed. */
 (function () {

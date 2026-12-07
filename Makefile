@@ -29,6 +29,26 @@ epub-es:
 check-es:
 	$(PRETTY_PDF) check --config go-pretty-pdf-es.yml
 
+# Portuguese (Brazil) and Italian editions follow the same shape as the
+# Spanish one: their own docs tree and their own config.
+pdf-pt:
+	$(PRETTY_PDF) build --config go-pretty-pdf-pt.yml --out networking-with-go-pt.pdf
+
+epub-pt:
+	$(PRETTY_PDF) epub --config go-pretty-pdf-pt.yml --out networking-with-go-pt.epub
+
+check-pt:
+	$(PRETTY_PDF) check --config go-pretty-pdf-pt.yml
+
+pdf-it:
+	$(PRETTY_PDF) build --config go-pretty-pdf-it.yml --out networking-with-go-it.pdf
+
+epub-it:
+	$(PRETTY_PDF) epub --config go-pretty-pdf-it.yml --out networking-with-go-it.epub
+
+check-it:
+	$(PRETTY_PDF) check --config go-pretty-pdf-it.yml
+
 diagrams:
 	go run tools/diagrams/main.go -render
 
