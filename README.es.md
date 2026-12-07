@@ -13,9 +13,9 @@ Estado actual (fase 2):
 - **[Parte 1 completa (22 capítulos): Fundamentos de redes](https://networking.sazardev.stream/read/es/networking-foundations/index.html)**
 - [Go para redes en 2026: la biblioteca estándar moderna](docs-es/advanced/23-go-networking-in-2026.mdx)
 - [Una última palabra](docs-es/back-matter/01-a-final-word.mdx)
-- Edición web bilingüe en [`/read/es/`](website/read/es/index.html), con selector EN/ES en el lector
+- Edición web multilingüe en [`/read/es/`](website/read/es/index.html), con selector EN/ES/PT/IT/DE/FR/JA/ZH/KO/RU/HI/TR/NL/PL en el lector
 
-Faltan por traducir: Go desde cero, Redes en Go, avanzado, ciberseguridad y APIs de producción.
+Faltan por traducir: el resto de las ediciones alemana, francesa, japonesa, china, coreana, rusa, hindi, turca, neerlandesa y polaca; el español y el portugués están completos.
 
 Las contribuciones de traducción son bienvenidas. Consulta las reglas en [`docs-es/README.md`](docs-es/README.md).
 

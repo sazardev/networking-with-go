@@ -229,7 +229,7 @@ Chapter numbers 114-159 below map to files `01-` through `46-` under `docs/part-
 
 **Back matter:** [A Final Word](docs/back-matter/01-a-final-word.mdx)
 
-**Edición en español:** translation in progress under `docs-es/` (Part 1 and the 2026 chapter are done), with a bilingual web reader at [`website/read/es/`](website/read/es/index.html). See [README.es.md](README.es.md).
+**Multilingual editions:** the book is being translated under `docs-<lang>/` mirrors -- Spanish (`docs-es/`) and Portuguese (`docs-pt/`) are complete, Italian (`docs-it/`) is well underway, and German, French, Japanese, Chinese, Korean, Russian, Hindi, Turkish, Dutch and Polish have started. The web reader switches languages at [`website/read/`](website/read/index.html). The Spanish edition has its own [README.es.md](README.es.md).
 
 ---
 
