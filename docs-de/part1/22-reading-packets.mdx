@@ -1,0 +1,190 @@
+---
+id: "[1.22.0]"
+title: "Pakete lesen: Hex, Header und was die Leitung wirklich sagt"
+---
+
+# Pakete lesen: Hex, Header und was die Leitung wirklich sagt
+
+> „Es ist komplizierter, als du denkst.“
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+Logs erzählen dir, was eine Anwendung geglaubt hat. Ein Paketmitschnitt erzählt dir, was tatsächlich über die Leitung ging. Wenn die beiden sich widersprechen — und das tun sie oft — gewinnt der Mitschnitt. Pakete zu lesen ist das, was in der Netzwerktechnik einem Debugger am nächsten kommt: Du siehst den Handshake, der scheiterte, die erneute Übertragung, die eine Anfrage ausbremste, die TTL, die ablief, und den Frame, der nie bestätigt wurde.
+
+Dieses Kapitel ist ein praktischer Leitfaden zum Dekodieren. Es beginnt mit einem Hex-Dump und geht die Header von Ethernet, IPv4, TCP und UDP Feld für Feld durch, mit den Formeln, die Längen, Offsets und Raten verbinden. Danach werden aus den Headern eine Methode, um eine ganze Konversation zu lesen: Handshake, Sequenznummern, Fenster, erneute Übertragungen und Verbindungsabbau. Es werden keine Erfahrungen mit Mitschnitt-Tools vorausgesetzt; das Ziel ist, dass eine Wand aus Hex aufhört, undurchsichtig zu sein.
+
+### Warum Hex
+
+Paketmitschnitte sind Bytes. Ein Tool kann sie als Baum benannter Felder darstellen, aber darunter steckt das Lesen von Offsets und Längen. Selbst Bytes lesen zu lernen ist das, was dir erlaubt, dem Baum zu vertrauen, ein fehlerhaft geformtes Paket zu erkennen und zu verstehen, warum ein Filter, der korrekt aussah, nichts gefunden hat.
+
+Ein Hex-Dump gruppiert Bytes in Zeilen, üblicherweise 16 pro Zeile, mit einer Offset-Spalte links. Offsets sind hexadezimal, nicht dezimal, weil die Protokolle in Zweierpotenzen definiert sind. Das erste Byte eines Frames ist Offset `0x0000`; das vierzehnte ist `0x000d`.
+
+### Der Ethernet-Header
+
+Ein Ethernet-Frame beginnt mit 14 Bytes vor dem Payload:
+
+```
+Offset  Size  Field
+0x00    6     Destination MAC
+0x06    6     Source MAC
+0x0c    2     EtherType
+0x0e    ...   Payload
+```
+
+Der EtherType ist der Demultiplexer: `0x0800` bedeutet IPv4, `0x86DD` bedeutet IPv6, `0x0806` bedeutet ARP, `0x8100` bedeutet, dass ein 802.1Q-VLAN-Tag folgt. Ist der Typ `0x8100`, sind die nächsten vier Bytes der VLAN-Tag, und der echte EtherType kommt danach. Deshalb wirkt ein Mitschnitt eines getaggten Frames, als hätte er vier zusätzliche Bytes zwischen den MAC-Adressen und dem IP-Header.
+
+Die Frame Check Sequence (FCS) besteht aus vier Bytes am Ende, aber die meisten Mitschnitt-Tools entfernen sie oder melden sie separat. Wenn dein Mitschnitt einen Frame zeigt, der kürzer als 60 Bytes ist, ohne Padding, hat die NIC oder der Mitschnittpunkt das Padding möglicherweise entfernt.
+
+### Der IPv4-Header
+
+IPv4 beginnt bei Offset `0x0e` in einem ungetaggten Ethernet-Frame. Sein minimaler Header ist 20 Bytes lang:
+
+```
+0x00  Version (4) | IHL (4)
+0x01  DSCP (6)    | ECN (2)
+0x02  Total Length (16)
+0x04  Identification (16)
+0x06  Flags (3)   | Fragment Offset (13)
+0x08  TTL (8)     | Protocol (8)
+0x0a  Header Checksum (16)
+0x0c  Source Address (32)
+0x10  Destination Address (32)
+```
+
+Die **IHL** zählt 32-Bit-Wörter, die Header-Länge in Bytes ist also `IHL × 4`. Fünf ist das Minimum (20 Bytes); fünfzehn das Maximum (60 Bytes), wenn Optionen vorhanden sind. Die **Total Length** zählt den IP-Header plus Payload, nicht den Ethernet-Header. Daraus folgt:
+
+**Formel:** IP-Payload-Bytes = Total Length − (IHL × 4).
+
+Das Feld **Protocol** sagt, was drinsteckt: 6 ist TCP, 17 ist UDP, 1 ist ICMP, 58 ist ICMPv6. Die **TTL** wird von jedem Router heruntergezählt; ein Mitschnitt nach mehreren Hops zeigt einen kleineren Wert, als der Sender gesetzt hat. Die **Flags** umfassen Don't Fragment (DF) und More Fragments (MF); der 13-Bit-Offset ist in 8-Byte-Einheiten.
+
+### Der TCP-Header
+
+TCP beginnt nach dem IP-Header. Sein minimaler Header ist 20 Bytes lang:
+
+```
+0x00  Source Port (16)      | Destination Port (16)
+0x04  Sequence Number (32)
+0x08  Acknowledgment Number (32)
+0x0c  Data Offset (4) | Reserved (3) | Flags (9)
+0x0e  Window (16)
+0x10  Checksum (16)         | Urgent Pointer (16)
+0x14  Options (variable)
+```
+
+Der **Data Offset** zählt 32-Bit-Wörter, die TCP-Header-Länge ist also `Data Offset × 4`. Die Flags sind die, die du schon kennst: SYN, ACK, FIN, RST, PSH, URG und die neueren ECE/CWR für Congestion Notification. Das **Window**-Feld ist das Empfangsfenster vor der Skalierung; wenn der Handshake eine Window-Scale-Option ausgehandelt hat, ist das effektive Fenster `Window × 2^shift`.
+
+**Formel:** TCP-Payload-Bytes = IP-Payload − (Data Offset × 4).
+
+Sequenznummern zählen Bytes, keine Pakete. Das erste Datenbyte nach dem SYN verbraucht die Sequenznummer `ISN + 1`. Eine ACK-Nummer ist das nächste Byte, das der Sender erwartet, was Bestätigungen kumulativ macht: Ein einziges ACK kann viele Segmente abdecken.
+
+### Der UDP-Header
+
+UDP ist erfrischend klein: acht Bytes.
+
+```
+0x00  Source Port (16) | Destination Port (16)
+0x04  Length (16)      | Checksum (16)
+```
+
+Die **Length** umfasst den UDP-Header plus Payload, der Payload ist also `Length − 8`. Die Prüfsumme ist in IPv4 optional und in IPv6 verpflichtend.
+
+### Ein durchgerechnetes Beispiel
+
+Hier ist ein handgebautes Ethernet + IPv4 + TCP SYN. Die Prüfsummen-Bytes sind Platzhalter, damit die Arithmetik lesbar bleibt; alles andere ist echt.
+
+```
+3c 22 fb aa bb cc 3c 22 fb 11 22 33 08 00
+45 00 00 28 1c 46 40 00 40 06 00 00 c0 a8 01 0a c0 a8 01 14
+c8 3e 01 bb 00 00 00 01 00 00 00 00 50 02 20 00 00 00 00 00
+```
+
+Decodiere es der Reihe nach:
+
+| Bytes | Feld | Wert |
+|---|---|---|
+| `3c 22 fb aa bb cc` | Ziel-MAC | `3c:22:fb:aa:bb:cc` |
+| `3c 22 fb 11 22 33` | Quell-MAC | `3c:22:fb:11:22:33` |
+| `08 00` | EtherType | IPv4 |
+| `45` | Version / IHL | IPv4, 5 Wörter (20 Bytes) |
+| `00` | DSCP / ECN | Standard |
+| `00 28` | Gesamtlänge | 40 Bytes |
+| `1c 46` | Identifikation | `0x1c46` |
+| `40 00` | Flags / Offset | Don't Fragment, Offset 0 |
+| `40` | TTL | 64 |
+| `06` | Protokoll | TCP |
+| `00 00` | Prüfsumme | Platzhalter |
+| `c0 a8 01 0a` | Quell-IP | `192.168.1.10` |
+| `c0 a8 01 14` | Ziel-IP | `192.168.1.20` |
+| `c8 3e` | Quellport | 51262 |
+| `01 bb` | Zielport | 443 |
+| `00 00 00 01` | Sequenznummer | 1 |
+| `00 00 00 00` | Bestätigungsnummer | 0 |
+| `50` | Data Offset | 5 Wörter (20 Bytes) |
+| `02` | Flags | SYN |
+| `20 00` | Fenster | 8192 |
+| `00 00` | Prüfsumme | Platzhalter |
+| `00 00` | Urgent Pointer | 0 |
+
+Zwei arithmetische Prüfungen bestätigen die Decodierung. Die IP-Gesamtlänge ist 40, der IP-Header 20, also ist der IP-Payload 20 Bytes. Der TCP-Data-Offset ist 5 Wörter, der TCP-Header also 20 Bytes. Der TCP-Payload ist damit null — genau das, was ein SYN tragen sollte.
+
+### Eine ganze Konversation lesen
+
+Header sind das Vokabular; eine Konversation ist der Satz. Lies einen Mitschnitt in dieser Reihenfolge:
+
+1. **Finde das 5-Tupel.** Quell- und Ziel-IP, Quell- und Zielport sowie das Protokoll. Alles andere ist Rauschen, bis du den Flow hast.
+2. **Finde den Handshake.** SYN, SYN-ACK, ACK. Wenn der Handshake nie abgeschlossen wird, liegt das Problem vor jeglichen Anwendungsdaten.
+3. **Verfolge die Sequenznummern.** Eine Lücke bedeutet Verlust; eine wiederholte Sequenznummer bedeutet eine erneute Übertragung; ein ACK, das nie weiterwandert, bedeutet, dass der Empfänger keine Daten bekommt.
+4. **Beobachte das Fenster.** Ein Fenster bei null oder ein schrumpfendes Fenster bedeutet, dass der Empfänger der Flaschenhals ist. Ein großes Fenster mit wenig Daten unterwegs heißt meistens, dass der Sender oder das Netzwerk begrenzt.
+5. **Schau aufs Timing.** Time to First Byte, die Zeit zwischen Anfrage und Antwort und Retransmission-Timeouts sagen dir, ob die Verzögerung am Netzwerk, am Server oder am Client liegt.
+6. **Lies den Abbau.** FIN/ACK auf beiden Seiten ist sauber. RST ist ein Abbruch; finde heraus, welche Seite ihn gesendet hat und warum.
+
+| Symptom | Was es meistens bedeutet |
+|---|---|
+| Wiederholte Sequenznummern | Erneute Übertragung nach Verlust oder Timeout |
+| Doppelte ACKs | Zustellung außer der Reihe oder ein fehlendes Segment |
+| Null-Fenster | Die Empfängeranwendung liest nicht |
+| RST nach SYN | Port geschlossen oder Firewall lehnt ab |
+| ICMP unreachable | Routing- oder Policy-Problem vor dem Dienst |
+| Fragmentierte IP-Pakete | Unterschiedliche MTU oder ein Sender, der PMTUD ignoriert |
+| Viele kleine Pakete | Nagle deaktiviert oder eine Anwendung, die zu oft schreibt |
+
+### Mitschnittpunkte und Filter
+
+Wo du mitschneidest, bestimmt, was du siehst. Ein Mitschnitt auf dem Client zeigt die Anfrage, die rausgeht, und die Antwort, die ankommt; auf dem Server siehst du das Gegenteil; ein Mirror-Port oder Tap zeigt, was tatsächlich auf der Leitung liegt. Jeder Blickwinkel kann eine andere Wahrheit zeigen, besonders wenn NAT, TLS oder Offloads im Spiel sind.
+
+Nützliche Filter grenzen nach Host, Port und Protokoll ein und dann nach TCP-Flags oder Sequenznummer. Ein Capture-Filter (BPF, vom Kernel angewendet) ist billiger als ein Display-Filter, aber ein Display-Filter lässt sich leichter iterieren. Halte den Mitschnitt lange genug, um Handshake und Abbau mitzunehmen; ein Mitschnitt, der mitten im Stream beginnt, ist viel schwerer zu lesen.
+
+**Formel:** Durchsatz = Bytes × 8 / Sekunden. Eine 10-MB-Antwort, die 0,8 s braucht, ist etwa 100 Mbps, egal, was die Leitung nominell kann.
+
+<Warning title="Nur Verkehr mitschneiden, den du mitschneiden darfst">Paketmitschnitte enthalten Zugangsdaten, Tokens, personenbezogene Daten und den vollen Inhalt unverschlüsselter Protokolle. Schneide auf deinen eigenen Systemen mit, im Labor oder mit ausdrücklicher Genehmigung. Bewahre Mitschnitte sicher auf und lösche sie, wenn die Untersuchung vorbei ist. „Es lag auf der Leitung“ ist keine rechtliche oder ethische Rechtfertigung.</Warning>
+
+<Axiom>Ein Mitschnitt ist ein Beweis, keine Erzählung. Lies die Felder, prüfe die Arithmetik und lass das Paket dir sagen, was passiert ist.</Axiom>
+
+## Häufig gestellte Fragen
+
+**Warum zeigt mein Mitschnitt ein Paket, das größer als die MTU ist?**
+Weil der Mitschnitt auf dem Host nach dem Segmentation Offload entstanden ist. Die NIC hatte den großen Buffer noch nicht in leitungstaugliche Frames zerlegt. Schneide an der NIC mit oder deaktiviere TSO/GSO, um die echten Pakete zu sehen.
+
+**Warum sehe ich Prüfsummenfehler bei Paketen, die funktionieren?**
+Checksum Offload kann das Prüfsummenfeld im Mitschnitt unvollständig zurücklassen, wobei die NIC es später ergänzt. Ein Prüfsummenfehler in einem Host-Mitschnitt ist oft ein Artefakt, kein echter Fehler.
+
+**Wie lese ich eine TLS-Konversation?**
+Du kannst die Handshake-Metadaten lesen — Versionen, SNI, Zertifikatsgrößen, Alerts —, ohne die Anwendungsdaten zu entschlüsseln. Um den Klartext zu sehen, brauchst du die Sitzungsschlüssel, was nur auf Systemen angebracht ist, die du kontrollierst.
+
+**Was ist der häufigste Fehler beim Lesen von Paketen?**
+Anzunehmen, dass der Mitschnittpunkt sieht, was die Leitung sieht. NAT, Proxys, Offloads und lokale Firewalls verändern das Paket alle auf dem Weg zwischen der Anwendung und der physischen Verbindung.
+
+### Weiterführende Literatur
+
+- [RFC 791 — Internet Protocol](https://www.rfc-editor.org/rfc/rfc791) und [RFC 793 — Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc793)
+- [RFC 768 — User Datagram Protocol](https://www.rfc-editor.org/rfc/rfc768)
+- W. Richard Stevens, *TCP/IP Illustrated, Volume 1*, Kapitel zu den IP-, TCP- und UDP-Headern.
+- Das Wireshark User's Guide und das `tshark`-Handbuch.
+- Die Manpage von `tcpdump`, besonders Capture-Filter und Snapshot-Länge.
+- Charles M. Kozierok, *The TCP/IP Guide*, für Header-Diagramme und Erklärungen Feld für Feld.
+
+### Fun Facts und Notizen
+
+- Ein Ethernet-Frame in Mindestgröße ist 64 Bytes groß, inklusive FCS. Bei 10 Gbps sind das etwa 14,88 Millionen Frames pro Sekunde — die Paketrate, nicht die Bitrate, ist oft das eigentliche Limit.
+- TCP-Sequenznummern zählen Bytes, keine Pakete. Ein Segment von 1.460 Bytes erhöht die Sequenznummer um 1.460.
+- Die IPv4-Prüfsumme deckt nur den Header ab, nicht den Payload. Die Prüfsummen von TCP und UDP decken einen Pseudo-Header plus den Payload ab.
+- Wiresharks drei Bereiche — Paketliste, Detailbaum und Bytes — sind drei Ansichten desselben Offset-Raums. Wer die Offsets lernt, nutzt die anderen beiden Bereiche schneller.

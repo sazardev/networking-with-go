@@ -1,0 +1,113 @@
+---
+id: "[1.16.0]"
+title: "Routing zwischen Netzwerken: Longest Prefix, OSPF und BGP"
+---
+
+# Routing zwischen Netzwerken: Longest Prefix, OSPF und BGP
+
+> „Gut, schnell, günstig: nimm zwei davon (alle drei geht nicht)."
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+Ein Switch leitet Frames innerhalb eines Netzwerks weiter. Ein Router leitet Pakete *zwischen* Netzwerken weiter, und zwar ohne eine Karte des gesamten Internets. Jeder Router kennt nur eine Tabelle aus Zielen und Next Hops, und jedes Paket wird Hopp für Hopp entschieden. Das Internet ist das, was entsteht, wenn sich tausende dieser lokalen Entscheidungen gut genug einig sind, um ein Paket über den Planeten zu bringen.
+
+Routing ist der Punkt, an dem Netzwerktechnik aufhört, ein Verkabelungsproblem zu sein, und zu einem Policy-Problem wird. Der kürzeste Pfad ist selten die ganze Antwort: Ein Netzwerk bevorzugt vielleicht einen günstigeren Provider, einen längeren Pfad mit besserer Latenz oder eine Route, die den Verkehr in einer Region hält. Dieses Kapitel baut das Vokabular auf, um solche Entscheidungen zu lesen: die Longest-Prefix-Regel, die jeder Router anwendet, die Protokolle, die die Tabelle innerhalb einer Organisation füllen, und BGP, das Protokoll, das Organisationen zusammennäht.
+
+### Das längste Präfix gewinnt
+
+Jeder Router hat eine **Routing-Tabelle**, auch **RIB** (Routing Information Base) genannt. Jede Zeile sagt: Um dieses Netzwerk zu erreichen, schicke das Paket zu diesem Next Hop. Wenn ein Paket ankommt, vergleicht der Router die Ziel-IP mit jeder Zeile und wählt den spezifischsten Treffer — das **längste Präfix**.
+
+```
+Destination          Next hop        Interface
+0.0.0.0/0            203.0.113.1     wan0      (default route)
+10.0.0.0/8           10.0.0.1        lan0
+10.1.0.0/16          10.1.0.1        lan1
+10.1.2.0/24          10.1.2.1        lan2
+```
+
+Ein Paket an `10.1.2.55` passt auf alle vier Zeilen, also gewinnt das `/24`: Es ist die spezifischste Aussage, die der Router hat. Ein Paket an `10.9.9.9` passt nur auf `/8` und die Default Route; `/8` gewinnt. Ein Paket an `8.8.8.8` passt nur auf die Default Route, und so erreichen die meisten Haushalte das Internet: „Wenn du nichts Spezifischeres weißt, schick es upstream."
+
+Das ist die gesamte Forwarding-Entscheidung. Der Router kompiliert die RIB zu einer **FIB** (Forwarding Information Base), einer hardwarefreundlichen Struktur — oft ein TCAM oder ein komprimierter Trie — die „Longest Match" mit Line Rate beantworten kann, ohne eine Million Zeilen zu durchsuchen. Eine spezifischere Route schlägt immer eine weniger spezifische, egal welche Metrik das Routing-Protokoll ihr mitgegeben hat. **Die Präfixlänge ist König.**
+
+### Metriken, Administrative Distance und Vertrauen
+
+Wenn zwei Protokolle eine Route zum selben Präfix anbieten, braucht ein Router einen Tiebreaker, bevor er überhaupt Metriken vergleicht. Cisco-Geräte nennen das **Administrative Distance**: Connected Routes schlagen statische Routen, statische Routen schlagen OSPF, OSPF schlägt RIP und so weiter. Die Werte sind herstellerspezifisch, aber die Idee ist universell: Ein Router vertraut manchen Quellen mehr als anderen. Metriken vergleichen nur Routen desselben Protokolls.
+
+Das ist der Grund, warum eine statische Route eine dynamische überschreiben kann und warum eine Floating Static Route — eine statische Route mit absichtlich schlechterer Administrative Distance — ein üblicher Backup-Pfad ist. Es ist auch der Grund, warum „die Route existiert, aber der Verkehr fließt anderswo lang" meist kein Bug ist: Es ist Policy, ausgedrückt als Präferenz.
+
+### Statisch, Default und Dynamisch
+
+Eine **statische Route** wird von einem Administrator eingetippt und ändert sich nie von selbst. Für ein kleines Netzwerk, einen Stub-Standort oder ein bewusstes Override ist sie perfekt. Für alles, was sich ändert, ist sie furchtbar: Wenn ein Link ausfällt, zeigt eine statische Route weiter auf einen toten Next Hop, bis ein Mensch es bemerkt.
+
+Eine **Default Route** (`0.0.0.0/0`) ist eine besondere statische Route mit der Bedeutung „alles andere". Heimrouter nutzen sie, um den gesamten nicht-lokalen Verkehr zum ISP zu schicken.
+
+**Dynamische Routing-Protokolle** lassen Router Erreichbarkeitsinformationen austauschen und nach einem Ausfall automatisch konvergieren. Sie unterscheiden sich darin, was sie optimieren und wie weit sie skalieren. Zwei Familien zählen:
+
+- **Interior Gateway Protocols** laufen innerhalb einer Organisation: OSPF, IS-IS, EIGRP.
+- **Exterior Gateway Protocols** laufen zwischen Organisationen: BGP.
+
+### OSPF: Eine geteilte Karte der Area
+
+OSPF ([RFC 2328](https://www.rfc-editor.org/rfc/rfc2328) für IPv4, [RFC 5340](https://www.rfc-editor.org/rfc/rfc5340) für IPv6) ist ein **Link-State**-Protokoll. Jeder Router flutet Informationen über seine eigenen Links — mit wem er verbunden ist und zu welchen Kosten — und jeder Router baut dieselbe Karte der Area. Danach lässt jeder Dijkstras Algorithmus auf dieser Karte laufen, um den kürzesten Pfad zu jedem Ziel zu berechnen.
+
+Die Kosten leiten sich aus der Bandbreite ab: `cost = reference bandwidth / interface bandwidth`. Mit der üblichen Referenz von 100 Mbps kostet ein 100-Mbps-Link 1 und ein 10-Mbps-Link 10; mit einer 1-Gbps-Referenz kostet ein 1-Gbps-Link 1 und ein 100-Mbps-Link 10. Die Referenz ist eine Implementierungsentscheidung, also prüfe sie, bevor du Kosten zwischen Herstellern vergleichst.
+
+OSPF skaliert, indem es ein großes Netzwerk in **Areas** aufteilt. Area 0 ist das Backbone; andere Areas verbinden sich über **Area Border Router** damit. Router innerhalb einer Area brauchen nur die Karte dieser Area, nicht die der ganzen Organisation, und das hält Datenbank und Berechnung überschaubar. In einem Multi-Access-Segment wählen Router einen **Designated Router** und einen Backup, um die Zahl der Adjacencies und die Flutungsmenge zu reduzieren.
+
+<DeepDive title="Warum Link-State-Protokolle fluten, und warum das in Ordnung ist">Ein Distance-Vector-Protokoll sagt seinen Nachbarn „Ich erreiche Netzwerk X zu Kosten N" und vertraut darauf, was sie ihm erzählen. Ein Link-State-Protokoll sagt allen „Hier ist mein eigener Link zu Y, mit Kosten N" und lässt jeden Router die Karte selbst bauen. Fluten klingt teuer, aber es passiert nur, wenn sich etwas ändert, und es gibt jedem Router eine konsistente, schleifenfreie Sicht. Der Trade-off sind Speicher und CPU: Link-State-Router speichern die Topologie der ganzen Area, und darum gibt es Areas.</DeepDive>
+
+### BGP: Das Protokoll, das das Internet zusammenhält
+
+BGP ([RFC 4271](https://www.rfc-editor.org/rfc/rfc4271)) ist anders geartet. Es läuft zwischen **Autonomen Systemen** — Netzwerken, die einem ISP, einem Cloud-Provider, einer Universität oder einem Unternehmen gehören — und seine Aufgabe ist nicht, den kürzesten Pfad zu finden. Seine Aufgabe ist, **Erreichbarkeit** auszutauschen und jedes Netzwerk seine **Policy** anwenden zu lassen.
+
+Ein Autonomes System wird durch eine **AS-Nummer** identifiziert. BGP-Speaker bauen eine TCP-Session auf Port 179 auf, tauschen Routen aus und hängen an jede Ankündigung einen **AS-Pfad**: die Liste der Autonomen Systeme, die eine Route durchlaufen hat. Wenn ein Router sein eigenes AS im Pfad sieht, verwirft er die Route — das ist der Mechanismus zur Schleifenvermeidung.
+
+```
+Route to 203.0.113.0/24
+AS path: 64500 64510 64520
+```
+
+BGP wählt unter Routen anhand einer langen Liste von Attributen: Weight, Local Preference, AS-Pfadlänge, Origin, MED und so weiter. Die ersten Attribute sind lokale Policy, keine Distanz. Ein Netzwerk kann eine Route über einen längeren AS-Pfad bevorzugen, weil sie günstiger ist oder ein Provider aus geschäftlichen Gründen bevorzugt wird. **BGP ist Policy first, Shortest Path second**, und genau darum kann es ein globales Netzwerk ohne zentrale Autorität zusammenhalten.
+
+Zwei Verfeinerungen sind es wert, gekannt zu werden. **BGP Communities** sind Tags, die an Routen hängen und mit denen Netzwerke sich gegenseitig Policy signalisieren können — „kein Export", „Prepend an diesen Peer", „das ist eine Kundenroute". **RPKI** (Resource Public Key Infrastructure) fügt signierte **ROAs** hinzu, die aussagen, welches AS berechtigt ist, ein Präfix zu originieren; Router, die **Route Origin Validation** durchführen, können Hijacks ablehnen. Nichts davon ist universell, und darum passieren Route Leaks noch immer.
+
+<Warning title="Ein BGP-Fehler kann global sein">Ein fehlkonfigurierter Router, der ein Präfix ankündigt, das ihm nicht gehört, kann Verkehr aus einem großen Teil des Internets anziehen — ein **Route Leak** oder **Hijack**. Der berühmte Ausfall von Pakistan Telecom 2008, der Facebook-Rückzug 2021 und unzählige kleinere Vorfälle kamen alle von BGP-Ankündigungen, nicht von kaputten Kabeln. Die Verteidigung sind Routenfilter, RPKI-Origin-Validierung und Maximum-Prefix-Limits. BGP vertraut Ankündigungen standardmäßig; dieses Vertrauen ist die Schwachstelle.</Warning>
+
+### Wo MPLS, VXLAN und Anycast hineinpassen
+
+Drei Ideen tauchen in modernen Netzwerken ständig auf und verdienen einen Namen, noch bevor du ihnen im Detail begegnest:
+
+- **MPLS** hängt ein kurzes Label an jedes Paket und leitet anhand des Labels statt per IP-Lookup weiter. Der Label-Stack macht Traffic Engineering und VPNs für Carrier praktikabel; **Segment Routing** behält dieselbe Idee, kodiert aber den Pfad im Label-Stack oder IPv6-Header des Pakets.
+- **VXLAN** packt einen Layer-2-Frame in ein UDP-Paket (Zielport standardmäßig 4789), mit einem 24-Bit-VNI, das das Tenant-Netzwerk identifiziert. So bauen große Rechenzentren virtuelle Layer-2-Netzwerke über ein Layer-3-Underlay, ohne das Limit von 4.094 VLANs.
+- **Anycast** kündigt dasselbe IP-Präfix von vielen Standorten aus an. BGP routet jeden Nutzer zum nächstgelegenen. So funktionieren Root-DNS-Server, CDNs und DDoS-Scrubbing-Center.
+
+<Axiom>Routing ist nicht ein Algorithmus. Es ist ein Stapel lokaler Entscheidungen: das längste Präfix im Router, eine geteilte Karte in einer Organisation und Policy zwischen Organisationen.</Axiom>
+
+## Häufig gestellte Fragen
+
+**Wenn eine Route einen kürzeren AS-Pfad hat, bevorzugt BGP sie dann immer?**
+Nein. Local Preference und andere Policy-Attribute werden zuerst ausgewertet. Ein Provider bevorzugt vielleicht absichtlich einen längeren Pfad, der günstiger ist oder besseren Service bietet. Die AS-Pfadlänge ist ein Tiebreaker, nicht die Regel.
+
+**Warum kann OSPF nicht das ganze Internet tragen?**
+Weil jeder Router die gesamte Topologie bräuchte und jede Änderung überallhin fluten würde. OSPF ist für eine administrative Domäne entworfen. BGP existiert genau, um Domänen zu verbinden, ohne ihre internen Karten zu teilen.
+
+**Was ist der Unterschied zwischen einem gerouteten und einem geswitchten Netzwerk?**
+Ein Switch leitet anhand der MAC-Adresse innerhalb einer Broadcast-Domäne weiter. Ein Router leitet anhand der IP zwischen Subnetzen weiter und dekrementiert die TTL. Die meisten Netzwerke sind ein Mix: geswitchter Access, gerouteter Core.
+
+**Bedeutet eine Default Route immer „das Internet"?**
+Nein. Sie bedeutet „wenn keine spezifischere Route passt, schick es hierhin". Auf einem Heimrouter ist das der ISP. Auf einem Server ist es vielleicht eine Firewall oder ein VPN-Gateway. Die Bedeutung hängt davon ab, was auf der anderen Seite liegt.
+
+### Weiterführende Literatur
+
+- [RFC 4271 — A Border Gateway Protocol 4 (BGP-4)](https://www.rfc-editor.org/rfc/rfc4271)
+- [RFC 2328 — OSPF Version 2](https://www.rfc-editor.org/rfc/rfc2328) und [RFC 5340 — OSPF for IPv6](https://www.rfc-editor.org/rfc/rfc5340)
+- [RFC 6480 — An Infrastructure to Support Secure Internet Routing (RPKI)](https://www.rfc-editor.org/rfc/rfc6480)
+- Sam Halabi, *Internet Routing Architectures* (Cisco Press), für BGP-Policy und -Design.
+- Jeff Doyle und Jennifer Carroll, *Routing TCP/IP, Volume 1*, für OSPF und Interior Routing in der Tiefe.
+- Radia Perlman, *Interconnections*, Kapitel über Routing und Bridges.
+
+### Fun Facts und Anmerkungen
+
+- Die IPv4-Routing-Tabelle eines vollständigen Internet-Feeds enthält ungefähr eine Million Präfixe. Ein Router durchsucht sie nicht linear; er nutzt spezialisierte Hardware und Tries (Präfixbäume), um den längsten Treffer mit Line Rate zu finden.
+- BGP läuft seit 1989 auf TCP-Port 179. Das Protokoll hat vier Versionen überlebt und ein Internet, das von einem Forschungsnetzwerk zu einer globalen Infrastruktur gewachsen ist.
+- Anycast ist der Grund, warum `8.8.8.8` auf mehreren Kontinenten gleichzeitig schnell sein kann: Es ist nicht ein Server, es ist eine Adresse, die von vielen Orten angekündigt wird.
+- Das TTL-Feld wurde ursprünglich in Sekunden gemessen, aber in der Praxis dekrementiert jeder Router es um eins. Es überlebt als Hop-Zähler und als der Trick, den traceroute nutzt.

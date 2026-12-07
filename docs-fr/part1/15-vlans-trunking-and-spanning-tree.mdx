@@ -1,0 +1,100 @@
+---
+id: "[1.15.0]"
+title: "VLAN, trunking et spanning tree"
+---
+
+# VLAN, trunking et spanning tree
+
+> « Je pense que jamais je ne verrai / un graphe plus beau qu'un arbre. / Un arbre dont la propriété cruciale / est une connectivité sans boucle. »
+> — Radia Perlman, « Algorhyme » (1985)
+
+Un switch fait exactement une chose, et bien : il transmet les trames à l'intérieur d'un domaine de diffusion. C'est une qualité jusqu'à ce que le domaine devienne trop grand. Chaque requête ARP, chaque discover DHCP, chaque diffusion d'une imprimante bavarde interrompt chaque appareil du segment. La solution standard n'est pas un switch plus gros ni un lien plus rapide ; c'est de construire plusieurs réseaux logiques par-dessus le même réseau physique. C'est ça, un **VLAN**.
+
+Ce chapitre couvre les deux idées qui font passer la couche 2 à l'échelle : les VLAN, qui divisent un switch physique en plusieurs domaines de diffusion, et le spanning tree, qui empêche les chemins redondants entre ces domaines de se transformer en boucles. Les deux sont généralement enseignés ensemble parce qu'ils échouent ensemble : une mauvaise configuration de trunk peut faire fuiter le trafic entre VLAN, et un loop guard absent peut faire tomber tous les VLAN d'un coup.
+
+### Un switch, plusieurs réseaux
+
+Un VLAN, ou Virtual LAN, est un domaine de diffusion implémenté en logiciel ([IEEE 802.1Q](https://standards.ieee.org/ieee/802.1Q/10323/)). Des ports peuvent être assignés à différents VLAN, et le switch garde leur trafic séparé même si les ports partagent le même matériel. Une trame appartenant au VLAN 10 n'est jamais inondée vers les ports du VLAN 20.
+
+C'est la même isolation que le subnetting vous offre en couche 3, descendue en couche 2. Une entreprise peut mettre l'ingénierie, le Wi-Fi invité et les caméras IP sur trois VLAN, chacun avec son propre sous-réseau, tout en utilisant les mêmes switchs physiques. Une caméra compromise ne peut pas diffuser dans le segment d'ingénierie, et une tempête de diffusion dans un VLAN n'atteint pas les autres.
+
+L'isolation n'est pas en soi une frontière de sécurité. Elle réduit le rayon d'impact et rend la politique applicable, mais un attaquant déterminé sur un trunk mal configuré peut parfois la franchir. Considérez le VLAN comme le mur et l'ACL ou le pare-feu entre VLAN comme la serrure.
+
+### Le tag 802.1Q
+
+La question évidente est : comment une trame indique-t-elle au switch à quel VLAN elle appartient ? La réponse est un petit tag inséré dans le header Ethernet par IEEE 802.1Q :
+
+```
++------+------+------+---------+------------+---------+------+
+| Dst  | Src  | TPID |  TCI    | EtherType  | Payload | FCS  |
+| 6 B  | 6 B  | 2 B  | 2 B     | 2 B        | ...     | 4 B  |
++------+------+------+---------+------------+---------+------+
+                    VLAN ID (12 bits, 1-4094)
+```
+
+Le tag fait quatre octets. Le **TPID** (`0x8100`) dit « un tag VLAN suit ». Le **TCI** transporte trois champs : un **Priority Code Point** de 3 bits utilisé pour la QoS, un **Drop Eligible Indicator** d'un bit, et le **VLAN ID** de 12 bits. Douze bits permettent les ID de 1 à 4094 ; 0 et 4095 sont réservés.
+
+Un port configuré en **access port** appartient à un seul VLAN et envoie généralement des trames non taguées — les appareils qui y sont branchés ne connaissent rien aux VLAN. Un **trunk port** transporte de nombreux VLAN entre des switchs ou vers un routeur, et chaque trame qui y passe porte un tag, sauf les trames du VLAN natif. C'est ainsi qu'un seul câble entre deux switchs peut transporter tout le campus.
+
+Le **VLAN natif** est le VLAN dont les trames sont envoyées non taguées sur un trunk. Il existe pour la compatibilité, et c'est une source classique d'ennuis : si les deux extrémités ne sont pas d'accord sur le VLAN natif, les trames atterrissent silencieusement dans le mauvais réseau. Sur un réseau bien géré, on le change pour un VLAN inutilisé et on n'y touche plus. **QinQ** (802.1ad) empile un second tag, ce qui permet aux opérateurs d'étendre l'espace VLAN au-delà de 4 094 ou de garder les tags clients séparés des leurs.
+
+```
+[Switch A] === trunk (tags 10, 20, 30) === [Switch B]
+   |                  |                        |
+ access 10        access 20                access 30
+```
+
+### Le routage entre VLAN
+
+Un VLAN est une frontière de couche 2, donc les appareils de VLAN différents ne peuvent pas se joindre sans un routeur. Il existe deux conceptions courantes. **Router-on-a-stick** utilise un seul lien physique vers le routeur, configuré en trunk avec une sous-interface par VLAN ; le routeur tague et détague le trafic au fur et à mesure qu'il route entre les sous-réseaux. Un **switch de couche 3** fait la même chose en interne via des **switch virtual interfaces**, en routant entre VLAN à la vitesse du fil, ce que la plupart des campus et centres de données utilisent aujourd'hui.
+
+Dans les deux cas, la règle est la même : les VLAN créent la séparation, et un appareil de couche 3 décide de ce qui est autorisé à la franchir. La séparation ne vaut que ce que valent les règles du routeur.
+
+### Spanning tree : éviter que la boucle ne dévore le réseau
+
+La redondance crée un nouveau problème. Connectez deux switchs avec deux câbles, et une trame de diffusion a deux chemins. Ethernet n'a pas de TTL, donc la trame boucle indéfiniment, se multipliant à chaque passage par un switch. En quelques secondes, le réseau est saturé et inutilisable. C'est une **tempête de diffusion**, et c'est l'un des moyens les plus rapides de faire tomber un LAN.
+
+Le **Spanning Tree Protocol** ([IEEE 802.1D](https://standards.ieee.org/ieee/802.1D/10322/)) résout le problème en transformant une topologie physique bouclée en un arbre logique sans boucle. Les switchs échangent des **BPDUs** (Bridge Protocol Data Units), élisent un **root bridge** — celui qui a le plus petit bridge ID, une priorité plus une adresse MAC — puis chaque autre switch choisit le meilleur chemin vers cette racine. Les ports qui créeraient une boucle sont mis dans un état de blocage, de sorte qu'ils ne transportent aucune donnée. Si un lien tombe, le spanning tree reconverge et débloque un chemin alternatif.
+
+Le STP classique est lent : la convergence peut prendre 30 à 50 secondes, et les ports passent par les états blocking, listening, learning et forwarding. **RSTP** (Rapid Spanning Tree, 802.1w) réduit cela à quelques secondes grâce à des rôles de port explicites (root, designated, alternate, backup) et un handshake proposal/agreement. **MSTP** (802.1s) fait tourner un arbre par groupe de VLAN au lieu d'un arbre par VLAN, ce qui garde les grands réseaux gérables. **PVST+** de Cisco fait tourner un arbre distinct par VLAN, ce qui donne un contrôle plus fin au prix de plus de BPDUs.
+
+Les garde-fous opérationnels comptent autant que l'algorithme. **BPDU Guard** désactive un port access qui reçoit soudain un BPDU, ce qui empêche un utilisateur de brancher un switch et de devenir la racine. **Root Guard** empêche un switch en aval de prendre la place de racine. **Loop Guard** bloque un port qui cesse de recevoir des BPDUs au lieu de le laisser transmettre dans une boucle. Les centres de données évitent parfois complètement le spanning tree avec des fabrics **MLAG** ou **EVPN/VXLAN**, mais le problème de fond — une boucle est gratuite, et Ethernet n'a pas de TTL — est le même autour duquel ils conçoivent.
+
+<DeepDive title="Les VLAN ne sont pas en soi une frontière de sécurité">Les VLAN séparent le trafic ordinaire, mais ce ne sont pas des pare-feu. Les attaques de **VLAN hopping** existent : un appareil peut parfois négocier un trunk, doubler le tag d'une trame ou exploiter un VLAN natif mal configuré pour atteindre un autre VLAN. Considérez les VLAN comme une segmentation pour la gestion et la réduction du rayon d'impact, et placez un vrai pare-feu ou une ACL entre les segments qui doivent être isolés pour des raisons de sécurité. Le VLAN est le mur ; l'ACL est la serrure.</DeepDive>
+
+<Warning title="Une boucle que vous avez créée sans le savoir">La cause la plus fréquente d'une tempête de diffusion est un câble branché sur deux ports du même switch, ou un petit switch de bureau connecté deux fois à la prise murale. Le spanning tree l'attrape généralement, mais seulement s'il est activé et que les ports ne sont pas configurés pour le contourner. Une tempête ressemble à ceci : toutes les LED des liens clignotent à pleine vitesse, tous les appareils perdent le réseau en même temps, et le CPU des switchs sature à 100 %. Si vous soupçonnez une boucle, débranchez d'abord et diagnostiquez ensuite.</Warning>
+
+### Ce qu'il faut retenir
+
+Les VLAN permettent à un switch physique de se comporter comme plusieurs. Les trunks permettent à plusieurs VLAN de partager un câble. STP empêche les chemins redondants de couche 2 de devenir des boucles. Aucune de ces idées ne change ce qu'est une trame ; ce sont toutes des façons de contrôler où cette trame a le droit d'aller.
+
+<Axiom>La couche 3 passe à l'échelle en routant ; la couche 2 passe à l'échelle en divisant. Les VLAN et le spanning tree sont les outils qui empêchent la partie divisée de s'effondrer en une seule grande boucle.</Axiom>
+
+## Questions fréquentes
+
+**Deux appareils de VLAN différents peuvent-ils communiquer sans routeur ?**
+Non. Ils sont dans des domaines de diffusion différents et des sous-réseaux différents. Un appareil de couche 3 — un routeur ou un switch de couche 3 — doit faire le routage entre eux, et ses ACL décident si ce trafic est autorisé.
+
+**Pourquoi ai-je besoin d'un trunk au lieu d'un simple câble par VLAN ?**
+Un trunk transporte de nombreux VLAN sur un seul lien, ce qui rend les VLAN pratiques entre switchs. Un câble par VLAN fonctionnerait, mais cela irait à l'encontre de l'objectif de partage de l'infrastructure.
+
+**Si le spanning tree bloque un port, ce lien est-il perdu ?**
+Il est en veille, pas perdu. Si le chemin actif tombe, STP reconverge et le port bloqué prend le relais. C'est justement l'intérêt de payer pour du câblage redondant.
+
+**Un VLAN, est-ce la même chose qu'un sous-réseau ?**
+Pas exactement. Un VLAN est de couche 2 ; un sous-réseau est de couche 3. En pratique, ils sont généralement associés un à un, mais un VLAN peut transporter plusieurs sous-réseaux et un sous-réseau peut s'étendre sur plusieurs VLAN dans des conceptions inhabituelles. La conception courante et propre, c'est un VLAN par sous-réseau.
+
+### Pour aller plus loin
+
+- [IEEE 802.1Q — Bridges and Bridged Networks (tag VLAN)](https://standards.ieee.org/ieee/802.1Q/10323/)
+- [IEEE 802.1D — Media Access Control Bridges (spanning tree)](https://standards.ieee.org/ieee/802.1D/10322/)
+- Radia Perlman, « An Algorithm for Distributed Computation of a Spanning Tree in an Extended LAN », *ACM SIGCOMM Computer Communication Review*, 1985.
+- Radia Perlman, *Interconnections: Bridges, Routers, Switches, and Internetworking Protocols*, chapitres sur le bridging et le spanning tree.
+- Cisco, *Campus LAN and Wireless LAN Solution Design Guide* (sections de conception VLAN et STP).
+
+### Anecdotes et notes
+
+- Le VLAN ID de 12 bits donne 4 094 VLAN utilisables, c'est pourquoi les grands opérateurs ont inventé le Q-in-Q : empiler deux tags pour étendre l'espace.
+- Le spanning tree a été inventé par Radia Perlman dans les années 1980. Son poème à ce sujet, « Algorhyme », est l'un des rares documents de protocole écrits en vers.
+- Une tempête de diffusion peut saturer un lien gigabit en bien moins d'une seconde. C'est pourquoi « ajouter juste un autre câble pour la redondance » sans STP est un pari, pas une conception.
+- Le VLAN natif existe surtout pour la rétrocompatibilité avec les appareils qui ne comprennent pas les tags. Sur un réseau bien géré, il est souvent changé pour un VLAN inutilisé et laissé tranquille.

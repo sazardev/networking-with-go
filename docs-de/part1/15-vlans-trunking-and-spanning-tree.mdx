@@ -1,0 +1,100 @@
+---
+id: "[1.15.0]"
+title: "VLANs, Trunking und Spanning Tree"
+---
+
+# VLANs, Trunking und Spanning Tree
+
+> „Ich glaube, ich werde nie etwas sehen / Schöneres als einen Baum im Graphen. / Einen Baum, dessen entscheidende Eigenschaft / schleifenfreie Verbundenheit ist."
+> — Radia Perlman, „Algorhyme" (1985)
+
+Ein Switch macht genau eine Sache gut: Er leitet Frames innerhalb einer Broadcast-Domain weiter. Das ist ein Feature, bis die Domain zu groß wird. Jede ARP-Anfrage, jedes DHCP Discover, jeder Broadcast eines geschwätzigen Druckers unterbricht jedes Gerät im Segment. Die übliche Lösung ist nicht ein größerer Switch oder eine schnellere Leitung; es ist der Aufbau mehrerer logischer Netzwerke auf demselben physischen. Das ist ein **VLAN**.
+
+Dieses Kapitel behandelt die zwei Ideen, die Layer 2 skalierbar machen: VLANs, die einen physischen Switch in mehrere Broadcast-Domains aufteilen, und Spanning Tree, das verhindert, dass redundante Pfade zwischen diesen Domains zu Loops werden. Beide werden meist zusammen gelehrt, weil sie zusammen versagen: Eine falsch konfigurierte Trunk-Verbindung kann Traffic zwischen VLANs durchsickern lassen, und ein fehlender Loop Guard kann alle VLANs auf einmal ausfallen lassen.
+
+### Ein Switch, mehrere Netzwerke
+
+Ein VLAN, ein Virtual LAN, ist eine in Software umgesetzte Broadcast-Domain ([IEEE 802.1Q](https://standards.ieee.org/ieee/802.1Q/10323/)). Ports lassen sich verschiedenen VLANs zuweisen, und der Switch hält ihren Traffic getrennt, obwohl die Ports dieselbe Hardware teilen. Ein Frame, das zu VLAN 10 gehört, wird nie auf Ports in VLAN 20 geflutet.
+
+Das ist dieselbe Isolation, die dir Subnetting auf Layer 3 gibt, nur nach unten auf Layer 2 verlagert. Ein Unternehmen kann Engineering, Gast-WLAN und IP-Kameras in drei VLANs stecken, jedes mit eigenem Subnetz, und trotzdem dieselben physischen Switches verwenden. Eine kompromittierte Kamera kann nicht ins Engineering-Segment broadcasten, und ein Broadcast-Storm in einem VLAN erreicht die anderen nicht.
+
+Die Isolation ist für sich genommen keine Sicherheitsgrenze. Sie verkleinert den Blast Radius und macht Policies durchsetzbar, aber ein entschlossener Angreifer auf einem falsch konfigurierten Trunk kann sie manchmal überwinden. Behandle das VLAN als die Mauer und die ACL oder Firewall zwischen VLANs als das Schloss.
+
+### Das 802.1Q-Tag
+
+Die naheliegende Frage ist, wie ein Frame dem Switch sagt, zu welchem VLAN es gehört. Die Antwort ist ein kleines Tag, das IEEE 802.1Q in den Ethernet-Header einfügt:
+
+```
++------+------+------+---------+------------+---------+------+
+| Dst  | Src  | TPID |  TCI    | EtherType  | Payload | FCS  |
+| 6 B  | 6 B  | 2 B  | 2 B     | 2 B        | ...     | 4 B  |
++------+------+------+---------+------------+---------+------+
+                    VLAN ID (12 bits, 1-4094)
+```
+
+Das Tag ist vier Bytes groß. Die **TPID** (`0x8100`) sagt „es folgt ein VLAN-Tag". Die **TCI** trägt drei Felder: einen 3-Bit-**Priority Code Point** für QoS, ein 1-Bit-**Drop Eligible Indicator** und die 12-Bit-**VLAN ID**. Zwölf Bits erlauben IDs von 1 bis 4094; 0 und 4095 sind reserviert.
+
+Ein Port, der als **Access Port** konfiguriert ist, gehört zu einem VLAN und sendet normalerweise ungetaggte Frames — die daran angeschlossenen Geräte wissen nichts von VLANs. Ein **Trunk Port** trägt viele VLANs zwischen Switches oder zu einem Router, und jedes Frame darauf trägt ein Tag, außer Frames im Native VLAN. So kann ein einziges Kabel zwischen zwei Switches den ganzen Campus tragen.
+
+Das **Native VLAN** ist das eine VLAN, dessen Frames auf einem Trunk ungetaggt gesendet werden. Es existiert aus Kompatibilitätsgründen und ist eine klassische Fehlerquelle: Wenn sich die beiden Enden uneinig sind, welches VLAN das native ist, landen Frames stillschweigend im falschen Netzwerk. In einem gut geführten Netzwerk wird es auf ein unbenutztes VLAN geändert und dann in Ruhe gelassen. **QinQ** (802.1ad) stapelt ein zweites Tag, so erweitern Provider den VLAN-Bereich über 4.094 hinaus oder halten Kunden-Tags getrennt von ihren eigenen.
+
+```
+[Switch A] === trunk (tags 10, 20, 30) === [Switch B]
+   |                  |                        |
+ access 10        access 20                access 30
+```
+
+### Routing zwischen VLANs
+
+Ein VLAN ist eine Layer-2-Grenze, also können Geräte in verschiedenen VLANs einander ohne Router nicht erreichen. Es gibt zwei übliche Designs. **Router-on-a-stick** nutzt eine physische Verbindung zum Router, konfiguriert als Trunk mit einem Subinterface pro VLAN; der Router taggt und untaggt Traffic, während er zwischen Subnetzen routet. Ein **Layer-3-Switch** erledigt dasselbe intern über **Switch Virtual Interfaces**, routet zwischen VLANs mit Wire Speed, und das nutzen heute die meisten Campusse und Rechenzentren.
+
+So oder so gilt dieselbe Regel: VLANs schaffen die Trennung, und ein Layer-3-Gerät entscheidet, was sie überqueren darf. Die Trennung ist nur so gut wie die Regeln des Routers.
+
+### Spanning Tree: Wie man verhindert, dass der Loop das Netzwerk frisst
+
+Redundanz erschafft ein neues Problem. Verbinde zwei Switches mit zwei Kabeln, und ein Broadcast-Frame hat zwei Pfade. Ethernet hat kein TTL, also kreist das Frame für immer und vervielfacht sich bei jedem Switch, den es überquert. Innerhalb von Sekunden ist das Netzwerk gesättigt und unbrauchbar. Das ist ein **Broadcast-Storm**, und er ist eine der schnellsten Arten, ein LAN lahmzulegen.
+
+Das **Spanning Tree Protocol** ([IEEE 802.1D](https://standards.ieee.org/ieee/802.1D/10322/)) löst das, indem es eine verloopte physische Topologie in einen schleifenfreien logischen Baum verwandelt. Switches tauschen **BPDUs** (Bridge Protocol Data Units) aus, wählen eine **Root Bridge** — die mit der niedrigsten Bridge-ID, einer Priorität plus einer MAC-Adresse — und dann wählt jeder andere Switch den besten Pfad zu dieser Wurzel. Ports, die einen Loop erzeugen würden, werden in einen Blocking-Zustand versetzt und tragen so keine Daten. Wenn eine Verbindung ausfällt, konvergiert Spanning Tree neu und gibt einen alternativen Pfad frei.
+
+Klassisches STP ist langsam: Die Konvergenz kann 30 bis 50 Sekunden dauern, und Ports durchlaufen Blocking, Listening, Learning und Forwarding. **RSTP** (Rapid Spanning Tree, 802.1w) drückt das auf wenige Sekunden, mit expliziten Port-Rollen (Root, Designated, Alternate, Backup) und einem Proposal/Agreement-Handshake. **MSTP** (802.1s) betreibt einen Baum pro Gruppe von VLANs statt einen Baum pro VLAN, was große Netzwerke handhabbar hält. Ciscos **PVST+** betreibt einen separaten Baum pro VLAN, was feinere Kontrolle zum Preis von mehr BPDUs gibt.
+
+Operative Schutzmechanismen zählen genauso viel wie der Algorithmus. **BPDU Guard** deaktiviert einen Access Port, der plötzlich eine BPDU empfängt, was verhindert, dass ein Nutzer einen Switch einsteckt und zur Root wird. **Root Guard** hindert einen nachgelagerten Switch daran, die Root-Rolle zu übernehmen. **Loop Guard** blockiert einen Port, der aufhört, BPDUs zu empfangen, statt ihn in einen Loop weiterleiten zu lassen. Rechenzentren umgehen Spanning Tree manchmal ganz mit **MLAG**- oder **EVPN/VXLAN**-Fabrics, aber das zugrunde liegende Problem — ein Loop kostet nichts, und Ethernet hat kein TTL — ist dasselbe, um das sie herum designen.
+
+<DeepDive title="VLANs sind für sich genommen keine Sicherheitsgrenze">VLANs halten gewöhnlichen Traffic auseinander, aber sie sind keine Firewall. **VLAN-Hopping**-Angriffe existieren: Ein Gerät kann manchmal einen Trunk aushandeln, ein Frame doppelt taggen oder ein falsch konfiguriertes Native VLAN ausnutzen, um in ein anderes VLAN zu gelangen. Behandle VLANs als Segmentierung für Verwaltbarkeit und zur Reduzierung des Blast Radius, und setze eine echte Firewall oder ACL zwischen Segmente, die aus Sicherheitsgründen isoliert sein müssen. Das VLAN ist die Mauer; die ACL ist das Schloss.</DeepDive>
+
+<Warning title="Ein Loop, von dem du nicht wusstest, dass du ihn erzeugt hast">Die häufigste Ursache eines Broadcast-Storms ist ein Kabel, das in zwei Ports desselben Switches gesteckt wurde, oder ein Desk-Switch, der zweimal an die Wanddose angeschlossen ist. Spanning Tree fängt das meistens ab, aber nur, wenn es aktiviert ist und die Ports nicht so konfiguriert sind, dass sie es umgehen. Ein Storm sieht so aus: Jede Link-LED blinkt auf Hochtouren, jedes Gerät verliert gleichzeitig das Netzwerk, und die CPU der Switches hängt bei 100 %. Wenn du einen Loop vermutest, erst ausstecken, dann diagnostizieren.</Warning>
+
+### Was du dir merken solltest
+
+VLANs lassen einen physischen Switch wie mehrere wirken. Trunks lassen mehrere VLANs ein Kabel teilen. STP verhindert, dass redundante Layer-2-Pfade zu Loops werden. Keine dieser Ideen ändert, was ein Frame ist; sie alle kontrollieren, wohin dieses Frame gehen darf.
+
+<Axiom>Layer 3 skaliert durch Routing; Layer 2 skaliert durch Aufteilen. VLANs und Spanning Tree sind die Werkzeuge, die verhindern, dass der aufgeteilte Teil zu einem großen Loop kollabiert.</Axiom>
+
+## Häufig gestellte Fragen
+
+**Können zwei Geräte in verschiedenen VLANs ohne Router miteinander sprechen?**
+Nein. Sie sind in verschiedenen Broadcast-Domains und verschiedenen Subnetzen. Ein Layer-3-Gerät — ein Router oder ein Layer-3-Switch — muss zwischen ihnen routen, und seine ACLs entscheiden, ob dieser Traffic erlaubt ist.
+
+**Warum brauche ich einen Trunk statt einfach ein Kabel pro VLAN?**
+Ein Trunk trägt viele VLANs über eine Verbindung, und das macht VLANs zwischen Switches praktikabel. Ein Kabel pro VLAN würde funktionieren, aber den Sinn des Teilens von Infrastruktur verfehlen.
+
+**Wenn Spanning Tree einen Port blockiert, ist diese Verbindung dann verschwendet?**
+Sie ist auf Standby, nicht weg. Wenn der aktive Pfad ausfällt, konvergiert STP neu und der blockierte Port übernimmt. Genau dafür zahlt man für redundante Verkabelung.
+
+**Ist ein VLAN dasselbe wie ein Subnetz?**
+Nicht ganz. Ein VLAN ist Layer 2; ein Subnetz ist Layer 3. In der Praxis werden sie meist eins zu eins abgebildet, aber ein VLAN kann mehrere Subnetze tragen und ein Subnetz kann in ungewöhnlichen Designs mehrere VLANs umfassen. Das übliche, saubere Design ist ein VLAN pro Subnetz.
+
+### Weiterführende Literatur
+
+- [IEEE 802.1Q — Bridges and Bridged Networks (VLAN-Tagging)](https://standards.ieee.org/ieee/802.1Q/10323/)
+- [IEEE 802.1D — Media Access Control Bridges (Spanning Tree)](https://standards.ieee.org/ieee/802.1D/10322/)
+- Radia Perlman, „An Algorithm for Distributed Computation of a Spanning Tree in an Extended LAN", *ACM SIGCOMM Computer Communication Review*, 1985.
+- Radia Perlman, *Interconnections: Bridges, Routers, Switches, and Internetworking Protocols*, Kapitel über Bridging und Spanning Tree.
+- Cisco, *Campus LAN and Wireless LAN Solution Design Guide* (Abschnitte zu VLAN- und STP-Design).
+
+### Fun Facts und Notizen
+
+- Die 12-Bit-VLAN-ID ergibt 4.094 nutzbare VLANs, weshalb große Provider Q-in-Q erfunden haben: zwei Tags stapeln, um den Raum zu erweitern.
+- Spanning Tree wurde in den 1980er-Jahren von Radia Perlman erfunden. Ihr Gedicht darüber, „Algorhyme", ist eines der wenigen Stücke Protokolldokumentation in Versform.
+- Ein Broadcast-Storm kann eine Gigabit-Verbindung in deutlich unter einer Sekunde sättigen. Deshalb ist „einfach noch ein Kabel für Redundanz dazustecken" ohne STP ein Glücksspiel, kein Design.
+- Das Native VLAN existiert vor allem für Abwärtskompatibilität mit Geräten, die keine Tags verstehen. In einem gut geführten Netzwerk wird es oft auf ein unbenutztes VLAN geändert und dann in Ruhe gelassen.

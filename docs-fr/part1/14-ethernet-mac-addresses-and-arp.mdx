@@ -1,0 +1,110 @@
+---
+id: "[1.14.0]"
+title: "Ethernet, adresses MAC et ARP"
+---
+
+# Ethernet, adresses MAC et ARP
+
+> « Il faut que ça marche. »
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+Jusqu'ici, chaque chapitre a traité le réseau en dessous d'IP comme un nuage vague qui, d'une manière ou d'une autre, transporte des paquets. C'est le chapitre où ce nuage prend une forme. Avant qu'un paquet puisse être routé à travers l'internet, il doit survivre à un voyage bien plus petit : depuis votre machine, à travers un switch, jusqu'à l'appareil suivant sur le même réseau local. Ce voyage est le travail d'Ethernet, et les adresses qu'il utilise ne sont pas du tout des adresses IP.
+
+La distinction compte, parce qu'elle explique toute une classe de problèmes qui semblent mystérieux depuis la couche IP. Deux machines peuvent avoir des adresses IP parfaitement valides sur le même sous-réseau et quand même échouer à se parler, parce que ce qui déplace réellement la trame — l'adresse MAC et la résolution ARP qui la découvre — est cassé, périmé ou usurpé. À la fin de ce chapitre, vous devriez pouvoir lire une trame, expliquer comment un switch a appris où se trouve un appareil, et diagnostiquer les trois pannes de couche 2 qui expliquent la plupart des tickets « le réseau est hanté » : une entrée ARP périmée, une boucle, et un domaine de diffusion devenu trop grand.
+
+### Des trames, pas des paquets
+
+IP travaille en **paquets**. Ethernet travaille en **trames**. Une trame est l'enveloppe qu'Ethernet construit autour d'un paquet IP pour qu'il puisse traverser une liaison physique : un morceau de cuivre, un brin de fibre, ou un canal radio. La trame transporte le paquet comme payload, plus les informations d'adressage et de vérification d'erreur dont cette liaison a besoin.
+
+Une trame Ethernet classique ressemble à ceci ([IEEE 802.3](https://standards.ieee.org/ieee/802.3/7071/)) :
+
+```
++----------+-----+---------+---------+----------+-------------+-----+
+| Preamble | SFD | Dst MAC | Src MAC | EtherType|   Payload   | FCS |
+|  7 bytes | 1 B | 6 bytes | 6 bytes |  2 bytes | 46-1500 B   | 4 B |
++----------+-----+---------+---------+----------+-------------+-----+
+```
+
+La **MAC de destination** et la **MAC source** sont des adresses matérielles de 48 bits. L'**EtherType** dit ce qu'il y a à l'intérieur : `0x0800` pour IPv4, `0x86DD` pour IPv6, `0x0806` pour ARP. La **FCS** est une somme de contrôle : si la trame est arrivée corrompue, le récepteur la jette sans rien dire. Ethernet détecte les erreurs ; il ne les retransmet pas. Ce travail revient à TCP, ou à n'importe quel protocole au-dessus qui a décidé que ça l'intéressait.
+
+La limite de payload est la fameuse **MTU**, 1500 octets par défaut. Ce seul nombre explique une part surprenante du comportement d'un réseau, y compris pourquoi les segments TCP ont la taille qu'ils ont et pourquoi Path MTU Discovery existe. C'est aussi un compromis historique : assez grand pour des transferts efficaces, assez petit pour garder une latence faible dans le pire des cas sur le câble partagé autour duquel Ethernet a été conçu.
+
+### Les adresses MAC sont plates à dessein
+
+Une adresse IP est hiérarchique : un routeur peut regarder `192.168.1.0/24` et savoir dans quelle direction se trouve le réseau, sans rien connaître des hôtes individuels. Une adresse MAC n'a pas cette structure. C'est un identifiant plat de 48 bits, généralement écrit comme six paires hexadécimales : `3c:22:fb:1a:2b:3c`.
+
+Les 24 premiers bits sont un **Organizationally Unique Identifier**, attribué à un fabricant. Les 24 derniers bits sont attribués par ce fabricant. En pratique, c'est un registre, pas une route : aucun switch ne peut déduire où se trouve un appareil à partir de sa seule MAC. Un switch apprend la localisation en observant le trafic, ce qui est la suite de l'histoire. Deux bits dans le premier octet ont un sens particulier : le **bit I/G** marque une adresse de groupe (multicast), et le **bit U/L** marque une adresse administrée localement, ce qui est la façon dont les machines virtuelles et les fonctions de confidentialité génèrent des adresses qui ne sont pas gravées dans le matériel.
+
+Parce que les adresses MAC sont plates, elles ne fonctionnent qu'à l'intérieur d'un **domaine de diffusion** : l'ensemble des appareils qui reçoivent les diffusions les uns des autres. Dès que le trafic doit traverser un routeur vers un autre réseau, les adresses MAC sont retirées et remplacées. La MAC de votre ordinateur portable ne traverse jamais l'internet ; elle ne voyage qu'un saut à la fois.
+
+<DeepDive title="Pourquoi la même trame reçoit une nouvelle enveloppe à chaque saut">Une erreur de débutant courante consiste à croire qu'un paquet voyage de votre ordinateur portable à un serveur avec votre adresse MAC attachée tout du long. Ce n'est pas le cas. À chaque routeur, l'ancienne trame est jetée, le paquet IP est examiné, une nouvelle trame est construite pour la liaison suivante, et cette trame porte la MAC du routeur comme source et celle du saut suivant comme destination. Les adresses IP sont de bout en bout ; les adresses MAC sont de saut en saut. C'est exactement pourquoi un paquet IP peut traverser des technologies qui n'ont rien en commun — Ethernet, Wi-Fi, fibre, une liaison cellulaire — parce que chaque liaison n'a qu'à résoudre son propre problème de livraison locale.</DeepDive>
+
+### Comment un switch apprend
+
+Un switch est un appareil de couche 2. Il a une table qui associe les adresses MAC aux ports physiques, et il remplit cette table en observant les adresses source :
+
+1. Une trame arrive sur le port 3 avec la MAC source `AA`.
+2. Le switch note : « AA est sur le port 3 ».
+3. Il cherche la MAC de destination. Si la destination est connue, la trame sort par ce seul port. Si elle est inconnue, la trame est **inondée** sur tous les ports sauf celui d'où elle est arrivée.
+4. Les entrées expirent après quelques minutes de silence, donc un appareil qui se déplace est réappris.
+
+C'est toute la magie de la commutation. Aucune configuration, aucune négociation de protocole au niveau du transfert : juste apprendre, chercher, et inonder en cas de doute. C'est aussi pourquoi un switch n'est pas un routeur : il transfère par adresse matérielle à l'intérieur d'un domaine de diffusion et n'a aucune notion de réseau IP.
+
+Deux choix d'implémentation comptent en pratique. Un switch **store-and-forward** reçoit la trame entière et vérifie la FCS avant de la transférer, ce qui attrape la corruption au prix de quelques microsecondes. Un switch **cut-through** commence à transférer dès qu'il a lu la MAC de destination, ce qui réduit la latence mais peut propager une trame corrompue. La plupart des switchs d'accès utilisent le store-and-forward ; les réseaux de trading à faible latence et de stockage choisissent parfois le cut-through.
+
+Le vieil Ethernet sur câble partagé qui a produit ce format de trame utilisait **CSMA/CD** — carrier sense, multiple access with collision detection, soit écoute de porteuse, accès multiple avec détection de collision — pour décider qui pouvait transmettre. Les liaisons commutées modernes sont full duplex et point à point, donc les collisions ont disparu et CSMA/CD est de fait désactivé. Le format de trame est resté ; le support partagé, non. Cette histoire explique aussi pourquoi le préambule et le délimiteur de début de trame existent encore : même sur une liaison commutée, ils donnent au récepteur le temps de se synchroniser avant que la trame commence.
+
+### ARP : trouver la MAC d'une IP
+
+Voici le trou qu'ARP comble ([RFC 826](https://www.rfc-editor.org/rfc/rfc826)). Votre machine connaît l'IP de destination — disons `192.168.1.20` — mais Ethernet a besoin d'une adresse MAC pour construire la trame. ARP, l'Address Resolution Protocol, pose au réseau local une question simple : *qui a cette IP ?*
+
+```
+Laptop -> broadcast: "Who has 192.168.1.20? Tell 192.168.1.10"
+Printer -> unicast:  "192.168.1.20 is at 3c:22:fb:aa:bb:cc"
+```
+
+La requête est diffusée à tous les appareils du domaine de diffusion. Le propriétaire répond directement. Le résultat va dans le **cache ARP**, où il vit quelques minutes. Chaque paquet sortant vers une destination locale déclenche cette résolution si le cache n'a pas d'entrée ; le trafic vers un autre réseau demande plutôt à ARP la MAC de la **passerelle par défaut**, parce que c'est le prochain saut que la trame doit atteindre.
+
+Les entrées ARP passent par des états plutôt que d'apparaître de façon atomique : une requête crée une entrée incomplète, une réponse la complète, et elle devient ensuite périmée puis est revalidée avant usage. Le **Gratuitous ARP** — une annonce non sollicitée de son propre mapping — sert à détecter les adresses en double et à mettre à jour les switchs et les pairs après un failover. Le **Proxy ARP** permet à un routeur de répondre à la place d'un hôte sur un autre sous-réseau, ce qui peut masquer un masque de sous-réseau mal configuré mais rend le dépannage plus difficile.
+
+ARP est délibérément simple, et cette simplicité est aussi sa faiblesse. Il n'y a pas d'authentification : n'importe quel appareil peut répondre « cette IP est sur ma MAC » et le cache le croira. C'est l'**ARP spoofing**, le mécanisme derrière beaucoup d'attaques de l'homme du milieu sur un Wi-Fi partagé. La défense n'est pas un meilleur ARP ; c'est du chiffrement et une vérification d'identité au-dessus (TLS), plus des fonctions de switch comme le Dynamic ARP Inspection sur les réseaux qui peuvent les imposer.
+
+<Warning title="Une entrée ARP périmée peut ressembler à un serveur mort">Si l'IP d'une machine passe sur une nouvelle NIC, ou si un routeur est remplacé, les clients peuvent continuer à envoyer des trames vers l'ancienne MAC jusqu'à ce que l'entrée ARP expire. Le symptôme est brutal : `ping` vers l'IP échoue, l'IP semble joignable depuis un autre hôte, et rien dans la configuration IP n'est faux. Vider le cache ARP, ou attendre l'expiration de l'entrée, corrige le problème. C'est l'un des problèmes « le réseau est hanté » les plus courants sur un LAN.</Warning>
+
+### Broadcast, multicast et les limites du domaine
+
+Ethernet a trois types de destination. L'**unicast** va vers une seule MAC. Le **broadcast** (`ff:ff:ff:ff:ff:ff`) va vers tous les appareils du domaine de diffusion. Le **multicast** va vers un groupe qui a rejoint une plage de MAC spécifique, laquelle commence par `01:00:5e` pour le multicast IPv4.
+
+Le broadcast est le mode de fonctionnement d'ARP, et c'est aussi pourquoi les domaines de diffusion doivent rester petits : chaque broadcast interrompt chaque appareil du segment. Un réseau plat avec des milliers d'hôtes dépense une part mesurable de sa capacité rien qu'à s'annoncer. C'est le problème que les VLAN existent pour résoudre, et le sujet du prochain chapitre.
+
+<Axiom>Les adresses IP décident où va un paquet. Les adresses MAC décident par quel fil il passe pour y arriver. Confondre les deux est à la racine de la plupart des dépannages de couche 2.</Axiom>
+
+## Questions fréquentes
+
+**Pourquoi l'adresse MAC de mon ordinateur portable n'apparaît-elle jamais sur le serveur à qui je parle ?**
+Parce que les adresses MAC sont locales à chaque liaison. Votre routeur retire votre trame, garde le paquet IP, et construit une nouvelle trame avec sa propre MAC comme source. Le serveur ne voit jamais que la MAC de son propre saut suivant, pas la vôtre.
+
+**Que se passe-t-il si deux appareils ont la même adresse MAC ?**
+La table du switch oscille entre deux ports, le trafic est livré au mauvais appareil ou perdu, et le réseau se comporte de façon erratique. Les MAC en double sont rares avec du vrai matériel mais courantes avec des clones, des VM et des interfaces configurées à la main. Les switchs modernes peuvent détecter et bloquer le port.
+
+**ARP est-il utilisé sur IPv6 ?**
+Non. IPv6 utilise Neighbor Discovery, construit sur ICMPv6, pour faire le même travail : résoudre une adresse IPv6 en adresse de couche liaison, détecter les doublons et trouver les routeurs. L'idée est identique ; le protocole est différent, et il inclut des protections qu'ARP n'a jamais eues.
+
+**Pourquoi la MTU par défaut est-elle de 1500 octets ?**
+C'est un compromis historique de l'époque d'Ethernet partagé, assez grand pour des transferts efficaces et assez petit pour garder une latence faible dans le pire des cas sur un support partagé. Il est resté parce que le changer casse des hypothèses partout. Les jumbo frames (9000 octets) existent dans les centres de données, mais seulement quand chaque liaison du chemin est d'accord.
+
+### Pour aller plus loin
+
+- [RFC 826 — An Ethernet Address Resolution Protocol](https://www.rfc-editor.org/rfc/rfc826)
+- [IEEE 802.3 — Ethernet](https://standards.ieee.org/ieee/802.3/7071/)
+- Robert Metcalfe et David Boggs, « Ethernet: Distributed Packet Switching for Local Computer Networks », *Communications of the ACM*, 1976.
+- W. Richard Stevens, *TCP/IP Illustrated, Volume 1*, chapitres 2 à 4 (couche liaison, ARP et RARP).
+- Radia Perlman, *Interconnections: Bridges, Routers, Switches, and Internetworking Protocols*, chapitres sur le pontage et la résolution d'adresses.
+- [RFC 1925 — The Twelve Networking Truths](https://www.rfc-editor.org/rfc/rfc1925)
+
+### Anecdotes et notes
+
+- L'espace de MAC 48 bits représente environ 281 billions d'adresses. Les fabricants l'épuisent lentement parce que chaque carte réseau n'en a besoin que d'une.
+- Les trois premiers octets d'une MAC sont l'OUI. En chercher un est un moyen rapide d'identifier le fabricant d'un appareil depuis une capture de paquets.
+- Ethernet a été inventé chez Xerox PARC en 1973. Son design d'origine sur câble partagé explique pourquoi le format de trame porte encore un préambule et un délimiteur de début de trame ; même sur une liaison commutée, ils donnent au récepteur le temps de se synchroniser avant que la trame commence.
+- ARP n'a ni numéro de port ni connexion. C'est l'un des derniers protocoles largement utilisés qui se résume à une question diffusée et une réponse polie.
