@@ -1,0 +1,324 @@
+---
+id: "[2.8.0]"
+title: "Pacotes, módulos e go.mod"
+---
+
+# Pacotes, módulos e go.mod
+
+Todo programa deste livro até aqui coube confortavelmente em um único arquivo.
+Isso não vai durar, e nem deveria — um projeto de verdade precisa se dividir em
+pedaços em que pessoas diferentes, ou até uma versão futura e mais cansada de
+você, possam trabalhar sem pisar no pé uma da outra. A resposta do Go para "como
+organizamos uma base de código que cresce" acaba sendo refrescantemente literal:
+uma pasta no disco *é* uma unidade de código, e um arquivo com um endereço nele
+*é* o seu grafo de dependências. Nenhuma cerimônia além disso. Este capítulo
+trata de como essas duas ideias — pacotes e módulos — funcionam de verdade.
+
+> Um pacote é um cômodo de uma casa — tudo lá dentro enxerga todo o resto
+> daquele cômodo sem pedir permissão. Um módulo é a casa inteira — uma fronteira
+> com endereço, para que outras casas saibam exatamente onde mandar
+> correspondência quando precisarem de algo lá dentro.
+
+Este capítulo é sobre como o código Go se organiza acima do nível de um único
+arquivo: como os pacotes agrupam código relacionado, como a capitalização por si
+só decide o que é público, e como os módulos — via `go.mod` e `go.sum` —
+gerenciam dependências sem um registro central de pacotes decidindo qual é "a"
+versão mais recente de qualquer coisa.
+
+## Pacotes: a unidade de organização do Go
+
+Todo arquivo `.go` começa com uma declaração `package`, e todo arquivo no mesmo
+diretório precisa declarar o mesmo nome de pacote — um diretório *é* um pacote,
+no modelo do Go, e os arquivos dentro dele compartilham escopo livremente, sem
+imports necessários entre eles:
+
+```go
+// file: shapes/rectangle.go
+package shapes
+
+type Rectangle struct {
+	Width, Height float64
+}
+```
+
+```go
+// file: shapes/circle.go
+package shapes
+
+import "math"
+
+type Circle struct {
+	Radius float64
+}
+
+func (c Circle) Area() float64 {
+	return math.Pi * c.Radius * c.Radius
+}
+```
+
+Ambos os arquivos ficam em um diretório chamado `shapes/` e ambos declaram
+`package shapes` — de fora, esse diretório é importado como uma única unidade,
+`.../shapes`, não importa em quantos arquivos ele esteja dividido.
+
+`package main` é especial: ele marca um pacote que produz um executável, com
+`func main()` como ponto de entrada, exatamente como você viu no primeiro
+capítulo desta parte. Qualquer outro nome de pacote marca um **pacote de
+biblioteca** — código importável, sem ponto de entrada próprio.
+
+<DeepDive title="Um nome de pacote por diretório, sempre">O Go exige, em tempo de compilação, que todo arquivo `.go` de um diretório declare o mesmo nome de pacote (com uma exceção estreita: arquivos terminados em `_test.go` podem declarar `packagename_test` para testes de caixa preta, assunto do próximo capítulo). Misturar nomes de pacote em um mesmo diretório é erro de compilação, não sugestão de estilo.</DeepDive>
+
+## Exportado vs. não exportado: a capitalização é o modificador de acesso
+
+Eis uma das decisões menores e mais elegantes do Go, e é fácil não perceber o
+quão esperta ela é até você brigar com palavras-chave `public`/`private` em outra
+linguagem e vê-las sair de sincronia com o que um nome realmente faz. O Go não
+tem palavra-chave `public`, `private` nem `protected`. A visibilidade fora de um
+pacote é decidida inteiramente pela primeira letra do nome de um identificador:
+nomes com maiúscula são **exportados** (visíveis para pacotes que importam),
+nomes com minúscula são **não exportados** (visíveis apenas dentro do pacote que
+os declara):
+
+```go
+package shapes
+
+type Rectangle struct { // exported: usable from other packages
+	Width, Height float64 // exported fields
+}
+
+func (r Rectangle) Area() float64 { // exported method
+	return r.Width * r.Height
+}
+
+func validateDimension(d float64) bool { // unexported: package-private
+	return d > 0
+}
+```
+
+Um pacote que importa `shapes` pode criar um `shapes.Rectangle`, ler
+`.Width` e chamar `.Area()` — mas não consegue chamar `validateDimension` de
+jeito nenhum; o compilador o reporta como indefinido, porque o nome simplesmente
+não é visível fora de `shapes`.
+
+<Axiom>A regra do Go de nome-como-visibilidade significa que você consegue saber o que faz parte da API pública de um pacote só procurando letras maiúsculas — não há palavra-chave separada para caçar, e não há como a visibilidade sair de sincronia com o nome em silêncio.</Axiom>
+
+<Warning title="Campos de struct são exportados ou não individualmente">Exportar um tipo struct (`Rectangle`) não exporta automaticamente seus campos — a capitalização de cada campo decide a visibilidade dele. Um erro comum de iniciante é exportar uma struct mas deixar seus campos em minúscula, e depois não entender por que `pkg.Config{}.timeout` não compila a partir de outro pacote: `timeout` precisa da própria letra maiúscula, ou de um construtor/método setter público, para ser utilizável de fora.</Warning>
+
+As convenções de nomes em Go favorecem nomes curtos e claros — `Area`, não
+`ComputeAndReturnTheAreaOfTheRectangle` — e o Go idiomático evita repetir o nome
+do pacote dentro de identificadores que sempre serão qualificados por ele
+(`shapes.Rectangle`, não `shapes.ShapesRectangle`), porque o nome do pacote já
+fornece esse contexto em cada ponto de chamada.
+
+## Módulos: go.mod e go.sum
+
+Um **módulo** é um ou mais pacotes versionados e distribuídos juntos, com raiz
+em um diretório que contém um arquivo `go.mod`. Você conheceu `go mod init` lá
+no primeiro capítulo desta parte; eis o que o arquivo que ele produz realmente
+declara:
+
+```
+module github.com/you/mytool
+
+go 1.22
+
+require (
+	github.com/google/uuid v1.6.0
+)
+```
+
+- `module` declara o caminho de import do módulo — o prefixo sob o qual todo
+  pacote dentro dele é importado (`github.com/you/mytool/shapes`, para um
+  subdiretório `shapes`).
+- `go` declara a versão mínima da linguagem Go exigida pelo módulo.
+- `require` lista as dependências diretas e suas versões exatas, adicionadas
+  automaticamente na primeira vez que você importa e compila contra elas.
+
+Adicionar uma dependência é tão simples quanto importá-la e compilar, ou
+buscá-la explicitamente:
+
+```sh
+go get github.com/google/uuid@v1.6.0
+```
+
+`go get` atualiza o `go.mod` e também escreve ou atualiza o `go.sum` — um arquivo
+que lista somas de verificação criptográficas de cada dependência (e de cada
+dependência de dependência), para que uma compilação possa verificar que está
+baixando exatamente os bytes que espera, e não uma versão adulterada ou
+acidentalmente diferente:
+
+```sh
+cat go.sum
+```
+
+```
+github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb59...
+github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+n...
+```
+
+<Warning title="go.sum não é opcional, e não é um lockfile que você pode ignorar">Apagar o `go.sum` ou adicioná-lo ao `.gitignore` é um erro comum, mas sério — sem ele, duas compilações do mesmo `go.mod` podem resolver silenciosamente para bytes de dependência diferentes, frustrando todo o propósito de compilações reproduzíveis. Sempre faça commit tanto do `go.mod` quanto do `go.sum` no controle de versão.</Warning>
+
+<DeepDive title="Por que o Go não tem um registro central de pacotes como npm ou PyPI">O `go get` busca pacotes diretamente do repositório de origem deles (GitHub, GitLab ou qualquer host Git), endereçados pelo mesmo caminho de import usado no código — não há uma etapa separada de "publicar" em um registro central, nem uma autoridade de nomes em nível de registro para ocupar nomes. A equipe do Go mantém um proxy público de módulos e um banco de dados de somas de verificação (`proxy.golang.org`, `sum.golang.org`) que fazem cache e verificam módulos por velocidade e segurança, mas a *fonte da verdade* da identidade de um módulo é sempre o caminho do próprio repositório, nunca uma conta em registro.</DeepDive>
+
+## Mantendo go.mod e go.sum em ordem
+
+À medida que você adiciona e remove imports durante o desenvolvimento, o
+`go.mod` pode sair de sincronia com o que seu código realmente usa. O
+`go mod tidy` reconcilia as duas direções de uma vez: adiciona quaisquer
+entradas `require` ausentes para pacotes que você importa mas não declarou, e
+remove entradas de dependências que nada mais importa:
+
+```sh
+go mod tidy
+```
+
+Executá-lo regularmente — e especialmente logo antes de commitar — mantém o
+`go.mod` um registro preciso e mínimo do que o módulo realmente depende, em vez
+de uma lista sempre crescente de coisas que foram necessárias uma vez.
+
+<Warning title="Esquecer go mod tidy depois de remover um import">Apagar o último `import` de uma dependência do seu código não remove automaticamente a linha `require` dela do `go.mod` — o módulo ainda compila normalmente com a entrada obsoleta presente, então é fácil não notar. Se deixado sem tratamento por muitas mudanças, o `go.mod` acumula dependências que nada na base de código precisa mais, e `go mod tidy` é a correção de um comando só.</Warning>
+
+## Pacotes internal: privacidade imposta pelo compilador
+
+Tudo até aqui neste capítulo controla a visibilidade *dentro* de um pacote já
+importável, decidida puramente pela capitalização. Um diretório literalmente
+chamado `internal` vai um nível além: o compilador se recusa a deixar qualquer
+pacote fora da subárvore do módulo enraizada no pai de `internal` importar
+qualquer coisa de dentro dele, não importa como os identificadores estejam
+capitalizados:
+
+```
+mymodule/
+  go.mod
+  internal/
+    auth/
+      token.go
+  cmd/
+    server/
+      main.go
+```
+
+Aqui, `mymodule/cmd/server` pode importar `mymodule/internal/auth` porque ambos
+vivem sob a mesma árvore `mymodule`, mas um módulo completamente diferente que
+importa `mymodule` como dependência não consegue alcançar
+`mymodule/internal/auth` de jeito nenhum — o import simplesmente falha na
+compilação, com "use of internal package ... not allowed". Este é o único lugar
+em que o Go impõe uma fronteira de acesso acima do nível de um único pacote, e é
+a forma padrão de marcar código como "parte da implementação deste módulo, não
+da sua API pública", mesmo quando todo identificador lá dentro está
+capitalizado.
+
+## Versionamento semântico, em resumo
+
+As versões de módulos Go seguem o versionamento semântico: `vMAJOR.MINOR.PATCH`.
+`go get` sem sufixo de versão busca a versão compatível mais recente; acrescentar
+`@v1.6.0` (ou `@latest`, `@none` para remover, ou um hash de branch/commit) fixa
+ou muda a versão explicitamente:
+
+```sh
+go get github.com/google/uuid@latest
+go get github.com/google/uuid@v1.5.0
+```
+
+Uma regra específica do Go que vale a pena saber: uma versão maior 2 ou superior
+precisa estar refletida no *próprio caminho de import* (`.../v2`, `.../v3`) — é
+assim que o Go permite que duas versões maiores incompatíveis do mesmo módulo
+sejam importadas lado a lado sem conflito, algo que a maioria dos outros
+ecossistemas resolve apenas por meio de nomes de pacote separados.
+
+| Incremento de versão | Significado | O caminho de import muda? |
+|---|---|---|
+| Patch (`v1.6.0` para `v1.6.1`) | Correções de bugs, sem mudança de API | Não |
+| Minor (`v1.6.0` para `v1.7.0`) | Adições compatíveis com o passado | Não |
+| Major (`v1.6.0` para `v2.0.0`) | Mudanças que quebram compatibilidade | Sim — o caminho de import ganha `/v2` |
+
+## Um pequeno exemplo com múltiplos pacotes
+
+Um projeto pequeno e realista divide o código entre um pacote `main` e um ou
+mais pacotes de biblioteca. Dada esta estrutura:
+
+```
+mytool/
+  go.mod
+  main.go
+  shapes/
+    rectangle.go
+    circle.go
+```
+
+`main.go` importa `shapes` pelo caminho completo qualificado pelo módulo:
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"example.com/mytool/shapes"
+)
+
+func main() {
+	r := shapes.Rectangle{Width: 3, Height: 4}
+	c := shapes.Circle{Radius: 2}
+	fmt.Println("rectangle area:", r.Area())
+	fmt.Println("circle area:", c.Area())
+}
+```
+
+Note o caminho de import: `example.com/mytool/shapes` combina o caminho do
+módulo declarado no `go.mod` (`example.com/mytool`) com o subdiretório
+(`shapes`) — o Go deriva o caminho de import de cada pacote interno assim, sem
+nenhuma etapa separada de registro para os seus próprios subpacotes.
+
+<Warning title="Um subdiretório sem declaração de pacote não é automaticamente um pacote">Criar uma pasta `shapes/` com arquivos dentro não basta por si só — cada arquivo precisa declarar `package shapes` no topo, e o nome do diretório e o nome do pacote são convencionalmente (embora não seja estritamente obrigatório) iguais. Uma divergência entre o nome do diretório e o nome do pacote compila normalmente, mas confunde leitores e ferramentas que assumem que a convenção vale.</Warning>
+
+### Experimente você mesmo
+
+Monte do zero a estrutura de dois pacotes mostrada acima:
+
+1. Crie `mytool/` e execute `go mod init example.com/mytool` dentro dela.
+2. Crie `mytool/shapes/rectangle.go` e `mytool/shapes/circle.go` com
+   os dois conteúdos de arquivo mostrados antes neste capítulo (incluindo os
+   métodos `Area()`).
+3. Crie `mytool/main.go` com o exemplo com múltiplos pacotes acima e execute
+   `go run .` a partir do diretório `mytool/` — confirme que as duas áreas são
+   impressas.
+4. Adicione uma função auxiliar não exportada `func validateDimension(d float64) bool`
+   a `shapes/rectangle.go` e tente chamar `shapes.validateDimension(3)`
+   a partir de `main.go` — leia o erro do compilador e confirme que ele nomeia
+   o identificador como indefinido, e não apenas "privado".
+5. **Bônus:** execute `go list -m all` dentro de `mytool/` para ver seu módulo e
+   cada dependência (pode não haver nenhuma ainda) no grafo de módulos.
+
+<Axiom>Uma fronteira de pacote é tanto uma fronteira de confiança quanto organizacional — o código dentro de um pacote confia completamente nos próprios detalhes não exportados; o código de fora precisa passar pelo que o pacote escolher exportar.</Axiom>
+
+## Perguntas frequentes
+
+**Coloquei minha struct com maiúscula, mas um campo dela ainda não é visível de outro pacote — por quê?**
+Exportar um tipo e exportar seus campos são duas decisões separadas no Go, e este capítulo aponta exatamente essa armadilha: capitalizar `Rectangle` torna o tipo em si visível, mas a capitalização de cada campo decide se *ele* é visível. Um campo em minúscula como `timeout` em uma struct que de resto está exportada continua privado ao pacote, não importa o quão pública a struct seja — dê ao campo a própria letra maiúscula, ou adicione um construtor ou setter público, se ele precisar ser alcançável de fora.
+
+**Preciso trazer de outra linguagem a mentalidade de palavras-chave `public`/`private` para entender a visibilidade no Go?**
+Nem realmente — o Go substitui todo aquele sistema por uma regra: identificadores com maiúscula são exportados, com minúscula não são. Não há palavra-chave separada para caçar nem como a visibilidade sair de sincronia com o nome, já que o nome e a visibilidade são literalmente a mesma informação.
+
+**Por que minha compilação ainda deu certo depois que apaguei o último import de uma dependência, mesmo sem nunca ter rodado nada para limpar o `go.mod`?**
+Porque remover um `import` do seu código não remove automaticamente a linha `require` correspondente do `go.mod` — a entrada obsoleta não quebra a compilação, então é fácil deixá-la para trás. Ao longo de muitas mudanças isso acumula silenciosamente dependências que nada na base de código precisa mais; executar `go mod tidy` regularmente, especialmente logo antes de commitar, é a correção de um comando só.
+
+**Qual é a diferença real entre deixar um pacote não exportado por minúscula e colocá-lo sob `internal/`?**
+A visibilidade por minúscula só controla o acesso *dentro* de um pacote já importável — qualquer um que consiga importar o pacote ainda enxerga todo nome capitalizado nele. Um diretório literalmente chamado `internal` vai além: o compilador se recusa a deixar qualquer pacote fora da subárvore do módulo enraizada no pai de `internal` importar dele, independentemente de como seus identificadores estejam capitalizados. É a única fronteira de acesso no Go que fica acima do nível de um único pacote.
+
+**Por que o Go lida com versões de dependências via `go.mod`/`go.sum` e um proxy de módulos, em vez de um registro central como o do npm?**
+Porque o Go busca módulos diretamente do repositório de origem, endereçados pelo mesmo caminho de import usado no código, em vez de passar por uma etapa separada de publicação em um registro com autoridade de nomes própria. O `go.sum` então garante, por somas de verificação criptográficas, que a compilação recebeu exatamente os bytes esperados, e `proxy.golang.org`/`sum.golang.org` existem puramente para fazer cache e verificar — a identidade do módulo sempre remonta ao caminho do próprio repositório, nunca a uma conta em registro.
+
+### Para onde isso vai daqui
+
+Agora você consegue fazer algo que parecia fora de alcance no começo desta
+parte: dividir um projeto real entre arquivos e pastas, controlar exatamente
+quais partes dele o mundo externo enxerga, e trazer código de outra pessoa com
+um `go get` de uma linha e uma soma de verificação que garante que você recebeu
+exatamente os bytes que pediu. A metade organizacional de escrever Go está
+resolvida.
+
+O que falta é a confiança de que tudo isso realmente funciona como você acha que
+funciona. O próximo capítulo é sobre `go test` — a resposta embutida do Go para
+"como eu sei que este código ainda faz o que eu afirmo que faz", que não precisa
+de framework externo e, fiel ao estilo desta linguagem, vem junto direto na
+mesma cadeia de ferramentas que você usa desde o Capítulo 1.

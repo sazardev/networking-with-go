@@ -1,0 +1,331 @@
+---
+id: "[4.24.0]"
+title: "eBPF e Go: redes programáveis no kernel"
+---
+
+# eBPF e Go: redes programáveis no kernel
+
+> "Por décadas o kernel foi uma caixa-preta: você podia observá-lo de fora com tcpdump, ou podia carregar um módulo do kernel e torcer para que ele nunca entrasse em pânico. eBPF é a terceira opção que o kernel passou anos cultivando: um programa em sandbox, verificado e compilado com JIT que você anexa ao momento exato em que um pacote chega, e um plano de controle em Go que o carrega, lê seus mapas e o desmonta de forma limpa."
+
+## Por que o kernel precisava de um datapath programável
+
+Cada pacote que chega ao seu programa já atravessou um longo caminho pelo kernel: o driver da NIC, a pilha de rede, os sockets, o escalonador. Historicamente, se você quisesse ver ou mudar algo ao longo desse caminho, tinha duas opções ruins. Podia observar de fora (captura de pacotes, contadores de `/proc`, `strace`) e perder tanto precisão quanto desempenho. Ou podia escrever um módulo do kernel, o que significava código C rodando com todos os privilégios do kernel, um rebuild a cada versão do kernel e um bug que derruba a máquina inteira em vez de um único processo.
+
+eBPF (extended Berkeley Packet Filter) é a resposta que ficou. Começou como um filtro de pacotes minúsculo para o `tcpdump`, cresceu até se tornar uma máquina virtual genérica dentro do kernel em 2014 e hoje é a forma padrão de rodar programas em sandbox dentro do kernel do Linux: para redes, para tracing, para política de segurança, para escalonamento. A parte importante não é que ele seja uma VM. É que o **verificador** do kernel prova que um programa é seguro antes mesmo de ele rodar: loops limitados, acessos à memória verificados, nada de aritmética de ponteiro arbitrária, nenhuma forma de quebrar ou travar o kernel. Só depois dessa prova o JIT o compila para instruções nativas.
+
+<Axiom>O kernel não confia no seu programa eBPF; ele o prova. É essa prova, e não boas intenções, que torna aceitável rodar código escrito pelo usuário no espaço do kernel.</Axiom>
+
+## O que eBPF realmente é
+
+Um programa eBPF é bytecode para uma pequena máquina de registradores (dez registradores de propósito geral e uma pilha de 512 bytes), sem acesso ao sistema de arquivos, ao escalonador ou a memória arbitrária do kernel. Ele só pode chamar **helpers** que o kernel expõe para o seu tipo de programa, e só pode tocar memória que o verificador provou estar dentro dos limites.
+
+Duas outras peças completam o modelo. **Mapas** são armazenamentos chave/valor compartilhados entre o programa do kernel e o espaço do usuário: contadores, tabelas de conexão, configuração. **Pontos de anexação** decidem quando o programa roda: em cada pacote em um hook, em uma syscall, na entrada de uma função, em um tracepoint.
+
+## Os hooks que importam para redes
+
+### XDP: o hook mais cedo
+
+O Express Data Path roda seu programa no caminho de recepção do driver, antes de o kernel alocar um buffer de socket para o pacote. É por isso que XDP é usado para mitigação de DDoS e balanceamento de carga: você pode decidir passar, descartar ou redirecionar um pacote no momento mais cedo possível, por uma fração do custo da pilha normal. Você também pode modificar o pacote, mas o suporte do driver (modo nativo, genérico ou offloaded) decide o que é possível.
+
+### tc: a qdisc programável
+
+Hooks de controle de tráfego rodam mais tarde, depois que o pacote tem um `sk_buff`. Eles veem tanto ingress quanto egress, podem ser organizados em uma hierarquia e são a ferramenta certa quando você precisa de mais contexto do que o XDP oferece, ou quando precisa de shaping de egress.
+
+### Filtros de socket
+
+O caso de uso original: um programa anexado a um socket decide quais pacotes aquele socket recebe. `SO_ATTACH_BPF` é como os filtros BPF clássicos, e seus descendentes modernos, ainda funcionam.
+
+### Tracing: kprobe, tracepoint, uprobe
+
+Para observabilidade, kprobes disparam na entrada e na saída de funções do kernel, tracepoints em eventos estáveis do kernel, uprobes em funções do espaço do usuário. Em vez de adivinhar por que `connect` está lento, você anexa o programa a `tcp_connect` e registra a latência em um mapa.
+
+## Mapas: a outra metade
+
+Um mapa é o que torna um programa eBPF útil, e não apenas rápido. Os tipos comuns para trabalho com redes:
+
+| Tipo | Use para |
+|---|---|
+| `BPF_MAP_TYPE_ARRAY` | Contadores de tamanho fixo, configuração, tabelas de consulta pequenas |
+| `BPF_MAP_TYPE_HASH` | Rastreamento de conexões, estado por IP, caches LRU |
+| `BPF_MAP_TYPE_PERCPU_ARRAY` | Contadores sem contenção atômica |
+| `BPF_MAP_TYPE_RINGBUF` | Eventos em streaming do kernel para o espaço do usuário |
+| `BPF_MAP_TYPE_LRU_HASH` | Estado limitado onde a remoção é aceitável |
+
+Mapas são descritores de arquivo no espaço do usuário, e é por isso que um programa Go consegue lê-los, atualizá-los e compartilhá-los com outro processo fixando-os sob `/sys/fs/bpf`.
+
+## A toolchain de Go em 2026
+
+O lado Go do eBPF está maduro. [`cilium/ebpf`](https://github.com/cilium/ebpf) é uma biblioteca Go pura que carrega objetos compilados, anexa programas e lê mapas sem cgo. `bpf2go` (no mesmo projeto) gera tipos Go a partir de um arquivo C e embute o objeto compilado, que é o fluxo de trabalho padrão: `//go:generate go run github.com/cilium/ebpf/cmd/bpf2go counter counter.bpf.c`.
+
+Neste capítulo, compilamos o C e carregamos o objeto explicitamente. São algumas linhas a mais, mas cada passo fica visível, que é o que você quer na primeira vez.
+
+## Um programa XDP completo: contando pacotes por protocolo
+
+O programa C conta pacotes IPv4 por protocolo conforme eles chegam. Repare na forma de todo parser eBPF seguro: leia `data` e `data_end`, verifique se o header cabe antes de desreferenciá-lo e retorne `XDP_PASS` a menos que você queira deliberadamente outra coisa.
+
+```c
+// counter.bpf.c -- counts packets per IP protocol at the XDP hook.
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+// Keys into the counter map.
+#define PROTO_TCP 0
+#define PROTO_UDP 1
+#define PROTO_ICMP 2
+#define PROTO_OTHER 3
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 4);
+	__type(key, __u32);
+	__type(value, __u64);
+} proto_counts SEC(".maps");
+
+SEC("xdp")
+int count_protocols(struct xdp_md *ctx)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end) {
+		return XDP_PASS;
+	}
+
+	__u32 key = PROTO_OTHER;
+	if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+		struct iphdr *ip = (void *)(eth + 1);
+		if ((void *)(ip + 1) <= data_end) {
+			switch (ip->protocol) {
+			case IPPROTO_TCP:
+				key = PROTO_TCP;
+				break;
+			case IPPROTO_UDP:
+				key = PROTO_UDP;
+				break;
+			case IPPROTO_ICMP:
+				key = PROTO_ICMP;
+				break;
+			}
+		}
+	}
+
+	__u64 *count = bpf_map_lookup_elem(&proto_counts, &key);
+	if (count) {
+		__sync_fetch_and_add(count, 1);
+	}
+
+	return XDP_PASS;
+}
+
+char _license[] SEC("license") = "GPL";
+```
+
+Compile-o com clang, mirando a arquitetura BPF:
+
+```sh
+clang -O2 -g -Wall -target bpf -c counter.bpf.c -o counter.bpf.o
+```
+
+O atributo `SEC("xdp")` é o que coloca o código compilado em uma seção ELF que o loader encontra pelo nome; a definição do mapa fica em uma seção `.maps` com metadados BTF descrevendo seus tipos de chave e valor.
+
+O loader em Go lê esse objeto, encontra o programa e o mapa pelo nome, anexa o programa a uma interface e faz polling do mapa:
+
+```go
+// counter.go -- loads counter.bpf.o, attaches it to an interface and
+// prints the per-protocol packet counts every two seconds.
+package main
+
+import (
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/rlimit"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintf(os.Stderr, "usage: %s <interface>\n", os.Args[0])
+		os.Exit(2)
+	}
+	// Older kernels charge eBPF maps and programs against RLIMIT_MEMLOCK.
+	if err := rlimit.RemoveMemlock(); err != nil {
+		log.Printf("remove memlock limit: %v", err)
+	}
+
+	iface, err := net.InterfaceByName(os.Args[1])
+	if err != nil {
+		log.Fatalf("interface %q: %v", os.Args[1], err)
+	}
+
+	spec, err := ebpf.LoadCollectionSpec("counter.bpf.o")
+	if err != nil {
+		log.Fatalf("load spec: %v", err)
+	}
+	var objs struct {
+		CountProtocols *ebpf.Program `ebpf:"count_protocols"`
+		ProtoCounts    *ebpf.Map     `ebpf:"proto_counts"`
+	}
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
+		log.Fatalf("load objects: %v", err)
+	}
+	defer objs.CountProtocols.Close()
+	defer objs.ProtoCounts.Close()
+
+	xdp, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.CountProtocols,
+		Interface: iface.Index,
+	})
+	if err != nil {
+		log.Fatalf("attach XDP to %s: %v", iface.Name, err)
+	}
+	defer xdp.Close()
+	log.Printf("counting packets on %s; Ctrl-C to stop", iface.Name)
+
+	names := []string{"TCP", "UDP", "ICMP", "other"}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	for {
+		select {
+		case <-ticker.C:
+			for i, name := range names {
+				var n uint64
+				err := objs.ProtoCounts.Lookup(uint32(i), &n)
+				if err != nil {
+					log.Printf("lookup %s: %v", name, err)
+					continue
+				}
+				fmt.Printf("%s=%d ", name, n)
+			}
+			fmt.Println()
+		case <-stop:
+			return
+		}
+	}
+}
+```
+
+Anexe-o à interface loopback, que carrega bastante tráfego e não tem como quebrar nada:
+
+```sh
+go mod init counter
+go get github.com/cilium/ebpf@latest
+sudo ./counter lo
+```
+
+Você deve ver uma linha a cada dois segundos enquanto `curl` ou `ping` gera tráfego em `lo`:
+
+```
+TCP=42 UDP=8 ICMP=6 other=0
+```
+
+<DeepDive title="XDP nativo, genérico ou offloaded">`link.AttachXDP` usa por padrão o melhor modo que o driver suporta. Loopback e interfaces virtuais muitas vezes só suportam o modo genérico, que roda o XDP mais tarde na pilha com um `sk_buff` normal; NICs de verdade geralmente suportam o modo nativo, e algumas suportam offload de hardware. Se a anexação falhar com `ENOTSUP`, passe `Flags: link.XDPGenericMode`. O programa se comporta igual em todos os modos; só mudam o desempenho e o ponto exato no pipeline.</DeepDive>
+
+## Lendo contadores sem se enganar
+
+O mapa array com `__sync_fetch_and_add` acima está correto, mas cada pacote em cada CPU disputa a mesma linha de cache. Para taxas altas de pacotes, troque o mapa para `BPF_MAP_TYPE_PERCPU_ARRAY`: o kernel dá a cada CPU sua própria cópia de cada valor, então a atualização vira um incremento simples sem atômicos, e o espaço do usuário soma as cópias:
+
+```c
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 4);
+	__type(key, __u32);
+	__type(value, __u64);
+} proto_counts SEC(".maps");
+```
+
+```go
+var perCPU []uint64
+if err := objs.ProtoCounts.Lookup(uint32(i), &perCPU); err != nil {
+	log.Printf("lookup %d: %v", i, err)
+	continue
+}
+var total uint64
+for _, v := range perCPU {
+	total += v
+}
+```
+
+A biblioteca aloca o slice com um elemento por CPU possível. O trade-off é memória proporcional a CPUs vezes entradas, o que é irrelevante para quatro contadores e muito relevante para uma tabela de conexões de um milhão de entradas.
+
+## Testando eBPF localmente sem quebrar sua rede
+
+O XDP roda antes da decisão de roteamento do kernel, então um bug que retorna `XDP_DROP` em tudo derruba a interface na hora. Teste em um network namespace com um par veth, nunca na sua interface real primeiro:
+
+```sh
+sudo ip netns add ebpf-lab
+sudo ip link add veth0 type veth peer name veth1
+sudo ip link set veth1 netns ebpf-lab
+sudo ip addr add 10.0.0.1/24 dev veth0
+sudo ip addr add 10.0.0.2/24 dev veth1 netns ebpf-lab
+sudo ip link set veth0 up
+sudo ip -n ebpf-lab link set veth1 up
+sudo ip -n ebpf-lab link set lo up
+sudo ./counter veth0
+```
+
+Depois gere tráfego de dentro do namespace (`sudo ip netns exec ebpf-lab ping -c 3 10.0.0.1`) e observe os contadores. Quando terminar:
+
+```sh
+sudo ip netns del ebpf-lab
+sudo ip link del veth0
+```
+
+Carregar programas eBPF precisa de `CAP_BPF` e `CAP_NET_ADMIN` (ou root); em containers, essas capabilities geralmente são removidas, e é por isso que ferramentas de eBPF no Kubernetes rodam como um DaemonSet privilegiado.
+
+## Produção: o que morde
+
+- **O verificador é rígido, e as mensagens de erro dele assumem que você sabe o porquê.** Loops limitados, nada de ler pilha não inicializada, nada de aritmética de ponteiros entre mapas. A maioria das falhas é uma checagem de limites faltando ou um loop que o verificador não consegue provar que termina.
+- **O XDP vê pacotes crus, não streams.** Fazer parse de reassembly de TCP ou de HTTP ali é um erro; tome decisões sem estado e empurre o trabalho com estado para o tc ou para o espaço do usuário.
+- **Retorne `XDP_PASS` a menos que você realmente queira outra coisa.** O caminho padrão tem que ser "não cause dano".
+- **O suporte do driver varia.** Confira o modo com `ip link show dev eth0`; o modo genérico funciona em quase todo lugar, mas é mais lento.
+- **Mapas são memória que você precisa dimensionar.** Um mapa hash com um milhão de entradas de valores de 64 bytes é 64 MB por CPU se for por CPU.
+- **Portabilidade exige CO-RE.** Ler campos de structs do kernel diretamente quebra entre versões; `bpf_core_read` mais BTF faz um único objeto funcionar em muitos kernels. É por isso que projetos modernos compilam com `-g` e distribuem BTF.
+- **Meça o overhead.** Um programa por pacote roda a cada pacote; algumas instruções importam a 10 Mpps. Use `bpftool prog show` e `perf top` antes e depois.
+- **Agora os modos de falha vizinhos do kernel são problema seu.** Um programa desanexado some; um fixado sobrevive a reinicializações. Decida explicitamente.
+
+## Quando não usar eBPF
+
+Se um proxy em espaço de usuário, uma regra de `iptables` ou uma biblioteca resolve o problema, eBPF é complexidade extra com uma implantação privilegiada. Pule fora se você precisa de código portável entre sistemas operacionais, se sua plataforma não concede as capabilities, ou se a lógica tem estado na camada 7. O modelo mental certo é: eBPF é para decisões no hot path e visibilidade do kernel, não para lógica de aplicação.
+
+## O ecossistema em 2026
+
+Cilium usa eBPF para redes e políticas no Kubernetes; Tetragon para segurança em runtime; Parca para profiling contínuo; Pixie para observabilidade. Do lado das ferramentas, `bpftool` inspeciona programas e mapas, `bpftrace` é uma linguagem de tracing de alto nível, e `bpf2go` continua sendo a forma padrão de embutir objetos em binários Go. Ler o C e o Go de um projeto real lado a lado é o jeito mais rápido de aprender depois deste capítulo.
+
+## Perguntas frequentes
+
+**Preciso de um compilador C para escrever eBPF com Go?**
+Para a maioria dos programas reais, sim: o programa do lado do kernel geralmente é C (ou Rust) compilado para bytecode BPF, e Go cuida do carregamento, da anexação e do acesso aos mapas. Existem assemblers em Go puro, e `cilium/ebpf` consegue emitir instruções diretamente, mas C com clang é o caminho mainstream e o que os exemplos deste capítulo usam.
+
+**Por que meu programa falhou ao carregar com permissão negada?**
+O carregamento exige `CAP_BPF` e `CAP_NET_ADMIN`, ou root. Em containers, elas geralmente são removidas. A outra causa comum é o velho limite `RLIMIT_MEMLOCK`, que `rlimit.RemoveMemlock()` eleva quando o kernel cobra a memória do eBPF contra ele.
+
+**XDP é mais rápido que um programa de socket normal?**
+Para o trabalho que ele faz, sim: o pacote ainda não tem socket, nem lookup de roteamento, nem cópia. Mas "mais rápido" só importa se você precisa desse trabalho em cada pacote. Um servidor Go bem escrito não fica mais rápido adicionando eBPF; um filtro de DDoS ou um balanceador de carga ficam.
+
+**Posso escrever meu serviço inteiro em eBPF?**
+Não, e você não deveria querer. Programas eBPF são pequenos, limitados e sem estado por design; o programa Go continua sendo o plano de controle que configura, observa e decide. Essa divisão é a arquitetura normal, não uma limitação a contornar.
+
+## Principais aprendizados
+
+- eBPF é uma VM dentro do kernel, verificada e compilada com JIT: o verificador prova a segurança antes de qualquer coisa rodar.
+- Pontos de anexação definem o trabalho: XDP para as decisões mais cedo no pacote, tc para shaping de ingress/egress, kprobes e tracepoints para visibilidade, filtros de socket para a filtragem clássica.
+- Mapas são a ponte entre o kernel e Go: contadores, estado e ring buffers passados como descritores de arquivo.
+- `cilium/ebpf` é o plano de controle em Go puro; o clang compila o C; `bpf2go` embute o objeto opcionalmente.
+- Todo parser de pacotes precisa checar `data_end` antes de ler, e todo programa deve ter `XDP_PASS` como padrão.
+- Prefira mapas por CPU para contadores, limite seus mapas e teste em um network namespace antes de mexer em uma interface real.
+- Use eBPF quando precisar de decisões por pacote ou visibilidade do kernel. Use Go para todo o resto.

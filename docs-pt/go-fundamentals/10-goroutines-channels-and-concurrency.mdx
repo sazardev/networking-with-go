@@ -1,0 +1,649 @@
+---
+id: "[2.10.0]"
+title: "Goroutines, Channels e Concorrência"
+---
+
+# Goroutines, Channels e Concorrência
+
+Tudo nesta parte do livro até aqui vinha se encaminhando para este capítulo,
+mesmo quando não dizia isso em voz alta. Go não foi projetado por pessoas
+tentando construir um C um pouco mais agradável. Foi projetado por pessoas que
+passaram anos no Google enfrentando um problema específico e recorrente: como
+você escreve software que lida com milhares de coisas acontecendo ao mesmo tempo
+— conexões, requisições, tarefas em segundo plano — sem que o código vire um
+emaranhado ilegível de gerenciamento manual de threads? Este capítulo é a
+resposta que elas construíram, e é a maior razão pela qual este livro combina
+redes com Go. Todo servidor que você escrever a partir da Parte 2 vai se apoiar
+exatamente no que você está prestes a aprender aqui.
+
+<Axiom>Concorrência é sobre lidar com muitas coisas ao mesmo tempo; paralelismo é sobre fazer muitas coisas ao mesmo tempo — Go te entrega o primeiro como recurso da linguagem e deixa o runtime decidir, a cada momento, quanto do segundo você realmente tem.</Axiom>
+
+Essa distinção, popularizada por Rob Pike, é o modelo mental mais importante
+deste capítulo. **Concorrência** é uma forma de estruturar um programa:
+quebrá-lo em peças que executam de forma independente e se comunicam,
+independentemente de a máquina que o executa ter um núcleo de CPU ou sessenta e
+quatro. **Paralelismo** é uma propriedade do runtime: se essas peças de fato
+executam no mesmo instante físico. Um programa pode ser concorrente sem nunca
+ser paralelo — imagine uma máquina de núcleo único se desdobrando entre muitas
+goroutines, nenhuma delas rodando literalmente ao mesmo tempo, mas todas
+avançando de forma constante. O design de Go aposta que, se você expressar a
+estrutura do seu programa corretamente (como unidades independentes que se
+comunicam), o runtime consegue explorar qualquer paralelismo que o hardware
+ofereça sem que você precise reescrever nada.
+
+O runtime controla isso por meio de `GOMAXPROCS`, que define quantas threads do
+sistema operacional podem executar código Go simultaneamente (o padrão é o
+número de núcleos lógicos de CPU). Aumente ou diminua o valor e você muda quanto
+paralelismo está disponível; a estrutura concorrente do seu programa — quantas
+goroutines existem, como elas se comunicam — não precisa mudar em nada. Este
+capítulo cobre os dois blocos de construção que tornam essa estrutura possível:
+goroutines, que são as "coisas", e channels, que são como essas coisas conversam
+entre si com segurança.
+
+## Goroutines: funções concorrentes leves
+
+Uma goroutine é uma função executando de forma independente da função que a
+iniciou, gerenciada inteiramente pelo runtime de Go em vez do sistema
+operacional. Iniciar uma está a uma única palavra-chave de distância:
+
+```go
+go sayHello("Alice")
+```
+
+`go sayHello("Alice")` agenda `sayHello` para rodar de forma concorrente e
+retorna imediatamente — a goroutine que fez a chamada não espera por ela. Por
+baixo dos panos, o runtime de Go multiplexa potencialmente milhares de
+goroutines sobre um número muito menor de threads do sistema operacional (um
+escalonador "M:N"), estacionando uma goroutine no momento em que ela bloqueia em
+I/O ou em um channel e rodando outra coisa naquela thread liberada. É exatamente
+por isso que goroutines são baratas: uma goroutine começa com uma pilha de
+apenas cerca de 2 KB, que o runtime aumenta e diminui sob demanda, em comparação
+com a pilha fixa, tipicamente de megabytes, que uma thread do sistema
+operacional reserva de antemão. Lançar cem mil goroutines é rotina; lançar cem
+mil threads do sistema operacional esgotaria a maioria das máquinas. Essa
+diferença — kilobytes contra megabytes, milhares contra um punhado — é a razão
+inteira pela qual um servidor Go consegue aguentar dezenas de milhares de
+conexões simultâneas que derrubariam um servidor com threads ingênuas.
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			fmt.Println("worker", n, "running")
+		}(i)
+	}
+	wg.Wait()
+	fmt.Println("all 20 workers finished")
+}
+```
+
+Rode isso e você verá as vinte linhas "worker N running" impressas em uma ordem
+diferente quase toda vez — o escalonador não promete qual goroutine roda
+primeiro, nem se uma termina antes de outra começar. Esse não-determinismo é
+justamente o ponto: os vinte workers são genuinamente independentes, e seu
+programa não deve depender de nenhuma ordenação específica a menos que a imponha
+explicitamente.
+
+<Warning title="main retornando cedo abandona toda goroutine inacabada">Retornar de `main()` encerra o programa inteiro imediatamente, incluindo toda goroutine ainda em andamento — Go não espera por elas, e não há limpeza, nem linha final de log, nada. `go fmt.Println("hi")` seguido diretamente do fim de `main` pode não imprimir nada, porque o programa pode sair antes de a primeira instrução da goroutine sequer rodar. Toda goroutine que você lança precisa de um ponto de sincronização explícito — um `sync.WaitGroup`, um recebimento de channel ou equivalente — se você precisa saber que ela de fato terminou antes de seguir em frente.</Warning>
+
+A menor correção possível para essa pegadinha usa um channel em vez de um
+`WaitGroup`, o que funciona bem para uma única goroutine:
+
+```go
+done := make(chan struct{})
+go func() {
+	fmt.Println("working...")
+	close(done)
+}()
+<-done // blocks until the goroutine closes done
+fmt.Println("done")
+```
+
+`chan struct{}` é uma escolha idiomática aqui porque `struct{}` (a struct
+vazia) ocupa zero bytes — este channel está sendo usado puramente como sinal,
+não para carregar nenhum valor de fato.
+
+## Channels: pipes tipados entre goroutines
+
+Um channel é um conduto tipado para enviar e receber valores entre goroutines,
+criado com `make`:
+
+```go
+ch := make(chan int)        // unbuffered channel of int
+buffered := make(chan int, 5) // buffered channel, capacity 5
+```
+
+Os operadores de envio e recebimento são ambos escritos `<-`, com a seta
+apontando na direção em que os dados fluem:
+
+```go
+ch <- 42       // send 42 into ch
+value := <-ch  // receive a value from ch, assign it to value
+```
+
+Channels **sem buffer** (sem argumento de capacidade) são o padrão, e sua
+propriedade definidora é que um envio bloqueia até que outra goroutine faça o
+recebimento correspondente, e vice-versa — as duas goroutines se encontram
+brevemente no momento da transferência. Isso te dá uma garantia forte: quando um
+envio em um channel sem buffer retorna, você sabe que o valor foi de fato
+recebido por alguém, não apenas enfileirado.
+
+Channels **com buffer** (`make(chan T, n)`) armazenam até `n` valores sem um
+receptor presente. Um envio só bloqueia quando o buffer está cheio; um
+recebimento só bloqueia quando o buffer está vazio. Isso desacopla o timing do
+emissor e do receptor, o que é útil para absorver rajadas de trabalho, mas abre
+mão da garantia de "recebido" — um envio concluído só te diz que o valor está
+parado no buffer, não que alguém já olhou para ele.
+
+| Comportamento | Sem buffer (`make(chan T)`) | Com buffer (`make(chan T, n)`) |
+|---|---|---|
+| Envio bloqueia até | Um receptor estar pronto | O buffer ter espaço livre (ou um receptor estar pronto) |
+| Recebimento bloqueia até | Um emissor estar pronto | O buffer ter um valor (ou um emissor estar pronto) |
+| Garantia ao retornar o envio | O valor foi recebido | O valor está na fila, não necessariamente recebido |
+| Bom para | Sincronização, transferência | Absorver rajadas, produtores com taxa limitada |
+
+<DeepDive title="A capacidade de um channel com buffer não é garantia de tamanho de fila para correção">Um channel com buffer de capacidade 5 permite que cinco envios completem antes de o sexto bloquear, mas esse número é um botão de ajuste de desempenho, não um mecanismo de correção. Código que depende de "o buffer é grande o suficiente para que isso nunca bloqueie de verdade" está a uma rajada de carga extra de um travamento surpresa — dimensione buffers com base na vazão medida, e nunca como substituto de uma sincronização adequada.</DeepDive>
+
+### Tipos de channel direcionais
+
+Uma assinatura de função pode restringir um parâmetro de channel para somente
+envio ou somente recebimento, o que o compilador então passa a impor:
+
+```go
+func producer(out chan<- int) { // out: send-only from this function's view
+	for i := 0; i < 3; i++ {
+		out <- i
+	}
+	close(out)
+}
+
+func consumer(in <-chan int) { // in: receive-only from this function's view
+	for v := range in {
+		fmt.Println("got", v)
+	}
+}
+```
+
+`chan<- int` se lê como "um channel no qual você só pode enviar";
+`<-chan int` se lê como "um channel do qual você só pode receber". Um
+`chan int` bidirecional passado para qualquer uma das funções é automaticamente
+estreitado para a direção declarada — isso é puramente uma restrição em tempo
+de compilação que documenta a intenção e impede que um consumidor envie por
+acidente, ou que um produtor receba por acidente, no channel que recebeu.
+
+### Fechando channels e iterando sobre eles
+
+`close(ch)` sinaliza que nenhum valor será mais enviado em `ch`. Um laço
+`for ... range` sobre um channel recebe valores até o channel ser fechado,
+então sai automaticamente:
+
+```go
+ch := make(chan int)
+go func() {
+	for i := 0; i < 5; i++ {
+		ch <- i * i
+	}
+	close(ch)
+}()
+for square := range ch {
+	fmt.Println(square)
+}
+```
+
+Uma expressão de recebimento também pode perguntar, com seu segundo valor de
+retorno, se o channel ainda está aberto:
+
+```go
+v, ok := <-ch
+if !ok {
+	fmt.Println("channel is closed and drained")
+}
+```
+
+Receber de um channel fechado nunca bloqueia: retorna imediatamente o valor zero
+do tipo do elemento junto com `ok == false`, para sempre. Isso é uma assimetria
+deliberada em relação ao envio.
+
+<Warning title="Enviar em um channel fechado entra em panic; fechar duas vezes também">`ch <- v` em um channel já fechado entra em panic imediatamente com `send on closed channel` — não há degradação graciosa. Chamar `close(ch)` uma segunda vez no mesmo channel também entra em panic, com `close of closed channel`. A regra que evita os dois: só o emissor deve fechar um channel, e apenas uma vez, tipicamente logo após seu envio final — nunca deixe um receptor, ou mais de uma goroutine, chamar `close` no mesmo channel.</Warning>
+
+O valor zero de um tipo channel é `nil` — um `var ch chan int` que nunca é
+atribuído via `make` é `nil`, não um channel vazio mas utilizável.
+
+<Warning title="Um channel nil bloqueia para sempre, em silêncio, tanto no envio quanto no recebimento">Enviar para ou receber de um channel nil não entra em panic e não retorna imediatamente — bloqueia para sempre. É fácil disparar isso por acidente (um campo de struct ou valor de map guardando um channel que nunca foi inicializado) e a goroutine resultante simplesmente trava sem nenhuma mensagem de erro. O único lugar onde isso se torna genuinamente útil, em vez de um bug, é dentro de `select`: o `case` de um channel nil nunca é selecionado, o que te permite "desabilitar" um ramo em tempo de execução anulando o channel de onde ele lê.</Warning>
+
+## select: esperando em múltiplos channels
+
+`select` permite que uma goroutine espere por várias operações de channel ao
+mesmo tempo, seguindo com a que estiver pronta primeiro — se mais de uma estiver
+pronta simultaneamente, Go escolhe entre elas aleatoriamente, de modo que nenhum
+case fica faminto em uma corrida simétrica:
+
+```go
+select {
+case msg1 := <-ch1:
+	fmt.Println("from ch1:", msg1)
+case msg2 := <-ch2:
+	fmt.Println("from ch2:", msg2)
+case ch3 <- "ping":
+	fmt.Println("sent ping on ch3")
+}
+```
+
+Adicionar um case `default` torna o `select` inteiro não bloqueante: se nenhum
+outro case estiver pronto de imediato, `default` roda em vez de esperar.
+
+```go
+select {
+case v := <-ch:
+	fmt.Println("received", v)
+default:
+	fmt.Println("nothing available right now")
+}
+```
+
+Combinado com `time.After`, `select` também é a forma idiomática de adicionar
+um timeout a uma operação bloqueante:
+
+```go
+select {
+case result := <-resultCh:
+	fmt.Println("got result:", result)
+case <-time.After(2 * time.Second):
+	fmt.Println("timed out waiting for result")
+}
+```
+
+`time.After(d)` retorna um channel que recebe um único valor após decorrido o
+intervalo `d`, então correr esse channel contra `resultCh` dentro de `select` te
+dá "o que acontecer primeiro". Esse padrão aparece constantemente em código de
+redes; a Parte 2 o substitui por `context.Context`, que se compõe melhor através
+de muitas camadas de uma pilha de chamadas, mas o mecanismo por trás — correr um
+channel real contra um channel de timer — é exatamente este `select`.
+
+## O pacote sync
+
+Channels são a forma preferida de Go para coordenar goroutines — você vai ouvir
+bastante a frase "compartilhe memória se comunicando" nos círculos de Go, e ela
+é quase um lema cultural a essa altura — mas o pacote `sync` cobre casos em que
+compartilhar memória diretamente, protegido por um lock, é mais simples ou mais
+eficiente.
+
+**`sync.WaitGroup`** espera por uma coleção de goroutines terminarem. Chame
+`Add(n)` para registrar `n` goroutines antes de iniciá-las, faça cada goroutine
+chamar `Done()` quando terminar (quase sempre via `defer`), e chame `Wait()` para
+bloquear até o contador voltar a zero:
+
+```go
+var wg sync.WaitGroup
+for i := 0; i < 3; i++ {
+	wg.Add(1)
+	go func(n int) {
+		defer wg.Done()
+		fmt.Println("task", n)
+	}(i)
+}
+wg.Wait()
+```
+
+<Warning title="Chamar Add dentro da goroutine é uma corrida com o próprio Wait">`wg.Add(1)` precisa acontecer na goroutine que lança o worker, antes do comando `go` — não dentro da goroutine do worker. Se `Add` roda concorrentemente com `Wait`, há uma chance real de `Wait` observar um contador zero e retornar antes de a goroutine sequer ter chamado `Add`, derrotando todo o propósito de esperar. Da mesma forma, esquecer o `defer` antes de `wg.Done()` significa que um retorno antecipado ou um `panic` dentro da goroutine pula `Done()` por completo, e `Wait()` bloqueia para sempre — sempre escreva `defer wg.Done()` como a primeira linha da goroutine.</Warning>
+
+**`sync.Mutex`** protege estado compartilhado acessado por múltiplas goroutines
+permitindo que apenas uma goroutine detenha o lock por vez:
+
+```go
+var mu sync.Mutex
+var balance int
+
+func deposit(amount int) {
+	mu.Lock()
+	defer mu.Unlock()
+	balance += amount
+}
+```
+
+**`sync.RWMutex`** é uma variante que distingue leitores de escritores:
+qualquer número de goroutines pode deter um lock de leitura
+(`RLock`/`RUnlock`) simultaneamente, mas um lock de escrita (`Lock`/`Unlock`) é
+totalmente exclusivo. Recorra a `RWMutex` em vez de um `Mutex` simples quando as
+leituras superam em muito as escritas e os dados protegidos são não triviais de
+calcular, já que ele deixa leitores concorrentes prosseguirem sem esperar uns
+pelos outros.
+
+**`sync.Once`** garante que uma função rode exatamente uma vez, não importa
+quantas goroutines a chamem concorrentemente — o uso clássico é inicialização
+única:
+
+```go
+var once sync.Once
+var config *Config
+
+func getConfig() *Config {
+	once.Do(func() {
+		config = loadConfig() // runs exactly once, ever
+	})
+	return config
+}
+```
+
+Por fim, para o caso estreito de um único contador ou flag atualizado por muitas
+goroutines, **`sync/atomic`** oferece primitivas lock-free que são mais baratas
+que um mutex para essa única tarefa:
+
+```go
+var counter atomic.Int64
+counter.Add(1)
+fmt.Println(counter.Load())
+```
+
+| Ferramenta | Coordena | Recorra a ela quando |
+|---|---|---|
+| `sync.WaitGroup` | Conclusão de N goroutines | Você precisa saber quando um lote de trabalho termina |
+| `sync.Mutex` / `RWMutex` | Acesso a estado mutável compartilhado | Várias goroutines leem/escrevem os mesmos dados |
+| Channel | Transferência de dados e sinalização | Goroutines devem se comunicar, não apenas travar |
+| `sync/atomic` | Um único contador ou flag | Estado numérico simples, alta contenção |
+
+<Axiom>Não se comunique compartilhando memória; compartilhe memória se comunicando — mas esse provérbio de Go é um bom padrão, não uma regra religiosa, e um `Mutex` bem colocado em torno de um pequeno pedaço de estado compartilhado costuma ser a escolha mais simples, mais rápida e igualmente correta.</Axiom>
+
+## Condições de corrida
+
+Uma corrida de dados acontece quando duas ou mais goroutines acessam a mesma
+posição de memória concorrentemente, pelo menos uma delas escreve, e não há
+sincronização entre os acessos. Aqui está um contador deliberadamente quebrado:
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	counter := 0
+
+	for i := 0; i < 1000; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			counter++ // read, increment, write - not atomic
+		}()
+	}
+
+	wg.Wait()
+	fmt.Println("Counter:", counter)
+}
+```
+
+`counter++` parece uma operação mas na verdade são três: ler `counter`, somar
+um, escrever de volta. Duas goroutines podem ler o mesmo valor antes de
+qualquer uma escrever sua atualização de volta, e um incremento é silenciosamente
+perdido. Rodar isso com `go run main.go` simples muitas vezes imprime algo
+abaixo de 1000, e o número exato muda entre execuções — uma marca registrada de
+uma corrida, já que código concorrente correto deveria se comportar de forma
+idêntica toda vez, independentemente do escalonamento. É exatamente o tipo de
+bug que pode se esconder em código de produção por meses, passando em todos os
+testes em uma máquina tranquila, e então aparecer no dia em que o tráfego
+explode e o escalonador por acaso intercala duas goroutines sem sorte.
+
+Compilar e rodar com o detector de corridas — `go run -race main.go` — torna o
+bug inegável em vez de apenas suspeito. O detector instrumenta cada acesso à
+memória em tempo de compilação e, em tempo de execução, reporta um bloco
+`DATA RACE` nomeando o endereço de memória exato, a goroutine e o número da
+linha da escrita conflitante, e a goroutine e o número da linha da leitura
+conflitante, independentemente de a corrida ter corrompido a resposta final
+naquela execução em particular. `-race` o encontra de forma determinística, toda
+vez, observando os acessos em vez da saída — que é exatamente por que equipes
+sérias de Go rodam toda a suíte de testes com `-race` habilitado na CI, pegando
+essa classe de bug muito antes de ela chegar a um usuário real.
+
+A correção protege a variável compartilhada com um mutex, transformando a
+leitura-modificação-escrita de três passos em uma operação atômica do ponto de
+vista externo:
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	counter := 0
+
+	for i := 0; i < 1000; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mu.Lock()
+			counter++
+			mu.Unlock()
+		}()
+	}
+
+	wg.Wait()
+	fmt.Println("Counter:", counter) // always 1000
+}
+```
+
+Com o lock no lugar, `counter` imprime exatamente `1000` em toda execução, e
+`go run -race` não reporta nada. O `atomic.Int64` do `sync/atomic` corrigiria
+isso igualmente bem e é uma alternativa mais leve comum para um contador
+solitário como este.
+
+<DeepDive title="O detector de corridas só reporta corridas que ele de fato observa">`-race` instrumenta execução real, então só consegue pegar uma corrida que ocorra naquela execução em particular — ele não é um analisador estático que prova a ausência de corridas em toda intercalação possível. Uma corrida raramente disparada pode passar pelo `-race` em uma execução tranquila e ainda existir; rodar o caminho suspeito muitas vezes, sob carga, e na CI com `-race` habilitado por padrão aumenta significativamente as chances de pegá-la antes que um usuário o faça.</DeepDive>
+
+### Tente você mesmo: pegue e corrija uma corrida
+
+1. Digite o exemplo do contador quebrado acima em um arquivo e rode com
+   `go run main.go` simples cinco vezes, anotando a contagem impressa a cada vez.
+2. Rode o mesmo arquivo com `go run -race main.go` e leia os stack traces de
+   goroutines reportados — identifique os dois números de linha que ele nomeia.
+3. Aplique a correção com mutex, confirme que a contagem é exatamente 1000 em
+   toda execução, e confirme que `-race` agora não reporta nada.
+4. **Bônus:** substitua o mutex pelos métodos `Add` e `Load` de `atomic.Int64`,
+   e confirme que o resultado é idêntico.
+
+## Padrões comuns de concorrência
+
+### Pool de workers
+
+Um pool de workers roda um número fixo de goroutines que puxam tarefas de um
+channel compartilhado e escrevem seus resultados em outro channel — um encaixe
+natural sempre que você tem mais unidades de trabalho do que goroutines
+simultâneas deseja (limitar a concorrência, não apenas alcançá-la):
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func worker(id int, jobs <-chan int, results chan<- int) {
+	for j := range jobs {
+		results <- j * j
+	}
+}
+
+func main() {
+	const numWorkers = 3
+	jobs := make(chan int, 10)
+	results := make(chan int, 10)
+	var wg sync.WaitGroup
+
+	for w := 1; w <= numWorkers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			worker(id, jobs, results)
+		}(w)
+	}
+
+	for j := 1; j <= 10; j++ {
+		jobs <- j
+	}
+	close(jobs) // signals workers no more jobs are coming
+
+	go func() {
+		wg.Wait()
+		close(results) // safe to close once every worker has stopped
+	}()
+
+	for r := range results {
+		fmt.Println("result:", r)
+	}
+}
+```
+
+Três workers compartilham um channel `jobs`; cada tarefa é entregue a
+exatamente um worker, nunca duplicada. Fechar `jobs` após enviar todos os dez
+valores deixa o laço `range jobs` de cada worker terminar naturalmente quando o
+channel se esvazia. A goroutine separada que espera no `wg` antes de fechar
+`results` é o detalhe-chave: `results` não pode fechar até que todo worker tenha
+parado de enviar para ele, ou um worker entraria em panic tentando enviar em um
+channel fechado. Você vai escrever algo extremamente próximo deste padrão exato
+quando a Parte 2 pedir que você lide com muitas conexões simultâneas com um pool
+limitado de goroutines em vez de uma ilimitada por conexão.
+
+### Fan-In
+
+Fan-in mescla vários channels de entrada em um único channel de saída, para que
+um consumidor possa iterar sobre um channel em vez de malabarizar muitos:
+
+```go
+func fanIn(inputs ...<-chan string) <-chan string {
+	out := make(chan string)
+	var wg sync.WaitGroup
+
+	for _, in := range inputs {
+		wg.Add(1)
+		go func(c <-chan string) {
+			defer wg.Done()
+			for v := range c {
+				out <- v
+			}
+		}(in)
+	}
+
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+
+	return out
+}
+```
+
+Cada channel de entrada ganha sua própria goroutine de encaminhamento; um
+`WaitGroup` acompanha todas elas, e quando todo encaminhador esvaziou sua
+entrada e saiu, a goroutine final fecha `out`. Quem chama simplesmente faz
+`for v := range fanIn(ch1, ch2, ch3) { ... }` e vê valores das três fontes
+intercalados conforme chegam.
+
+<DeepDive title="context.Context lida com cancelamento que estes exemplos não têm">Nem o pool de workers nem o fan-in acima têm uma forma de parar cedo — se o consumidor perde o interesse no meio do caminho, os workers continuam rodando até o fim de qualquer jeito. Código real de redes em Go quase sempre passa um `context.Context` por toda goroutine, para que fechar um `context` (em um timeout, em uma desconexão de cliente ou em um sinal de encerramento) desmonte de forma limpa toda goroutine que estava trabalhando naquela requisição. A Parte 2 cobre `context.Context` em profundidade; por enquanto, apenas reconheça a lacuna que ele preenche, já que escrever pools de workers sem ele é como nascem os vazamentos de goroutines.</DeepDive>
+
+<Warning title="Uma goroutine bloqueada para sempre em um channel é um vazamento, não um crash">Se uma goroutine produtora continua enviando valores que nada nunca recebe — porque o consumidor retornou cedo, entrou em panic, ou nunca ia ler tudo — essa goroutine produtora fica estacionada no envio bloqueado para sempre. Ela nunca quebra, nunca registra um erro, e simplesmente fica ali segurando sua pilha e quaisquer recursos capturados até o processo terminar. Isso é um vazamento de goroutine, e como não produz nenhum sintoma visível além do lento crescimento de memória e da contagem de goroutines, é um dos bugs de concorrência mais fáceis de soltar sem perceber; `runtime.NumGoroutine()` e ferramentas de profiling como o perfil de goroutines do `pprof` são como você o pega depois do fato.</Warning>
+
+## Deadlocks
+
+Um deadlock é o que acontece quando toda goroutine do programa está bloqueada
+esperando por algo que nunca vai acontecer. O runtime de Go detecta ativamente o
+caso específico em que *todas* as goroutines estão simultaneamente dormindo e
+nenhuma pode jamais ser acordada, e termina o programa com um diagnóstico em vez
+de travar em silêncio para sempre:
+
+```go
+package main
+
+func main() {
+	ch := make(chan int)
+	ch <- 1 // no other goroutine exists to receive - blocks forever
+}
+```
+
+Rodar isso imprime `fatal error: all goroutines are asleep - deadlock!` junto
+com um stack trace, porque a única goroutine (`main`) bloqueia em um envio sem
+buffer sem ninguém mais no programa para recebê-lo — não há futuro possível em
+que este programa volte a progredir.
+
+A regra geral para evitar deadlocks: todo envio bloqueante precisa de uma
+goroutine em algum lugar que eventualmente faça o recebimento correspondente, e
+todo recebimento bloqueante precisa de uma goroutine que eventualmente envie (ou
+feche o channel). Quando locks estão envolvidos, a armadilha clássica é uma
+goroutine que segura um mutex enquanto espera por um channel ou por outro lock
+que só pode ser liberado por uma goroutine bloqueada tentando adquirir o
+primeiro mutex — uma espera circular. Dois hábitos práticos previnem a maioria
+dos deadlocks: mantenha a região entre `Lock()` e `Unlock()` o mais curta
+possível e nunca chame uma função que possa ela própria tentar readquirir o
+mesmo lock, e sempre tenha certeza de que uma operação de channel tem um plano
+(um buffer, um `select` com `default`, um timeout, ou um receptor sabidamente
+presente) para o caso em que o outro lado nunca apareça.
+
+<Warning title="O detector de deadlock só pega o deadlock total, não um parcial">O runtime de Go reporta `all goroutines are asleep - deadlock!` apenas quando literalmente toda goroutine do processo está bloqueada sem possibilidade de progresso. Se até uma única goroutine ainda estiver fazendo algo — girando, dormindo em um timer, bloqueada em I/O que eventualmente vai completar — o programa não dispara esse diagnóstico, mesmo que duas *outras* goroutines estejam permanentemente em deadlock entre si. Um deadlock parcial assim apenas trava em silêncio as goroutines afetadas para sempre enquanto o resto do programa continua rodando, o que o torna consideravelmente mais difícil de notar do que o caso total.</Warning>
+
+### Tente você mesmo: variação do pool de workers
+
+1. Pegue o exemplo do pool de workers acima e mude `numWorkers` para `1`,
+   depois para `10`, imprimindo quanto tempo cada configuração leva para 10
+   tarefas que cada uma faz `time.Sleep(100 * time.Millisecond)` antes de
+   calcular seu resultado — observe como a vazão escala com o número de workers
+   até o ponto em que as tarefas acabam.
+2. Introduza um bug deliberado: feche `results` imediatamente após fechar
+   `jobs`, sem esperar por `wg.Wait()` primeiro. Rode o programa repetidamente e
+   explique, com suas próprias palavras, por que ele às vezes entra em panic com
+   `send on closed channel` e às vezes não — este é exatamente o tipo de corrida
+   que se beneficia de ser rodado muitas vezes, e do `-race`.
+
+## Perguntas frequentes
+
+**Se goroutines são tão baratas, por que não simplesmente lançar uma por unidade de trabalho e pular os pools de workers por completo?**
+Você pode, e muitos programas simples fazem exatamente isso, mas "barato" não é o mesmo que "grátis" — cem mil goroutines, cada uma mantendo aberta uma conexão de banco de dados ou um buffer grande, ainda vão esgotar memória real e descritores de arquivo reais, mesmo com 2 KB de pilha cada. O padrão de pool de workers existe exatamente para esse caso: limitar a concorrência de propósito quando o *custo por unidade de trabalho* importa mais do que o custo da própria goroutine.
+
+**O envio de um channel sem buffer de fato espera o receptor terminar de processar o valor, ou só recebê-lo?**
+Apenas recebê-lo. A garantia é que o valor foi entregue a um receptor que estava esperando no momento em que o envio retorna — não que o receptor tenha terminado de fazer qualquer coisa com ele. É uma distinção sutil mas importante se você está usando um envio de channel como proxy de "o outro lado terminou", já que isso só prova que a entrega aconteceu, não o trabalho que vem depois.
+
+**Por que Go não simplesmente detecta toda condição de corrida automaticamente, do jeito que detecta deadlocks totais?**
+Porque esses são problemas fundamentalmente diferentes para o runtime pegar. Um deadlock total é demonstrável em tempo de execução — o escalonador consegue ver que literalmente toda goroutine está dormindo sem nada restante para acordá-la. Uma corrida de dados depende da intercalação particular que aconteceu durante uma execução, que é exatamente por que `-race` só reporta corridas que ele de fato observa em vez de provar sua ausência, e por que rodar código suspeito muitas vezes sob `-race` importa tanto.
+
+**Chamei `wg.Add(1)` e `defer wg.Done()` corretamente, então por que meu programa ainda dá deadlock com "all goroutines are asleep"?**
+Verifique se cada uma dessas goroutines também está bloqueada em um channel sem envio ou recebimento correspondente em lugar nenhum do programa — um `WaitGroup` usado corretamente não te protege de uma operação de channel não relacionada em outro lugar travar para sempre. O detector de deadlock não se importa com qual mecanismo causou o travamento total; ele só precisa que o processo inteiro esteja comprovadamente preso.
+
+**Preciso entender `context.Context` antes de este capítulo fazer sentido?**
+Não — este capítulo deliberadamente constrói pools de workers e fan-in sem ele, usando `time.After` dentro de `select` para o único exemplo de timeout que precisa de um, e deixa claro que nenhum dos dois padrões aqui tem cancelamento de verdade. `context.Context` é tarefa da Parte 2 justamente porque precisa de goroutines e channels como base primeiro; você está conhecendo o mecanismo cru antes da ferramenta que o torna pronto para produção.
+
+### Daqui para onde
+
+Pare por um segundo e olhe para trás, para o que este único capítulo de fato te
+entregou: uma forma de lançar milhares de unidades de trabalho leves e
+independentes; pipes tipados para mover dados entre elas com segurança; uma
+forma de esperar por várias delas ao mesmo tempo; uma caixa de ferramentas para
+os casos em que o lock vence a troca de mensagens; e o vocabulário para nomear e
+pegar as duas formas de isso dar errado — corridas e deadlocks — antes de
+chegarem à produção, em vez de depois.
+
+Isso encerra Fundamentos de Go. Tudo daqui para frente assume que você tem todos
+os nove capítulos desta parte nas mãos: variáveis que nunca mentem sobre seu
+tipo, funções que reportam falhas honestamente, structs e interfaces em vez de
+classes, `io.Reader` e `io.Writer` como o vocabulário compartilhado para mover
+bytes, slices e maps como estruturas de dados centrais de Go, errors em vez de
+exceções, packages e módulos para projetos de verdade, testes embutidos na
+toolchain, e agora, goroutines e channels para fazer muitas coisas ao mesmo
+tempo. A Parte 2 continua exatamente de onde este capítulo parou, e em seus
+primeiros capítulos abre um socket de rede de verdade — e aí cada um desses nove
+capítulos deixa de ser um exercício e passa a ser a coisa que você de fato usa,
+em cada página, pelo resto do livro.

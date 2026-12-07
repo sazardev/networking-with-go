@@ -1,0 +1,107 @@
+---
+id: "[1.17.0]"
+title: "ICMP, Fragmentação e Path MTU"
+---
+
+# ICMP, Fragmentação e Path MTU
+
+> "Seja liberal no que aceita e conservador no que envia."
+> — RFC 1122 (1989), enunciando o princípio de robustez de Postel
+
+IP promete entregar um pacote em regime de melhor esforço. Ele não promete que o pacote cabe, que vai chegar ou que alguém vai te dizer por que não chegou. O protocolo que preenche essa última lacuna é o **ICMP**, o Internet Control Message Protocol. Ele não é um protocolo de transporte, não carrega dados de aplicação e não tem portas. É a forma que a rede tem de dizer "isso não funcionou, e aqui está mais ou menos o porquê".
+
+A maioria das pessoas conhece o ICMP pelo `ping`. O que é uma pena, porque é o mesmo protocolo que faz o `traceroute` funcionar, que permite a um remetente descobrir o maior pacote que um caminho consegue carregar e que quebra silenciosamente quando um firewall o bloqueia. Este capítulo cobre os três, além do protocolo de controle do IPv6 que substituiu o ARP e acrescentou a descoberta de roteadores: o Neighbor Discovery.
+
+### Um protocolo de controle, não um protocolo de dados
+
+Uma mensagem ICMP é carregada diretamente dentro de um pacote IP, com número de protocolo 1 para ICMPv4 ([RFC 792](https://www.rfc-editor.org/rfc/rfc792)) e 58 para ICMPv6 ([RFC 4443](https://www.rfc-editor.org/rfc/rfc4443)). A mensagem tem um tipo, um código, um checksum e um payload que depende do tipo.
+
+Os tipos comuns vale a pena conhecer pelos números, porque capturas de pacotes e regras de firewall usam os números:
+
+| Tipo | Nome | O que significa |
+|---|---|---|
+| 0 | Echo reply | A resposta a um ping |
+| 3 | Destination unreachable | A rede, o host ou a porta não pôde ser alcançado |
+| 5 | Redirect | Use outro gateway para este destino |
+| 8 | Echo request | O próprio ping |
+| 11 | Time exceeded | O TTL chegou a zero |
+
+O tipo 3 carrega um **código** que estreita o motivo: código 0 é rede inalcançável, código 1 host inalcançável, código 3 porta inalcançável, e o código 4 é o que mais interessa a este capítulo — **fragmentação necessária, mas o bit Don't Fragment estava definido**.
+
+### ICMPv6 e Neighbor Discovery
+
+O IPv6 mantém a mesma ideia, mas concentra muito mais no ICMPv6. O **Neighbor Discovery** ([RFC 4861](https://www.rfc-editor.org/rfc/rfc4861)) substitui o ARP com quatro tipos de mensagem: **Router Solicitation** (133) e **Router Advertisement** (134) permitem que hosts encontrem roteadores e aprendam prefixos; **Neighbor Solicitation** (135) e **Neighbor Advertisement** (136) resolvem um endereço IPv6 para um endereço de camada de enlace. A **Detecção de Endereço Duplicado** usa um Neighbor Solicitation antes de um host reivindicar um endereço, e o **SLAAC** monta um endereço a partir do prefixo anunciado sem um servidor DHCP.
+
+O ICMPv6 também carrega os erros de que o IPv6 precisa porque roteadores nunca fragmentam: **Packet Too Big** (tipo 2) é o equivalente IPv6 da mensagem de fragmentação necessária do ICMPv4, e é obrigatório para o Path MTU Discovery. Uma rede IPv6 que bloqueia ICMPv6 não está endurecida; ela está quebrada para pacotes grandes e, muitas vezes, para a própria configuração de endereços.
+
+### TTL, ping e traceroute
+
+Todo pacote IP carrega um campo **TTL**. Cada roteador o decrementa em um; um roteador que chega a zero descarta o pacote e envia de volta uma mensagem ICMP Time Exceeded para a origem. O campo existe para impedir que pacotes fiquem em loop para sempre se as tabelas de roteamento estiverem erradas.
+
+O `ping` envia um Echo Request e espera por um Echo Reply. Ele mede o tempo de ida e volta e relata perdas. É genuinamente tudo o que ele faz. Ele não testa um servidor web, um banco de dados ou uma porta — apenas se o ICMP consegue fazer a ida e volta.
+
+O `traceroute` abusa do mecanismo de TTL de propósito. Ele envia um pacote com TTL 1, recebe Time Exceeded do primeiro roteador, depois envia TTL 2, recebe do segundo, e assim por diante. Cada roteador que descarta um pacote expirado revela seu endereço. O resultado é um mapa salto a salto do caminho, construído inteiramente a partir de mensagens de erro. Alguns roteadores limitam a taxa dessas respostas ou se recusam a enviá-las, e é por isso que um salto pode mostrar `* * *` enquanto o caminho além dele continua funcionando.
+
+<Warning title="Um ping bloqueado não significa um host morto">Muitos servidores e firewalls descartam ICMP enquanto servem HTTPS perfeitamente. Outros respondem ao ping enquanto o serviço por trás deles está fora do ar. O ping testa uma coisa: a alcançabilidade via ICMP. Se você precisa saber se um serviço está alcançável, teste a porta real com `curl`, `nc` ou uma pequena tentativa de conexão. Esta é uma das conclusões falsas mais comuns na solução de problemas.</Warning>
+
+### Fragmentação: quando um pacote é grande demais
+
+Todo enlace tem uma **Maximum Transmission Unit**, o maior payload de quadro que consegue carregar. O padrão da Ethernet é 1500 bytes. Um pacote maior que a MTU não consegue atravessar o enlace de uma vez, então o IPv4 dá aos roteadores duas opções: fragmentá-lo, ou descartá-lo e avisar ao remetente.
+
+A fragmentação divide o payload em pedaços, cada um com seu próprio header IP, um campo **identification** de 16 bits compartilhado, um **fragment offset** de 13 bits medido em unidades de 8 bytes, e a flag **More Fragments**. O destino os remonta. Os pedaços podem seguir caminhos diferentes e chegar fora de ordem; o receptor usa o identification e o offset para reconstruir o pacote original.
+
+```
+Original packet:  [IP hdr][        3500 bytes of payload        ]
+Fragments:        [IP hdr][ 1480 B ][MF=1][offset 0]
+                  [IP hdr][ 1480 B ][MF=1][offset 185]
+                  [IP hdr][  540 B ][MF=0][offset 370]
+```
+
+A fragmentação funciona, mas é cara: mais headers, mais pacotes, mais chances de perder um pedaço. Perder um fragmento perde o datagrama inteiro, porque o IP não tem retransmissão. Ela também coloca o trabalho de remontagem no receptor, o que é um vetor de negação de serviço se um atacante enviar muitos fragmentos incompletos. Fragmentos sobrepostos foram a base do ataque **teardrop** e de várias técnicas de evasão de firewall; stacks e middleboxes modernos descartam sobreposições ambíguas.
+
+### Path MTU Discovery
+
+A abordagem melhor é evitar a fragmentação por completo. Um remetente pode definir o bit **Don't Fragment (DF)** e deixar a rede avisá-lo quando um pacote for grande demais. Quando um roteador não consegue encaminhar um pacote DF porque a MTU do próximo enlace é menor, ele devolve ICMP tipo 3 código 4 com a MTU que consegue suportar ([RFC 1191](https://www.rfc-editor.org/rfc/rfc1191)). O remetente diminui o tamanho do pacote e tenta de novo. Isto é o **Path MTU Discovery**, e é assim que o TCP escolhe um tamanho de segmento que caiba no caminho inteiro.
+
+A **MSS** do TCP é a MTU menos os headers IP e TCP: 1500 − 20 − 20 = 1460 bytes para IPv4 comum sobre Ethernet (1440 sobre IPv6, cujo header tem 40 bytes). É por isso que um segmento TCP costuma ter 1460 bytes, não 1500. A opção MSS é negociada durante o handshake para que os dois lados concordem em um tamanho que caiba. Roteadores no caminho às vezes reescrevem o valor de MSS — **MSS clamping** — para compensar hosts que ignoram o PMTUD.
+
+Para UDP e outros protocolos de datagrama, a resposta moderna é o **DPLPMTUD** ([RFC 8899](https://www.rfc-editor.org/rfc/rfc8899)), que sonda o caminho com pacotes cada vez maiores e recua na perda, sem depender de ICMP. É o que o QUIC usa.
+
+<DeepDive title="Por que bloquear ICMP quebra a internet">O Path MTU Discovery depende do ICMP. Se um firewall descarta todas as mensagens ICMP de "fragmentação necessária", o remetente nunca descobre que seu pacote é grande demais. Ele continua tentando o mesmo tamanho, o roteador continua descartando, e a conexão trava — um **buraco negro de PMTUD**. O sintoma é de enlouquecer: requisições pequenas funcionam, as grandes param, e nada nos logs diz por quê. É por isso que engenheiros de rede dizem "não bloqueie todo o ICMP"; você pode limitar a taxa, mas precisa deixar os tipos de erro passarem. A mesma lógica vale para o IPv6, onde roteadores nunca fragmentam e o ICMPv6 Packet Too Big é obrigatório.</DeepDive>
+
+### O IPv6 mudou as regras
+
+O IPv4 permite que roteadores fragmentem. O IPv6 não: só a origem pode fragmentar, e na prática não deveria. Em vez disso, espera-se que todo host IPv6 faça Path MTU Discovery, e roteadores enviam **ICMPv6 Packet Too Big** (tipo 2) quando um pacote não couber. A MTU mínima do IPv6 é 1280 bytes, então um host que não consegue descobrir um valor maior sempre pode recorrer a essa.
+
+Este é um design mais limpo — a remontagem nos roteadores sempre foi um gargalo — mas torna o ICMPv6 ainda mais essencial. Uma rede IPv6 que o bloqueia não é "endurecida"; ela está quebrada para pacotes grandes.
+
+<Axiom>O ICMP não é encanamento opcional. É assim que o IP relata as próprias falhas, e bloqueá-lo transforma um problema diagnosticável em um silencioso.</Axiom>
+
+## Perguntas frequentes
+
+**O ICMP tem portas?**
+Não. Ele é carregado diretamente no IP e identificado por tipo e código, não por um número de porta. Essa é uma das razões pelas quais regras de firewall para ICMP parecem diferentes das regras para TCP ou UDP.
+
+**Por que o `ping` às vezes funciona mas downloads grandes param?**
+Esse é o clássico buraco negro de PMTUD. Pacotes pequenos cabem; pacotes grandes precisam de fragmentação ou de um erro ICMP que está sendo bloqueado. A correção é permitir os tipos de ICMP relevantes, ou fazer MSS clamping no roteador.
+
+**A fragmentação é ruim?**
+Ela não é má, mas é um sinal de que o remetente e o caminho discordam sobre o tamanho. Redes modernas tentam evitá-la com PMTUD e MSS clamping. A fragmentação ainda acontece, especialmente com UDP, e vale a pena reconhecê-la em uma captura.
+
+**Qual é a diferença entre MTU e MSS?**
+MTU é o maior pacote IP que um enlace consegue carregar. MSS é o maior payload TCP que uma conexão consegue enviar, derivado da MTU menos os headers IP e TCP. MTU é uma propriedade do enlace; MSS é uma negociação do TCP.
+
+### Leitura adicional
+
+- [RFC 792 — Internet Control Message Protocol](https://www.rfc-editor.org/rfc/rfc792)
+- [RFC 1191 — Path MTU Discovery](https://www.rfc-editor.org/rfc/rfc1191) e [RFC 8899 — Packetization Layer Path MTU Discovery](https://www.rfc-editor.org/rfc/rfc8899)
+- [RFC 4443 — ICMPv6](https://www.rfc-editor.org/rfc/rfc4443) e [RFC 4861 — Neighbor Discovery for IPv6](https://www.rfc-editor.org/rfc/rfc4861)
+- [RFC 8200 — Internet Protocol, Version 6 (IPv6) Specification](https://www.rfc-editor.org/rfc/rfc8200)
+- W. Richard Stevens, *TCP/IP Illustrated, Volume 1*, capítulos sobre ICMP e fragmentação de IP.
+
+### Curiosidades e notas
+
+- A MTU mínima do IPv6 é 1280 bytes, escolhida para que todo enlace consiga carregar um header IPv6 completo mais um payload razoável sem fragmentação.
+- O `traceroute` no Windows (`tracert`) usa Echo Requests ICMP; a versão Unix costuma usar pacotes UDP para portas altas. Ambos dependem de Time Exceeded.
+- Jumbo frames elevam a MTU para 9000 bytes em data centers, mas só quando todos os dispositivos no caminho concordam. Um único enlace de 1500 bytes no meio transforma um jumbo frame em um problema de PMTUD.
+- A mensagem ICMP de "fragmentação necessária" inclui a MTU do próximo salto justamente para que o remetente não precise adivinhar. Ignorar esse campo é como nascem os buracos negros.

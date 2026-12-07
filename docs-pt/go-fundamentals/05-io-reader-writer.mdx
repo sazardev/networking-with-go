@@ -1,0 +1,257 @@
+---
+id: "[2.5.0]"
+title: "io.Reader, io.Writer e dados em streaming"
+---
+
+# io.Reader, io.Writer e dados em streaming
+
+Todo programa em Go que usa rede move bytes. Uma conexão TCP lê bytes da rede e escreve bytes de volta. Um handler HTTP lê o corpo de uma requisição e escreve o corpo de uma resposta. Um servidor de arquivos lê um arquivo do disco e o escreve em um socket. Todas essas são a mesma operação — ler de algo, escrever em algo — e Go modela essa operação com duas interfaces tão centrais que quase todo pacote da biblioteca padrão depende delas.
+
+<Axiom>Se você entende `io.Reader` e `io.Writer`, você entende como os dados fluem por todo programa Go — com rede ou sem.</Axiom>
+
+---
+
+## A interface io.Reader
+
+```go
+type Reader interface {
+    Read(p []byte) (n int, err error)
+}
+```
+
+Um único método. `Read` preenche o buffer `p` fornecido pelo chamador com até `len(p)` bytes, retorna quantos bytes de fato gravou em `p` e, opcionalmente, um erro. O buffer pertence ao chamador — `Read` não aloca. (`[]byte` é um slice de bytes; slices, arrays e maps ganham seu próprio capítulo em seguida.)
+
+Detalhes importantes do contrato:
+
+- `Read` pode retornar `n > 0` e um erro não-nulo (incluindo `io.EOF`) na *mesma* chamada. Código que verifica o erro primeiro e descarta `n` quando `err != nil` silenciosamente perde o último pedaço de dados.
+- `Read` pode retornar menos que `len(p)` bytes mesmo quando há mais dados disponíveis — uma leitura curta não é um erro.
+- Quando não há mais dados, `Read` retorna `0, io.EOF`. Um reader bem comportado retorna `0, io.EOF` a cada chamada subsequente.
+
+<Warning title="io.EOF não é um erro para entrar em pânico">`io.EOF` sinaliza "não há mais dados", não uma falha. Loops que fazem `break` em `io.EOF` e `log.Fatal` em todo o resto são o padrão usual — tratar `io.EOF` como erro fatal faria todo fechamento de conexão virar um crash.</Warning>
+
+### Implementações comuns de io.Reader
+
+Todas estas satisfazem `io.Reader`:
+
+| Tipo | De onde lê |
+|------|--------------------|
+| `*os.File` | Um arquivo no disco |
+| `net.Conn` | Uma conexão de rede |
+| `*bytes.Buffer` | Um slice de bytes em memória |
+| `*strings.Reader` | Uma string |
+| `http.Request.Body` | O corpo de uma requisição HTTP |
+| `*bufio.Reader` | Um wrapper com buffer em torno de qualquer Reader |
+| `*gzip.Reader` | Dados gzip descomprimidos |
+| `*crypto/tls.Conn` | Uma conexão TLS criptografada |
+
+```go
+// All three of these satisfy io.Reader — your code that calls Read
+// doesn't care which one is underneath.
+var r io.Reader
+r = os.Stdin                  // terminal input
+r = strings.NewReader("abc")  // a string
+r = bytes.NewBuffer([]byte{1, 2, 3}) // a buffer
+```
+
+<DeepDive title="net.Conn é tanto um io.Reader quanto um io.Writer">`net.Conn` embute `io.Reader` e `io.Writer`, então toda conexão TCP, conexão UDP e conexão TLS pode ser passada para qualquer função que aceite qualquer uma das duas interfaces. É por isso que `io.Copy(os.Stdout, conn)` funciona — `conn` é um `Reader` e `os.Stdout` é um `Writer`.</DeepDive>
+
+---
+
+## A interface io.Writer
+
+```go
+type Writer interface {
+    Write(p []byte) (n int, err error)
+}
+```
+
+A imagem espelhada. `Write` recebe um slice de bytes do chamador e escreve `len(p)` bytes no destino subjacente. Retorna quantos bytes foram escritos — o chamador deve verificar se `n == len(p)`, porque uma escrita curta com erro não-nulo significa que nem tudo foi escrito.
+
+### Implementações comuns de io.Writer
+
+| Tipo | Para onde escreve |
+|------|-------------------|
+| `*os.File` | Um arquivo no disco |
+| `net.Conn` | Uma conexão de rede |
+| `*bytes.Buffer` | Um slice de bytes em memória |
+| `http.ResponseWriter` | Uma resposta HTTP |
+| `*bufio.Writer` | Um wrapper com buffer em torno de qualquer Writer |
+| `*gzip.Writer` | Saída gzip comprimida |
+| `os.Stdout` / `os.Stderr` | Saída do terminal |
+
+---
+
+## io.ReadAll, io.Copy e amigos
+
+O pacote `io` fornece funções utilitárias construídas sobre `Reader` e `Writer`:
+
+```go
+// Read everything from a Reader into memory
+data, err := io.ReadAll(r)
+
+// Copy everything from a Reader to a Writer, in 32KB chunks,
+// without ever holding the full content in memory.
+written, err := io.Copy(w, r)
+
+// Copy exactly N bytes
+written, err := io.CopyN(w, r, 1024)
+
+// Read at least min bytes into buf, or fill it entirely
+n, err := io.ReadAtLeast(r, buf, min)
+
+// Read exactly len(buf) bytes
+n, err := io.ReadFull(r, buf)
+```
+
+`io.Copy` é o cavalo de batalha. Quando um proxy HTTP em Go repassa uma resposta, um servidor de arquivos envia um arquivo a um cliente ou um relay TCP canaliza dados entre duas conexões, a implementação é `io.Copy`:
+
+```go
+func handleConn(client net.Conn, upstream string) {
+    defer client.Close()
+    server, err := net.Dial("tcp", upstream)
+    if err != nil {
+        return
+    }
+    defer server.Close()
+
+    // Pipe data in both directions concurrently
+    go io.Copy(server, client)
+    io.Copy(client, server)
+}
+```
+
+`io.Copy` usa um buffer interno de 32KB e nunca cresce além disso — ele transmite os dados em pedaços em vez de carregar tudo na memória primeiro. É a diferença entre um servidor de arquivos que aguenta qualquer tamanho de arquivo e um que quebra em um download de 2GB.
+
+<Warning title="io.ReadAll com entrada ilimitada">`io.ReadAll(r)` lê até `io.EOF`, crescendo seu buffer conforme necessário. Se `r` é um `net.Conn` ligado a um cliente que nunca fecha a conexão, `io.ReadAll` cresce para sempre — ou até o processo ficar sem memória. Use `io.LimitReader` (abaixo) ao ler de uma fonte não confiável, ou faça streaming com `io.Copy`.</Warning>
+
+---
+
+## Compondo readers
+
+O pacote `io` de Go fornece readers compostos — wrappers que recebem um `Reader` existente e adicionam comportamento sem que o tipo embrulhado precise saber:
+
+```go
+// LimitReader stops after N bytes — protects against unbounded input.
+r := io.LimitReader(conn, 1<<20) // 1 MB max
+
+// TeeReader duplicates reads: everything read from r is also written to w.
+// Useful for logging or inspecting data as it passes through.
+r := io.TeeReader(conn, os.Stdout)
+
+// MultiReader concatenates multiple readers into one stream.
+r := io.MultiReader(
+    strings.NewReader("prefix\n"),
+    file,
+    strings.NewReader("\nsuffix"),
+)
+```
+
+Eles se compõem porque todos implementam `io.Reader`. Um `TeeReader` embrulhando um `LimitReader` embrulhando um `net.Conn` continua sendo um `io.Reader` — quem chama `Read` nunca fica sabendo que a cadeia existe.
+
+```go
+// Log everything a client sends, but cap it at 1 MB.
+r := io.LimitReader(io.TeeReader(conn, os.Stdout), 1<<20)
+io.Copy(io.Discard, r) // reads, logs, and discards — all through one pipe
+```
+
+---
+
+## io.Pipe
+
+Um `io.Pipe` cria um pipe síncrono em memória: um lado é um `*io.PipeReader` e o outro é um `*io.PipeWriter`. Escritas em uma ponta bloqueiam até a outra ponta ler — é um par `io.Reader`/`io.Writer` conectado, sem precisar de goroutine:
+
+```go
+r, w := io.Pipe()
+
+go func() {
+    defer w.Close()
+    fmt.Fprintf(w, "Hello from the pipe!\n")
+}()
+
+data, _ := io.ReadAll(r)
+fmt.Print(string(data))
+```
+
+`io.Pipe` é útil para conectar uma função que espera um `Writer` a uma que espera um `Reader` sem ter que passar os dados por um arquivo temporário ou buffer.
+
+<Warning title="io.Pipe é síncrono — escrever sem um reader causa deadlock">Todo `w.Write` bloqueia até o `r.Read` correspondente consumi-lo. Sempre use `io.Pipe` junto com uma goroutine — um lado escreve e o outro lê, em goroutines separadas.</Warning>
+
+---
+
+## Por que isso importa para redes
+
+Todo `net.Conn` é um `io.Reader` e um `io.Writer`. Isso significa que:
+
+- `io.Copy(os.Stdout, conn)` imprime tudo que a conexão envia.
+- `io.Copy(conn, os.Stdin)` envia tudo que você digita.
+- `bufio.NewScanner(conn)` lê linhas de uma conexão de rede — `Scanner` embrulha qualquer `io.Reader`.
+- `json.NewDecoder(conn).Decode(&v)` analisa JSON de um stream de rede — `Decoder` embrulha qualquer `io.Reader`.
+- `io.LimitReader(conn, 1<<20)` limita o corpo de uma requisição a 1 MB — crítico para qualquer handler HTTP que lê `r.Body`.
+- `conn.SetReadDeadline(time.Now().Add(5 * time.Second))` faz a próxima `Read` dar timeout — a interface continua a mesma, mas o `net.Conn` concreto por baixo aplica um deadline.
+
+<Axiom>As primitivas de rede de Go não precisam de tipos especiais para cada fonte e destino de dados. Precisam de duas interfaces, e tudo — arquivos, conexões, buffers, encoders, descompressores — concorda em implementá-las.</Axiom>
+
+---
+
+## Experimente você mesmo: um servidor de eco de linhas com bufio.Scanner
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"log"
+	"net"
+)
+
+func main() {
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ln.Close()
+	fmt.Println("Listening on :8080...")
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Println("accept error:", err)
+			continue
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			scanner := bufio.NewScanner(c) // c is an io.Reader
+			for scanner.Scan() {
+				line := scanner.Text()
+				// c is an io.Writer
+				fmt.Fprintf(c, "echo: %s\n", line)
+			}
+		}(conn)
+	}
+}
+```
+
+`bufio.NewScanner` embrulha o `net.Conn` e o varre linha a linha. `fmt.Fprintf` escreve de volta na mesma conexão. O `Scanner` cuida do buffer, da quebra em linhas e das leituras parciais — sem gerenciar byte slices na mão.
+
+---
+
+## Perguntas frequentes
+
+**Por que `Read` retornaria `n > 0` e um erro não-nulo na mesma chamada — isso não é contraditório?**
+Não é uma contradição, é o contrato: `Read` está dizendo "aqui estão os últimos `n` bytes que eu tenho e, além disso, era o fim." Um bug comum é verificar `err != nil` primeiro e retornar imediatamente sem olhar `n`, o que silenciosamente descarta o último pedaço de dados. Sempre processe `p[:n]` antes de verificar se `err` manda parar.
+
+**Se `io.EOF` não é um erro, por que ele satisfaz a interface `error`?**
+Porque o tratamento de erros de Go não tem um tipo separado para "sinal" — `io.EOF` é um valor sentinela que por acaso implementa `error` para poder viajar pelo mesmo slot de retorno que qualquer outra falha usa. A distinção não está no tipo, está no que você faz com ele: código que trata `io.EOF` como "pare o loop, está tudo bem" e dá `log.Fatal` em qualquer outro erro é o padrão correto e usual.
+
+**Quando devo usar `io.LimitReader` em vez de simplesmente chamar `io.ReadAll` e verificar o tamanho depois?**
+Assim que a fonte dos dados não for totalmente confiável — o que, em código de rede, é quase sempre. `io.ReadAll` não tem como parar cedo; ele continua crescendo o buffer até `io.EOF` ou até o processo ficar sem memória, então verificar o tamanho *depois* da chamada é verificar depois que o estrago já aconteceu. `io.LimitReader` limita a leitura em si, antes que um único byte acima do limite sequer seja alocado.
+
+**Por que `io.Pipe` precisa de uma goroutine de cada lado em vez de simplesmente funcionar como um buffer?**
+Porque ele é síncrono por design — uma escrita bloqueia até uma leitura consumi-la, sem armazenamento interno no meio. Isso é diferente de `bytes.Buffer`, que guarda alegremente tudo que você escreve nele sem precisar de reader. O `io.Pipe` existe justamente para casos em que você quer backpressure (o writer não consegue se adiantar ao reader), e backpressure exige duas goroutines independentes de fato rodando ao mesmo tempo, não apenas duas variáveis.
+
+---
+
+### Para onde isso vai daqui
+
+O próximo capítulo cobre slices, arrays e maps — as estruturas de dados que você vai usar para guardar os bytes, as conexões e as tabelas de roteamento que `io.Reader` e `io.Writer` fazem fluir. Todo programa em rede deste livro, do servidor de eco mais simples à maior API de produção, é construído sobre essas duas interfaces.

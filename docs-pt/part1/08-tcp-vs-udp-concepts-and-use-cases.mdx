@@ -1,0 +1,106 @@
+---
+id: "[1.8.0]"
+title: "TCP vs UDP: conceitos e casos de uso"
+---
+
+# TCP vs UDP: conceitos e casos de uso
+
+Em algum momento por volta de 1980, um pequeno grupo de engenheiros teve de tomar uma decisão dentro da qual cada videochamada, download e partida multiplayer que você já usou continua vivendo até hoje. O IP, a camada de endereçamento por baixo de tudo, tinha acabado de receber uma tarefa muito honesta, mas muito limitada: levar este pacote do host A na direção do host B, com o melhor esforço possível, sem promessas. Ele não garante que o pacote chegue. Não garante que chegue uma única vez. Não garante que chegue na ordem em que foi enviado. O IP é, num sentido bem real, um sistema postal que às vezes perde uma carta, às vezes entrega duas cópias dela e de vez em quando te entrega a página três antes da página um — e dá de ombros. Alguém precisava decidir o que construir em cima desse dar de ombros e, em vez de uma resposta, a internet acabou com duas: TCP e UDP. Nenhum dos dois se desculpa pelo que não é. Ambos foram construídos, deliberadamente, para serem exatamente o que são — o que acaba sendo justamente o motivo pelo qual entender os dois merece um capítulo inteiro.
+
+## Duas respostas honestas para a mesma pergunta difícil
+
+TCP e UDP vivem ambos na camada de transporte, diretamente acima do IP, e existem para responder a uma pergunta específica que o IP se recusa a responder: dado que pacotes podem sumir, duplicar ou chegar fora de ordem, que garantias — se alguma — uma aplicação de fato recebe? A resposta do TCP é quase teimosa na sua minúcia: "todas elas, e eu mesmo cuido da contabilidade". A resposta do UDP é do tipo oposto de honestidade: "nenhuma — se você precisa de garantias, construa-as você mesmo". Nenhuma das duas respostas está errada. Elas foram projetadas para trabalhos diferentes, e uma quantidade surpreendente de habilidade real em redes consiste simplesmente em reconhecer, antes de escrever uma linha de código, qual das duas um problema específico de fato exige.
+
+## TCP: o entregador confiável
+
+Pense no TCP como um serviço de correio certificado cruzado com uma secretária obsessivamente organizada. Cada encomenda é rastreada, numerada, entregue em ordem e assinada na entrega; se algo se perde no caminho, é reenviado automaticamente, sem que você precise pedir. Essa confiabilidade não é uma funcionalidade única — é uma pequena pilha de mecanismos trabalhando juntos: um **handshake** que confirma que os dois lados estão realmente ouvindo antes de qualquer dado real se mover, números de sequência e confirmações (ACKs) que permitem detectar e retransmitir um pacote perdido, **controle de fluxo** para que um emissor rápido nunca transborde o buffer de um receptor lento, e **controle de congestionamento** para que o emissor recue no momento em que o caminho da rede em si — não só o receptor — começa a ficar sobrecarregado.
+
+Esse handshake é a famosa troca em três passos: SYN, SYN-ACK, ACK.
+
+```
+[Sender] ---(SYN)-------> [Receiver]
+[Sender] <--(SYN-ACK)---- [Receiver]
+[Sender] ---(ACK)-------> [Receiver]
+[Sender] ---(Data 1)----> [Receiver]
+[Sender] ---(Data 2)----> [Receiver]
+[Receiver] <--(ACK 1)---- [Sender]
+[Receiver] <--(ACK 2)---- [Sender]
+```
+
+<DeepDive title="Por que três mensagens, e não duas?">O handshake precisa de três passos porque cada lado tem de aprender o número de sequência inicial do outro e confirmar que ele chegou. Duas mensagens já provam que os dados podem fluir nos dois sentidos — o SYN do cliente chega ao servidor, e o SYN-ACK do servidor chega ao cliente —, mas só a terceira mensagem diz ao servidor que o número de sequência dele chegou ao cliente. Há um motivo mais sutil também: o TCP não tem uma forma embutida de distinguir uma tentativa de conexão novinha em folha de uma duplicata perdida de uma conexão antiga já fechada que ficou atrasada em algum lugar da rede. A troca em três vias, combinada com números de sequência iniciais aleatorizados, torna extremamente improvável que um pacote obsoleto de uma conexão anterior seja confundido com parte de uma nova. Encerrar uma conexão também é um pequeno ritual próprio, normalmente uma troca FIN/ACK em quatro passos, ou um RST abrupto quando um dos lados precisa sair imediatamente.</DeepDive>
+
+O controle de fluxo e o controle de congestionamento do TCP são quase inteiramente invisíveis do lado de fora, o que é exatamente o ponto — uma aplicação apenas envia e recebe bytes, enquanto o sistema operacional cuida em silêncio do ritmo, da retransmissão e da reordenação por baixo. Essa invisibilidade teve um custo que a internet aprendeu da forma difícil. Em outubro de 1986, a então jovem NSFNET sofreu o que hoje é lembrado como **colapso de congestionamento**: emissores continuavam retransmitindo às cegas para uma rede já saturada, e a vazão efetiva entre alguns sites caiu por um fator de aproximadamente mil em questão de dias, porque cada retransmissão só jogava mais lenha numa fogueira que deveria estar apagando. Um engenheiro chamado Van Jacobson diagnosticou o problema e, em 1988, publicou o algoritmo de aumento aditivo e decréscimo multiplicativo que ainda hoje, em espírito, é o ancestral de todo esquema de controle de congestionamento que o TCP usa — um emissor que acelera suavemente enquanto as coisas estão calmas e pisa fundo no freio no instante em que sente problema.
+
+<DeepDive title="Controle de congestionamento é uma família, não um algoritmo só">O emissor mantém uma **janela de congestionamento** (`cwnd`) que limita quantos dados não confirmados podem estar em trânsito. O slow start dobra `cwnd` a cada round trip até um limiar; a evitação de congestionamento o aumenta em cerca de um segmento por round trip; uma perda dispara retransmissão rápida e recuperação rápida, seguidas de um decréscimo multiplicativo. As pilhas modernas acrescentam CUBIC (o padrão do Linux por anos), BBR (baseado em modelo, comum na borda do Google) e ECN (Explicit Congestion Notification, que sinaliza congestionamento antes de um descarte). As constantes mudam; a forma — sondar a capacidade, recuar em caso de perda — não muda.</DeepDive>
+
+<Warning title="O TCP não preserva os limites das suas mensagens">Uma surpresa muito comum para quem está começando com sockets: o TCP é um **fluxo de bytes**, não uma sequência de mensagens. Dois envios separados podem chegar como um único bloco combinado, ou um envio pode chegar dividido em várias leituras — a rede e o sistema operacional são livres para juntar ou dividir os dados como quiserem. Se uma aplicação precisa de mensagens distintas, ela mesma tem de construir esse enquadramento, tipicamente com um prefixo de tamanho ou um delimitador. Isso é diferente do UDP, onde cada envio se torna exatamente um datagrama na rede, chegando inteiro em uma única leitura, ou não chegando de jeito nenhum.</Warning>
+
+O TCP aparece onde a correção importa mais que a velocidade: navegação na web, e-mail, transferência de arquivos, conexões com bancos de dados, sessões SSH — em qualquer lugar onde um byte faltando ou fora de ordem seria um problema de verdade em vez de um pequeno incômodo.
+
+## UDP: o velocista
+
+Se o TCP é correio certificado, o UDP é um cartão-postal: rápido, barato, sem número de rastreio, sem garantia de que chega, e sem desculpa se não chegar. Não há handshake, nenhum estado negociado, apenas "envie este datagrama e siga em frente". Cada escrita se torna exatamente um datagrama: o receptor o lê por inteiro ou não lê nada, e nada é mesclado. Se o datagrama for maior que a MTU do caminho, o IP pode fragmentá-lo em vários pacotes, mas o UDP o remonta antes que a aplicação o veja. Não há mecanismo embutido para perceber perda, muito menos para corrigi-la. O UDP também suporta broadcast e multicast, enviando um datagrama para muitos destinatários de uma vez, algo que o TCP orientado a conexão simplesmente não consegue fazer.
+
+```
+[Sender] ---(Data 1)---> [Receiver]
+[Sender] ---(Data 2)---> [Receiver]
+(No handshake, no ACKs, no guarantees!)
+```
+
+O UDP foi formalizado na RFC 768, escrita por Jon Postel em 1980 — uma das RFCs mais curtas e diretas já publicadas, mal passando de algumas páginas, porque quase não sobrava nada para especificar depois de você remover a confiabilidade: uma porta de origem, uma porta de destino, um comprimento, um checksum e então os seus dados. Essa brevidade não é uma limitação; é a filosofia de projeto inteira declarada em três páginas. O UDP não é "TCP mas quebrado" — é o TCP com todos os mecanismos de confiabilidade deliberadamente removidos, para que a aplicação acima dele decida exatamente do que precisa de fato e construa só isso.
+
+Considere uma videochamada ao vivo. Um quadro que chega atrasado, descrevendo um momento que já se foi há três segundos, é pior que inútil — exibi-lo faria a chamada parecer mais quebrada, não menos. Pior ainda: se esse quadro perdido estivesse trafegando sobre TCP, todo quadro *mais novo* atrás dele no fluxo ficaria parado numa fila, esperando o antigo ser retransmitido e confirmado antes que qualquer um deles pudesse ser entregue. Esse travamento tem nome, **head-of-line blocking**, e é um dos maiores motivos pelos quais sistemas sensíveis a latência recorrem ao UDP em vez do TCP: é melhor descartar um quadro obsoleto e seguir em frente do que congelar o fluxo inteiro esperando por ele.
+
+<Axiom>O TCP compra confiabilidade com latência e deixa o kernel administrar essa troca por você; o UDP compra velocidade devolvendo essa mesma decisão à sua aplicação.</Axiom>
+
+## Confronto direto
+
+| Dimensão | TCP | UDP |
+|---|---|---|
+| Modelo de conexão | Orientado a conexão (handshake, encerramento) | Sem conexão |
+| Confiabilidade | Entrega garantida, retransmite dados perdidos | Melhor esforço, sem retransmissão |
+| Ordenação | Entrega garantida em ordem | Sem garantia de ordem |
+| Limites de mensagem | Nenhum — fluxo de bytes | Preservados — um envio = um datagrama |
+| Controle de fluxo | Sim (janela guiada pelo receptor) | Nenhum |
+| Controle de congestionamento | Sim (o emissor se adapta à carga da rede) | Nenhum (a aplicação precisa implementar, se necessário) |
+| Overhead de header | 20+ bytes | 8 bytes |
+| Multicast/broadcast | Não suportado | Suportado |
+| Perfil típico de latência | Maior, especialmente sob perda de pacotes | Menor, consistente |
+| Casos de uso típicos | Web, e-mail, transferência de arquivos, bancos de dados, SSH | Streaming, jogos, VoIP, DNS, NTP |
+
+## Onde cada um realmente aparece
+
+Imagine cinco momentos comuns e repare em como cada um valoriza velocidade e certeza de forma diferente. Banco online roda sobre TCP sem discussão — cada byte de um login ou de uma transferência precisa chegar intacto, em ordem, exatamente uma vez, e pagar por essa certeza com um pouco de overhead obviamente vale a pena. Ferramentas de videoconferência como Zoom ou Google Meet normalmente carregam áudio e vídeo sobre UDP (via RTP), porque um quadro de meio segundo atrás não vale nada no momento em que existe um mais novo; sintomaticamente, quando um firewall corporativo rígido bloqueia o UDP por completo, esses mesmos aplicativos caem de volta para retransmitir mídia sobre TCP através de um servidor TURN, e a qualidade da chamada degrada visivelmente sob qualquer perda de pacotes — uma demonstração muito concreta de head-of-line blocking acontecendo com um ser humano real numa chamada real.
+
+Uma consulta DNS normalmente é um pequeno datagrama UDP, rápido e descartável, mas se uma resposta for grande demais para caber em um datagrama, o servidor a marca como truncada e o resolver silenciosamente repete a mesma consulta sobre TCP, porque agora a completude importa mais que a velocidade. Jogos competitivos online enviam atualizações de posição dos jogadores dezenas de vezes por segundo via UDP, justamente porque uma atualização perdida já está obsoleta quando a próxima, alguns milissegundos depois, chega para substituí-la. E um gerenciador de pacotes como `apt` ou `npm install` precisa de TCP sem exceção, porque um único byte trocado num arquivo baixado pode fazer o pacote inteiro falhar ao abrir.
+
+<DeepDive title="Por que o HTTP/3 migrou do TCP para o UDP">Por décadas, "a web roda sobre TCP" foi quase um evangelho — HTTP/1.1 e HTTP/2 usam ambos. O HTTP/3 quebrou esse padrão ao se apoiar no QUIC, que roda sobre UDP, e o motivo é head-of-line blocking de novo, em outra camada. O HTTP/2 multiplexa muitas requisições sobre uma única conexão TCP, então um único segmento TCP perdido trava todos os fluxos multiplexados, até requisições que nada tinham a ver com os dados perdidos. O QUIC reimplementa confiabilidade, ordenação e controle de congestionamento por conta própria, mas por fluxo, em cima do UDP, de modo que um pacote perdido só bloqueia o fluxo ao qual pertencia. Este é um bom exemplo de um padrão mais amplo: o UDP costuma ser escolhido não porque a aplicação queira zero confiabilidade, mas porque ela quer construir a própria versão mais inteligente de confiabilidade em vez de aceitar as garantias únicas do TCP.</DeepDive>
+
+## Perguntas frequentes
+
+**Por que o handshake do TCP precisa de três passos em vez de apenas dois?**
+Porque cada lado precisa aprender o número de sequência inicial do outro e confirmar que ele chegou. Duas mensagens já provam que os dados podem fluir nos dois sentidos — o SYN do cliente chega ao servidor, e o SYN-ACK do servidor chega ao cliente —, mas só a terceira mensagem diz ao servidor que o número de sequência dele chegou ao cliente. Há um motivo mais sutil também: a troca em três vias, combinada com números de sequência iniciais aleatorizados, torna extremamente improvável que um pacote obsoleto de uma conexão já fechada há muito tempo seja confundido com parte de uma conexão novinha em folha.
+
+**Se eu enviar duas mensagens por TCP, elas sempre chegarão como duas leituras separadas?**
+Não, e isso de fato surpreende quem está começando com sockets. O TCP é um fluxo de bytes, não uma sequência de mensagens, então dois envios separados podem chegar como um único bloco combinado, ou um envio pode chegar dividido em várias leituras — a rede e o sistema operacional são livres para juntar ou dividir os dados como quiserem. Se uma aplicação realmente precisa de mensagens distintas, ela mesma tem de construir esse enquadramento, tipicamente com um prefixo de tamanho ou um delimitador, o que é exatamente o oposto do UDP, onde cada envio se torna exatamente um datagrama, chegando inteiro numa única leitura ou não chegando.
+
+**O UDP não é só o TCP com a confiabilidade acidentalmente deixada de fora?**
+Não, e essa forma de ver as coisas inverte o projeto. O UDP é o TCP com todos os mecanismos de confiabilidade deliberadamente removidos, para que a aplicação acima dele decida exatamente do que precisa e construa só isso — a RFC 768 tem mal algumas páginas justamente porque quase não sobrou nada para especificar depois que a confiabilidade foi removida, e essa brevidade é a filosofia de projeto inteira, não um descuido.
+
+**Por que uma videochamada preferiria perder dados a esperar pela retransmissão deles?**
+Porque um quadro descrevendo um momento que já se foi há três segundos é pior que inútil quando um quadro mais novo já existe para substituí-lo, e se esse quadro perdido estivesse trafegando sobre TCP, cada quadro mais novo atrás dele ficaria parado numa fila esperando o antigo ser retransmitido e confirmado — um travamento chamado head-of-line blocking. É melhor descartar um quadro obsoleto e seguir em frente do que congelar um fluxo ao vivo inteiro esperando por dados que ninguém mais precisa.
+
+**Se "a web roda sobre TCP" foi verdade por décadas, por que o HTTP/3 roda sobre UDP?**
+Porque o hábito do HTTP/2 de multiplexar muitas requisições sobre uma única conexão TCP significava que um único segmento TCP perdido travava todos os fluxos multiplexados de uma vez, até requisições que nada tinham a ver com os dados perdidos — head-of-line blocking de novo, só que em outra camada. O QUIC, no qual o HTTP/3 se apoia, reimplementa confiabilidade e ordenação por conta própria, mas por fluxo individual, em cima do UDP, de modo que um pacote perdido só bloqueia o fluxo ao qual de fato pertencia.
+
+## Levando isso adiante
+
+Nenhum dos dois protocolos é "o bom". O TCP é a ferramenta certa no instante em que um byte errado ou faltando de fato custaria algo — dinheiro, um arquivo corrompido, um comando quebrado. O UDP é a ferramenta certa no instante em que a obsolescência custa mais que a perda — um quadro de vídeo, uma atualização de posição de jogo, uma consulta DNS que você preferiria simplesmente repetir a esperar. Assim que você começar a notar em qual categoria um software se encaixa, vai se pegar prevendo, corretamente, qual protocolo roda por baixo de coisas que você usa há anos sem pensar: por que uma chamada instável soa picotada em vez de simplesmente pausar, por que um download travado retoma exatamente de onde parou, por que seu personagem num jogo online às vezes parece teletransportar alguns metros em vez de deslizar suavemente.
+
+Esse instinto — o que você está construindo agora, em prosa, sem nenhum código à vista — é exatamente o que você vai usar na prática quando a parte de Go Fundamentals deste livro te entregar `net.Dial` e `net.ListenPacket` e deixar você sentir a diferença entre um fluxo e um datagrama com as próprias mãos.
+
+## Curiosidades e memes
+
+- O handshake de três vias do TCP às vezes é comparado a um aperto de mão secreto antes de uma reunião de clube — ninguém entra até os dois lados terem provado que conhecem o ritual.
+- O UDP é chamado de brincadeira de "Unreliable Data Protocol" (protocolo de dados não confiável), mas é justamente por isso que ele é a escolha certa sempre que a velocidade importa mais do que qualquer pacote perdido.
+- Se o TCP fosse uma pessoa, seria um bibliotecário cuidadoso, conferindo cada livro devolvido à mão; o UDP seria um entregador já disparando para a próxima entrega antes de você terminar de assinar a anterior.

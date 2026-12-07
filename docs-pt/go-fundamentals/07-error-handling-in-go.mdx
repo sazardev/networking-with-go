@@ -1,0 +1,265 @@
+---
+id: "[2.7.0]"
+title: "Tratamento de erros em Go"
+---
+
+# Tratamento de erros em Go
+
+Se você já escreveu código em quase qualquer outra linguagem mainstream, você já conviveu com `try`/`catch`, e provavelmente já se deu mal com isso pelo menos uma vez — uma exceção lançada três camadas abaixo em uma biblioteca que você não escreveu, capturada (ou não) em um handler que você não consegue encontrar facilmente só lendo a função na sua frente. Os criadores de Go olharam para esse padrão e fizeram uma escolha genuinamente incomum: deixaram as exceções de fora por completo. Não por descuido — mas como uma rejeição ponderada, e este capítulo é sobre entender o porquê, e como o estilo resultante funciona de verdade na prática.
+
+> Go trata a falha como um engenheiro cuidadoso trata uma luz de alerta no painel: ele não para o carro por você e também não esconde a luz — ele coloca a luz bem na sua frente, no exato momento em que ela acende, e confia que você vai olhar.
+
+Go não tem `try`/`catch` nem exceções. Toda operação que pode falhar retorna um valor comum — um `error` — junto com seu resultado, e é trabalho de quem chama verificar isso. Este capítulo explica por que Go fez essa escolha, como construir e inspecionar erros de forma idiomática, e os casos estreitos em que Go usa algo parecido com exceção: `panic` e `recover`.
+
+## A interface error
+
+`error` é uma interface embutida na linguagem com exatamente um método:
+
+```go
+type error interface {
+	Error() string
+}
+```
+
+Qualquer tipo com um método `Error() string` a satisfaz — o que significa que um erro é só um valor como qualquer outro, comparável, armazenável e passável de um lado para o outro como um `int` ou uma `string`. A forma mais simples de criar um é `errors.New`:
+
+```go
+import "errors"
+
+func withdraw(balance, amount float64) (float64, error) {
+	if amount > balance {
+		return balance, errors.New("insufficient funds")
+	}
+	return balance - amount, nil
+}
+```
+
+O padrão idiomático de quem chama verifica o erro imediatamente, antes de tocar no resultado:
+
+```go
+newBalance, err := withdraw(100, 150)
+if err != nil {
+	fmt.Println("withdrawal failed:", err)
+	return
+}
+fmt.Println("new balance:", newBalance)
+```
+
+<Axiom>Um erro que você não verifica é um bug que você ainda não encontrou. O design de Go torna esse bug visível no próprio código-fonte: um `err` ignorado é uma linha que salta aos olhos de qualquer revisor procurando um bloco `if err != nil` ausente.</Axiom>
+
+<Warning title="Esquecer de verificar um erro é fácil de escrever e fácil de passar batido na revisão">`result, _ := doSomething()` compila perfeitamente e descarta em silêncio o que quer que tenha dado errado. Nada na linguagem te obriga a verificar `err` — a disciplina é cultural, não imposta pelo compilador. Ferramentas como `go vet` e linters como `errcheck` existem justamente para sinalizar erros ignorados que passaram pela revisão.</Warning>
+
+## Por que Go rejeitou exceções
+
+Linguagens com exceções deixam um erro lançado lá no fundo de uma pilha de chamadas se propagar para cima de forma invisível até algum bloco `catch`, possivelmente muitos frames depois, decidir tratá-lo — ou não, e aí o programa quebra em um ponto que pode estar muito longe de onde algo realmente deu errado. Os criadores de Go consideraram isso, acima de tudo, um problema de legibilidade: você não consegue saber, só lendo uma função, qual das suas chamadas pode falhar ou onde essa falha vai de fato ser tratada. Você precisa sair caçando. Retornar erros como valores comuns torna cada ponto de falha possível visível na própria assinatura e no corpo da função — o custo é mais linhas de `if err != nil`, em troca de um fluxo de controle que nunca tem uma porta lateral invisível.
+
+<DeepDive title="Não é um argumento de pureza — isso muda a forma real do código">Como erros são só valores, eles podem ser envolvidos, comparados, registrados em log e passados para outras funções como qualquer outra coisa — você verá exatamente isso nas seções sobre envolver erros e sobre `errors.Is`/`errors.As` abaixo. Exceções, por outro lado, desenrolam a pilha automaticamente, o que é poderoso, mas torna muito mais difícil raciocinar localmente sobre o que uma dada função faz quando algo dá errado, já que a resposta pode morar em um arquivo completamente diferente.</DeepDive>
+
+## Formatando erros com fmt.Errorf e %w
+
+`fmt.Errorf` monta uma mensagem de erro formatada, e seu verbo `%w` especificamente envolve outro erro dentro do novo, preservando um vínculo de volta à causa original:
+
+```go
+func loadConfig(path string) error {
+	_, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("loading config from %s: %w", path, err)
+	}
+	return nil
+}
+```
+
+A mensagem do erro resultante soa natural como uma cadeia ("loading config from app.conf: open app.conf: no such file or directory") e — o mais importante — o `*fs.PathError` original por baixo ainda é alcançável programaticamente através do wrapping, não apenas visível no texto.
+
+<Warning title="%v e %s descartam a cadeia de wrapping; só %w a preserva">`fmt.Errorf("failed: %v", err)` produz uma mensagem parecida, mas o erro resultante não tem nenhuma relação com `err` do ponto de vista de `errors.Is` e `errors.As` — a cadeia está quebrada. Use `%w` especificamente sempre que o erro subjacente deve continuar inspecionável por quem chama mais acima na pilha.</Warning>
+
+## Inspecionando erros envolvidos: errors.Is e errors.As
+
+`errors.Is` percorre a cadeia de wrapping procurando um valor de erro sentinela específico:
+
+```go
+var ErrNotFound = errors.New("not found")
+
+func find(id int) error {
+	if id != 1 {
+		return fmt.Errorf("looking up id %d: %w", id, ErrNotFound)
+	}
+	return nil
+}
+```
+
+```go
+err := find(42)
+if errors.Is(err, ErrNotFound) {
+	fmt.Println("no such record")
+}
+```
+
+`errors.As`, por sua vez, percorre a cadeia procurando um erro de um *tipo* específico e preenche uma variável desse tipo se encontrar — útil quando você precisa de campos de um erro customizado, não só de detectar sua presença:
+
+```go
+type ValidationError struct {
+	Field string
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("invalid field: %s", e.Field)
+}
+```
+
+```go
+err := fmt.Errorf("processing request: %w",
+	&ValidationError{Field: "email"})
+
+var verr *ValidationError
+if errors.As(err, &verr) {
+	fmt.Println("bad field:", verr.Field)
+}
+```
+
+| Ferramenta | Pergunta que responde | Compara por |
+|---|---|---|
+| `errors.Is(err, target)` | "Este erro exato (ou um que ele envolve) é `target`?" | Igualdade de valor (ou um método `Is`) |
+| `errors.As(err, &target)` | "Esta cadeia contém um erro deste tipo? Se sim, me dê ele." | Correspondência de tipo, depois atribui |
+| `err == target` | Mesma pergunta que `errors.Is`, mas **não** desembrulha | Apenas identidade, sem desembrulhar |
+
+<Warning title="== em erros ignora o wrapping por completo">`err == ErrNotFound` só dá certo se `err` *for* `ErrNotFound` diretamente — se ele foi envolvido nem que seja uma vez com `fmt.Errorf("...: %w", ErrNotFound)`, a comparação falha em silêncio mesmo que `errors.Is(err, ErrNotFound)` reportasse corretamente `true`. Prefira `errors.Is` a `==` para qualquer erro que possa ter passado por wrapping.</Warning>
+
+## Tipos de erro customizados
+
+Além de `errors.New`, definir um tipo que implementa `Error() string` permite que um erro carregue dados estruturados em vez de só uma string de mensagem, como `ValidationError` fez acima. Essa é a forma idiomática de deixar quem chama tomar decisões com base em *que tipo* de falha ocorreu, e não só no texto dela:
+
+```go
+type HTTPError struct {
+	Code int
+	Msg  string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.Code, e.Msg)
+}
+```
+
+```go
+func fetch(status int) error {
+	if status >= 400 {
+		return &HTTPError{Code: status, Msg: "request failed"}
+	}
+	return nil
+}
+```
+
+```go
+err := fetch(404)
+var httpErr *HTTPError
+if errors.As(err, &httpErr) && httpErr.Code == 404 {
+	fmt.Println("resource missing")
+}
+```
+
+Esse formato exato — uma struct carregando um código de status, envolvida e inspecionada com `errors.As` — é algo que você vai encontrar de novo quase sem mudanças quando a Parte 2 começar a construir clientes e servidores HTTP de verdade.
+
+## Combinando múltiplos erros com errors.Join
+
+Às vezes uma única operação pode falhar de mais de uma forma independente ao mesmo tempo — validando vários campos, ou fechando vários recursos durante a limpeza, quando você quer reportar toda falha em vez de só a primeira encontrada. `errors.Join` (adicionado no Go 1.20) combina vários erros em um, e esse erro combinado ainda funciona corretamente com `errors.Is` e `errors.As` para qualquer um dos erros que ele contém:
+
+```go
+func closeAll(closers ...io.Closer) error {
+	var errs []error
+	for _, c := range closers {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+```
+
+`errors.Join(errs...)` retorna `nil` se `errs` estiver vazio e, caso contrário, retorna um único erro cuja mensagem lista cada erro envolvido em sua própria linha — verificar `errors.Is(combined, ErrSomeSpecific)` ainda encontra correspondência se qualquer um dos erros unidos a satisfizer.
+
+<DeepDive title="errors.Join versus envolver com %w">`fmt.Errorf("...: %w", err)` vincula exatamente um erro subjacente a uma mensagem nova e mais específica. `errors.Join` é para a situação diferente em que há múltiplos erros *independentes* da mesma operação e nenhum deles é mais "a causa" que outro — fechar três arquivos dos quais dois falharam é um bom exemplo, já que nenhuma das falhas causou a outra.</DeepDive>
+
+## panic e recover: quando (raramente) usá-los
+
+`panic` interrompe imediatamente a execução normal e começa a desenrolar a pilha de chamadas, executando quaisquer funções adiadas pelo caminho; `recover`, chamado dentro de uma função adiada, interrompe esse desenrolar e deixa o programa continuar. Isso parece tratamento de exceções, e é tentador recorrer a ele assim — mas Go idiomático usa isso de forma muito mais estreita do que essa primeira impressão sugere:
+
+```go
+func safeDivide(a, b int) (result int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("recovered: %v", r)
+		}
+	}()
+	result = a / b // panics on b == 0: integer divide by zero
+	return result, nil
+}
+```
+
+`panic` é idiomático só para erros de programação que nunca deveriam acontecer em código correto — um índice genuinamente fora do intervalo, uma pré-condição violada pelo próprio código que chama — e não para falhas esperadas e recuperáveis como um arquivo ausente ou uma conexão de rede fechada, que sempre deveriam ser um `error` retornado. `recover` aparece quase exclusivamente na fronteira de uma goroutine ou de um handler HTTP, como uma rede de segurança que converte um panic inesperado em um erro registrado em log em vez de derrubar o processo inteiro.
+
+<Axiom>Se você diria a um colega "isso nunca deveria acontecer de verdade em código correto", panic é uma escolha razoável. Se você diria a ele "isso acontece às vezes e aqui está como lidar", retorne um error.</Axiom>
+
+<Warning title="Usar panic/recover como substituto do tratamento normal de erros">Recorrer a `panic` para sinalizar uma falha comum e esperada (um registro não encontrado, um timeout de rede) força todo mundo que chama, pilha acima, a ou usar `recover` ou quebrar — exatamente o fluxo de controle invisível que os criadores de Go construíram a interface `error` para evitar. Reserve `panic` para erros de programação realmente irrecuperáveis, e deixe esses casos quebrarem ruidosamente em desenvolvimento em vez de mascará-los com um `recover` perdido.</Warning>
+
+## Padrões de tratamento de erros em resumo
+
+| Padrão | Use quando |
+|---|---|
+| `errors.New("message")` | Um erro simples e pontual, sem dados extras |
+| `fmt.Errorf("context: %w", err)` | Adicionar contexto preservando o erro original para inspeção |
+| Tipo de erro customizado (`Error() string`) | Quem chama precisa de dados estruturados (um código, um nome de campo) do erro |
+| `errors.Is` | Verificar um erro sentinela específico e conhecido, possivelmente envolvido |
+| `errors.As` | Verificar (e extrair) um *tipo* específico de erro, possivelmente envolvido |
+| `panic`/`recover` | Erros de programação irrecuperáveis, ou apenas uma rede de segurança de nível superior |
+
+### Tente você mesmo
+
+Construa uma função de validação minúscula que retorna um erro customizado e envolvido, e pratique desembrulhá-lo no ponto de chamada:
+
+```go
+var ErrTooYoung = errors.New("must be at least 18")
+
+type AgeError struct {
+	Age int
+}
+
+func (e *AgeError) Error() string {
+	return fmt.Sprintf("age %d is invalid", e.Age)
+}
+
+func validateAge(age int) error {
+	if age < 18 {
+		return fmt.Errorf("validating age %d: %w: %v",
+			age, ErrTooYoung, &AgeError{Age: age})
+	}
+	return nil
+}
+```
+
+1. O `%w: %v` em `validateAge` só envolve o *primeiro* erro passado para `%w` (`ErrTooYoung`) — confirme com `errors.Is` que ele é detectado, e confirme com `errors.As` que `*AgeError` **não** é encontrado, já que ele foi formatado com `%v`, não com `%w`.
+2. Corrija `validateAge` para que ambos os erros sejam envolvidos e inspecionáveis, usando o suporte do Go 1.20+ a múltiplos verbos `%w` em uma única chamada de `fmt.Errorf`: `fmt.Errorf("validating age %d: %w: %w", age, ErrTooYoung, &AgeError{Age: age})`.
+3. Rode de novo tanto `errors.Is(err, ErrTooYoung)` quanto `errors.As(err, &ageErr)` e confirme que ambos agora dão certo.
+4. **Bônus:** escreva um segundo erro sentinela, `ErrTooOld`, e estenda `validateAge` para retorná-lo quando `age > 130`, depois trate os dois sentinelas em quem chama com duas verificações de `errors.Is`.
+
+## Perguntas frequentes
+
+**Envolvi um erro com `fmt.Errorf("failed: %v", err)` e `errors.Is` ainda diz que não corresponde — por quê?**
+Porque `%v` só empresta o texto do erro original para a nova mensagem; ele não vincula os dois erros de nenhuma forma que `errors.Is` ou `errors.As` consigam seguir. Só `%w` preserva a cadeia, então o erro subjacente continua alcançável programaticamente, e não apenas visível na string impressa. Troque `%v` por `%w` e a mesma verificação vai dar certo.
+
+**O que é realmente diferente entre `errors.Is`, `errors.As` e simplesmente escrever `err == target`?**
+`err == target` verifica apenas identidade e nunca desembrulha, então falha em silêncio no momento em que o erro foi envolvido nem que seja uma vez — uma armadilha comum que este capítulo aponta diretamente. `errors.Is` percorre toda a cadeia de wrapping procurando um valor sentinela específico, que é o que `==` deveria fazer mas não faz. `errors.As` percorre a mesma cadeia, mas procura um erro de um *tipo* específico e preenche uma variável com ele, que é o que você quer quando precisa de campos de um erro customizado como `ValidationError`, e não só de um sim/não sobre sua presença.
+
+**Por que Go simplesmente não me dá try/catch como todas as outras linguagens que já usei?**
+Porque os criadores de Go viam as exceções como um problema de legibilidade acima de tudo: uma exceção lançada lá no fundo de uma pilha de chamadas pode aparecer — ou ser engolida em silêncio — muitos frames longe de onde algo realmente deu errado, e você não consegue saber só lendo uma função qual das suas chamadas pode falhar. Retornar erros como valores comuns mantém cada ponto de falha visível diretamente na assinatura e no corpo da função, ao custo de mais linhas de `if err != nil`.
+
+**Quando é realmente correto recorrer a panic em vez de retornar um error?**
+Só para erros de programação que não deveriam acontecer de jeito nenhum em código correto — um índice genuinamente fora do intervalo, uma pré-condição que o próprio código que chama violou — nunca para situações esperadas e recuperáveis como um arquivo ausente ou uma conexão que deu timeout, que sempre deveriam voltar como um `error` comum. Um teste útil deste capítulo: se você diria a um colega "isso nunca deveria acontecer de verdade", panic é razoável; se você diria "isso acontece às vezes e aqui está como lidar", retorne um error.
+
+**Preciso de `errors.Join` se eu já sei envolver um erro com `%w`?**
+Eles resolvem formatos diferentes do mesmo problema. `%w` vincula exatamente um erro subjacente a uma mensagem nova e mais específica — use quando houver uma causa única clara. `errors.Join` é para quando vários erros independentes saem da mesma operação sem nenhum deles ser "a" causa, como fechar três arquivos dos quais dois falharam — e o resultado unido ainda funciona corretamente com `errors.Is` e `errors.As` contra qualquer erro que ele contenha.
+
+### Para onde isso vai daqui
+
+Empilhe todas as ideias deste capítulo lado a lado e uma única filosofia emerge: Go prefere tornar a falha barulhenta, local e comum a torná-la aparentemente rara e misteriosa. Um `error` fica ali mesmo na assinatura de retorno. Um `panic` é reservado para coisas que nunca deveriam acontecer. Nada importante pode falhar em silêncio a três arquivos de distância de onde você está lendo.
+
+Você agora tem o formato completo de "um programa Go que faz algo e pode falhar ao fazer isso". O próximo capítulo se afasta de uma única função para um codebase inteiro: como Go organiza muitos arquivos e o trabalho de muitos programadores em pacotes e módulos, e como `go.mod` mantém o registro de exatamente qual versão de exatamente qual dependência seu código está de fato rodando — a parte de Go que começa a importar no momento em que um projeto cresce além de um arquivo.

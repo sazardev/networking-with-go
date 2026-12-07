@@ -1,0 +1,262 @@
+---
+id: "[2.3.0]"
+title: "Funções e Métodos"
+---
+
+# Funções e Métodos
+
+O capítulo anterior foi sobre dados parados no lugar — uma caixa rotulada, guardando um valor, recusando-se a mudar de forma. Este capítulo é sobre movimento: pegar esses dados e fazer algo com eles, de um jeito que você possa nomear, reutilizar e confiar que vai se comportar da mesma forma toda vez que você o chamar. Essa é a ideia inteira de uma função, e a abordagem de Go para isso carrega algumas escolhas de design genuinamente incomuns que valem a pena ser entendidas direito, porque elas moldam a aparência de quase todo pedaço de código Go que você vai ler pelo resto deste livro.
+
+> Uma função em Go é uma pequena máquina com um slot de entrada claramente rotulado e um slot de saída — e Go, de forma incomum, permite que esse slot de saída tenha mais de um compartimento. Um método é essa mesma máquina, permanentemente parafusada a um tipo específico, para que ela sempre tenha um pedaço específico de dados com que trabalhar.
+
+Funções são como Go quebra um programa em pedaços de comportamento nomeados e reutilizáveis. Métodos estendem essa ideia ao anexar uma função a um tipo, que é como Go alcança o que outras linguagens obtêm com classes — sem classes, e sem as árvores de herança emaranhadas que vêm com elas. Este capítulo cobre os dois, junto com um punhado de recursos específicos de Go (múltiplos valores de retorno, retornos nomeados, parâmetros variádicos, closures) que moldam como o código Go idiomático se parece e se lê.
+
+## Fundamentos de Funções
+
+Uma declaração de função nomeia seus parâmetros e seus tipos, e seu tipo de retorno, se houver:
+
+```go
+func add(a int, b int) int {
+	return a + b
+}
+```
+
+Quando parâmetros consecutivos compartilham um tipo, Go permite omitir o nome do tipo repetido:
+
+```go
+func add(a, b int) int {
+	return a + b
+}
+```
+
+Chamá-la funciona exatamente como você esperaria:
+
+```go
+sum := add(3, 4) // 7
+```
+
+## Múltiplos Valores de Retorno
+
+É aqui que Go começa a parecer genuinamente diferente da maioria das linguagens com que você talvez já tenha mexido, e vale a pena parar um momento nisso, porque essa única decisão gera ondas em quase todo capítulo que resta deste livro. Uma função Go pode retornar mais de um valor, mais comumente um resultado acompanhado de um `error`:
+
+```go
+func divide(a, b float64) (float64, error) {
+	if b == 0 {
+		return 0, fmt.Errorf("divide by zero: %g / %g", a, b)
+	}
+	return a / b, nil
+}
+```
+
+Quem chama recebe os dois valores e deve verificar o erro antes de confiar no resultado:
+
+```go
+result, err := divide(10, 2)
+if err != nil {
+	fmt.Println("error:", err)
+	return
+}
+fmt.Println("result:", result)
+```
+
+<Axiom>Os múltiplos valores de retorno de Go, combinados com a ausência de exceções, significam que um erro não é algo excepcional que interrompe o fluxo de controle — é um valor comum, verificado exatamente no ponto em que pode ocorrer, bem ao lado do código que o produziu.</Axiom>
+
+Daqui a alguns capítulos há uma cobertura de tratamento de erros com profundidade de verdade; por ora, apenas note o padrão, porque você o verá literalmente em todo exemplo de networking daqui até o fim do livro: o valor zero do tipo de retorno de sucesso (`0` para `float64` acima) vem acompanhado de um erro não nulo, de modo que quem chama e esquece de verificar `err` recebe ao menos um zero inofensivo em vez de um valor que parece plausível mas não é.
+
+## Valores de Retorno Nomeados
+
+Uma função pode nomear seus valores de retorno na assinatura, o que os pré-declara como variáveis locais zeradas e permite que um `return` simples devolva o que quer que elas contenham naquele momento:
+
+```go
+func split(sum int) (x, y int) {
+	x = sum * 4 / 9
+	y = sum - x
+	return
+}
+```
+
+Retornos nomeados são mais úteis em funções curtas, onde os nomes documentam a intenção, e em funções que usam `defer` para modificar um valor de retorno (um padrão que você vai conhecer direito no capítulo de tratamento de erros). Exagerar no uso deles em funções longas tende a prejudicar a legibilidade, já que o `return` simples não mostra mais de relance o que está sendo retornado.
+
+<Warning title="Retornos nus em funções longas">Um `return` simples depende de quem lê lembrar o que `x` e `y` valiam várias linhas antes. Em uma função com mais de umas dez linhas, isso passa a ser um custo real de legibilidade — prefira escrever `return x, y` explicitamente assim que a função crescer além de um tamanho trivial, mesmo que os nomes continuem declarados na assinatura.</Warning>
+
+## Funções Variádicas
+
+Um parâmetro prefixado com `...` aceita zero ou mais argumentos daquele tipo, coletados em um slice dentro da função:
+
+```go
+func sum(nums ...int) int {
+	total := 0
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+```
+
+```go
+sum()           // 0
+sum(1, 2, 3)     // 6
+```
+
+Um slice existente pode ser passado a um parâmetro variádico espalhando-o com `...` no local da chamada:
+
+```go
+values := []int{4, 5, 6}
+total := sum(values...)
+```
+
+`fmt.Println` e `fmt.Printf` são elas mesmas variádicas — é assim que elas aceitam qualquer número de argumentos de qualquer tipo, algo em que você já vem confiando desde o primeiro "Hello, Go!" sem necessariamente notar.
+
+## defer: Limpeza Garantida
+
+Uma instrução `defer` agenda uma chamada de função para rodar logo antes de a função que a contém retornar, independentemente de como ela retorna — normalmente, por um `return` antecipado ou até por um `panic`:
+
+```go
+func readFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// ... read from f, possibly returning early on error ...
+	return nil
+}
+```
+
+`defer f.Close()` roda não importa qual `return` da função realmente execute, o que explica exatamente por que "abrir e, em seguida, adiar imediatamente o fechamento correspondente" é um dos idiomas de duas linhas mais comuns em Go — ele coloca a limpeza bem ao lado da preparação que a exige, em vez de deixá-la duplicada em cada ponto de saída. Quando você começar a escrever código de networking que abre arquivos, sockets e conexões de banco de dados, vai digitar esse idioma em particular com tanta frequência que seus dedos o aprenderão antes do seu cérebro.
+
+Chamadas adiadas se empilham em ordem de último a entrar, primeiro a sair quando uma função adia mais de uma, e — um detalhe que vale a pena saber antes que ele o surpreenda — os argumentos da chamada adiada são avaliados imediatamente quando o `defer` roda, não quando a chamada adiada em si é executada depois:
+
+```go
+func trace(label string) {
+	fmt.Println("start:", label)
+	defer fmt.Println("end:", label) // "label" captured now, not later
+}
+```
+
+<Warning title="Uma chamada de método adiada ainda precisa de um receiver válido depois">`defer conn.Close()` é seguro porque `conn` em si é capturado por referência (ele já é um tipo semelhante a ponteiro), mas adiar uma chamada cujos *argumentos* dependem de estado que muda depois na função pode surpreender, já que esses argumentos foram fixados no momento em que o `defer` rodou, não no momento em que a chamada adiada é executada.</Warning>
+
+## Funções como Valores e Closures
+
+Funções em Go são valores de primeira classe: podem ser atribuídas a variáveis, passadas como argumentos e retornadas de outras funções. Uma função que referencia variáveis de um escopo que a contém é chamada de **closure**, e ela captura essas variáveis por referência, não copiando o valor delas no momento da criação:
+
+```go
+func counter() func() int {
+	count := 0
+	return func() int {
+		count++
+		return count
+	}
+}
+```
+
+```go
+next := counter()
+fmt.Println(next()) // 1
+fmt.Println(next()) // 2
+fmt.Println(next()) // 3
+```
+
+Cada chamada a `counter()` cria uma variável `count` nova, e a closure retornada mantém uma referência viva a essa variável específica — chamar `next` repetidamente incrementa o mesmo `count`, enquanto uma segunda chamada a `counter()` começaria uma totalmente independente.
+
+<DeepDive title="Por que closures importam para código de networking mais adiante neste livro">Goroutines lançadas para atender uma conexão são frequentemente closures que capturam um `net.Conn`, um contador compartilhado ou um `context.Context` da função ao redor. Entender que a closure mantém uma referência viva — não um instantâneo — é exatamente o que explica um bug de concorrência muito comum: uma closure lançada dentro de um laço que captura a própria variável do laço e, inesperadamente, enxerga seu *valor final* em vez do valor no momento em que foi lançada. Go 1.22 mudou a semântica das variáveis de laço para tornar distinta a variável de cada iteração, o que corrigiu a versão mais comum dessa armadilha, mas entender a regra subjacente continua essencial quando você escrever código concorrente mais complexo.</DeepDive>
+
+## Métodos: Funções Ligadas a um Tipo
+
+Um método é uma função com um parâmetro extra, chamado de **receiver**, escrito antes do nome da função:
+
+```go
+type Rectangle struct {
+	Width, Height float64
+}
+
+func (r Rectangle) Area() float64 {
+	return r.Width * r.Height
+}
+```
+
+```go
+rect := Rectangle{Width: 3, Height: 4}
+fmt.Println(rect.Area()) // 12
+```
+
+Chamar `rect.Area()` parece chamar um método em uma linguagem orientada a objetos, mas por baixo é um despacho de função comum: o compilador resolve `rect.Area()` para uma chamada de `Area` com `rect` passado como receiver. Não existe uma busca em tempo de execução escondida no estilo `this` — Go decide qual função chamar em tempo de compilação, com base no tipo do receiver. Se você vem de uma linguagem com uma maquinaria de objetos mais pesada, este costuma ser o momento em que Go começa a parecer refrescantemente literal: não há mágica aqui, só uma função com um parâmetro extra, convenientemente posicionado.
+
+## Receivers de Valor vs. Receivers de Ponteiro
+
+O receiver no exemplo de `Rectangle` acima, `(r Rectangle)`, é um **receiver de valor** — o método recebe uma cópia da struct. Um **receiver de ponteiro**, `(r *Rectangle)`, recebe em vez disso um ponteiro para o original, o que permite ao método modificar os dados reais de quem chamou:
+
+```go
+func (r *Rectangle) Scale(factor float64) {
+	r.Width *= factor
+	r.Height *= factor
+}
+```
+
+```go
+rect := Rectangle{Width: 3, Height: 4}
+rect.Scale(2)
+fmt.Println(rect) // {6 8}
+```
+
+Note que `rect.Scale(2)` funciona mesmo que `rect` não seja um ponteiro — Go pega automaticamente o endereço dele por conveniência ao chamar um método com receiver de ponteiro em um valor endereçável. O contrário também acontece: um método com receiver de valor pode ser chamado em um ponteiro, que Go desreferencia automaticamente.
+
+<Warning title="Escolher o tipo errado de receiver é um clássico bug silencioso">Se `Scale` acima tivesse usado um receiver de valor, `func (r Rectangle) Scale(...)`, ele modificaria apenas sua própria cópia local de `r`, e o `rect` de quem chamou ficaria completamente inalterado depois da chamada — sem nenhum erro ou aviso do compilador, porque o código é Go perfeitamente válido, só não faz o que você provavelmente queria.</Warning>
+
+A regra de bolso: use receiver de ponteiro sempre que o método precisar modificar o receiver, quando a struct for grande o bastante para que copiá-la a cada chamada seja desperdício, ou quando *qualquer* método do tipo já usar receiver de ponteiro (por consistência — misturar tipos de receiver no mesmo tipo é uma fonte comum de confusão). Use receiver de valor para tipos pequenos e com cara de imutáveis, especialmente aqueles que você quer que sejam copiados e comparados com `==` com segurança.
+
+| Tipo de receiver | Sintaxe | Pode modificar os dados de quem chama | Melhor para |
+|---|---|---|---|
+| Valor | `func (r Rectangle) M()` | Não — opera em uma cópia | Tipos pequenos com cara de somente leitura |
+| Ponteiro | `func (r *Rectangle) M()` | Sim — opera no original | Métodos que mutam, structs grandes, consistência com outros métodos |
+
+<DeepDive title="Conjuntos de métodos e interfaces">Essa distinção reaparece no próximo capítulo: o **conjunto de métodos** de um tipo (os métodos chamáveis nele) difere entre o valor e o ponteiro. `*Rectangle` inclui tanto métodos com receiver de valor quanto com receiver de ponteiro, mas o `Rectangle` simples inclui apenas os de receiver de valor. Isso importa ao decidir se um tipo satisfaz uma interface — uma fonte comum de erros de compilação "does not implement" para iniciantes.</DeepDive>
+
+### Tente Você Mesmo
+
+Adicione um método `Perimeter` a `Rectangle`, e uma segunda forma para comparar diretamente o comportamento de receiver de valor versus receiver de ponteiro:
+
+```go
+type Circle struct {
+	Radius float64
+}
+
+func (c Circle) Area() float64 {
+	return math.Pi * c.Radius * c.Radius
+}
+
+func (c *Circle) Grow(amount float64) {
+	c.Radius += amount
+}
+```
+
+1. Adicione `Perimeter() float64` a `Rectangle` (fórmula: `2*(Width+Height)`) usando um receiver de valor, e imprima-o para um retângulo `3x4`.
+2. Adicione o tipo `Circle` e ambos os métodos mostrados acima (lembre-se de `import "math"`), e chame `Area()` em um `Circle{Radius: 2}`.
+3. Chame `Grow(1)` em um valor `Circle` e imprima seu `Radius` antes e depois — confirme que a mudança realmente surtiu efeito, já que `Grow` usa um receiver de ponteiro.
+4. **Bônus:** mude `Grow` para um receiver de valor, chame-a de novo e observe que o raio não muda mais — isso reproduz de propósito o bug silencioso descrito acima, para que você reconheça o sintoma mais tarde.
+
+<Axiom>Um método com o tipo de receiver errado não quebra — ele simplesmente não faz nada de útil, em silêncio, e é exatamente por isso que esse erro sobrevive à revisão de código com mais frequência do que deveria.</Axiom>
+
+## Perguntas Frequentes
+
+**Por que Go deixa uma função retornar dois valores em vez de simplesmente lançar uma exceção como a maioria das linguagens?**
+Porque os projetistas de Go queriam todo ponto de falha possível visível direto na assinatura da função, não escondido atrás de um bloco `catch` em outro lugar qualquer do código. Acompanhar um resultado com um `error` — como `divide` faz neste capítulo — significa que quem chama verifica a falha na linha exata em que ela pode acontecer, que é o padrão que você verá literalmente em todo exemplo de networking pelo resto deste livro.
+
+**Chamei `Scale` no meu `Rectangle` e nada mudou — o que deu errado?**
+Você quase certamente declarou `Scale` com receiver de valor, `func (r Rectangle) Scale(...)`, o que significa que o método só modifica sua própria cópia privada de `r` e a struct original de quem chamou fica intacta. Esse é exatamente o "clássico bug silencioso" coberto neste capítulo: não há erro de compilação porque o código é Go perfeitamente válido, só não está fazendo o que você queria. Troque o receiver para ponteiro, `func (r *Rectangle) Scale(...)`, e a mutação vai persistir.
+
+**Preciso entender closures por completo antes de chegar a goroutines mais adiante no livro?**
+Ajuda enormemente entender ao menos a ideia central agora: uma closure captura variáveis por referência, não tirando um instantâneo do valor delas. É exatamente isso que explica o clássico bug de captura da variável de laço em código concorrente, e embora Go 1.22 tenha corrigido a versão mais comum dele ao dar a cada iteração do laço sua própria variável, a regra subjacente de que "closures mantêm uma referência viva" vale a pena estar internalizada antes de você depurar uma goroutine que capturou a coisa errada.
+
+**Quando devo de fato usar valores de retorno nomeados em vez de simplesmente escrever `return x, y`?**
+Retornos nomeados valem a pena em funções curtas, onde os nomes na assinatura servem também como documentação, e em funções que usam `defer` para ajustar um valor de retorno na saída. Quando uma função passa de umas dez linhas, um `return` simples obriga quem lê a lembrar o que você definiu várias linhas antes, então escrever os valores explicitamente é a melhor escolha nesse ponto.
+
+**Por que `rect.Scale(2)` funciona mesmo que `rect` não esteja declarado como ponteiro?**
+Go pega automaticamente o endereço de `rect` para você quando você chama um método com receiver de ponteiro em um valor endereçável — é uma conveniência que o compilador resolve no local da chamada, não algo que acontece por mágica em tempo de execução. A mesma conveniência funciona ao contrário também: chamar um método com receiver de valor em um ponteiro o desreferencia automaticamente.
+
+### Para Onde Isso Vai Daqui
+
+Você agora tem os dois ingredientes que Go usa para construir quase tudo: funções, que recebem dados e produzem resultados, relatando falhas honestamente como um segundo valor de retorno em vez de escondê-las em uma exceção; e métodos, que são apenas funções com um pedaço permanente e dedicado de dados com que trabalhar. Nenhum desses ingredientes define ainda *a aparência* desses dados, porém — um `Rectangle` apareceu neste capítulo como se sempre tivesse existido, e é justo se perguntar como você constrói um tipo desses em primeiro lugar.
+
+É exatamente aí que o próximo capítulo pega o fio: structs, para agrupar dados, e interfaces, para descrever comportamento sem se importar com qual tipo concreto o fornece. Entre o que você já sabe deste capítulo e o que vem a seguir, você terá essencialmente tudo o que Go oferece no lugar de classes — e, quando você vir isso funcionando, pode acabar descobrindo que não sente tanta falta de classes assim.

@@ -1,0 +1,113 @@
+---
+id: "[1.16.0]"
+title: "Roteamento Entre Redes: Prefixo Mais Longo, OSPF e BGP"
+---
+
+# Roteamento Entre Redes: Prefixo Mais Longo, OSPF e BGP
+
+> "Bom, rápido, barato: escolha dois (não dá para ter os três)."
+> — RFC 1925, *The Twelve Networking Truths* (1996)
+
+Um switch encaminha frames dentro de uma rede. Um roteador encaminha pacotes *entre* redes, e faz isso sem nenhum mapa da internet inteira. Cada roteador conhece apenas uma tabela de destinos e próximos saltos, e cada pacote é decidido salto a salto. A internet é o que emerge quando milhares dessas decisões locais concordam o suficiente para levar um pacote pelo planeta.
+
+Roteamento é onde a rede deixa de ser um problema de cabeamento e se torna um problema de política. O caminho mais curto raramente é a resposta inteira: uma rede pode preferir um provedor mais barato, um caminho mais longo com melhor latência, ou uma rota que mantém o tráfego dentro de uma região. Este capítulo constrói o vocabulário para ler essas decisões: a regra do prefixo mais longo que todo roteador usa, os protocolos que populam a tabela dentro de uma organização, e BGP, o protocolo que costura organizações umas às outras.
+
+### O Prefixo Mais Longo Vence
+
+Todo roteador tem uma **tabela de roteamento**, também chamada de **RIB** (Routing Information Base). Cada linha diz: para chegar a esta rede, envie o pacote para este próximo salto. Quando um pacote chega, o roteador compara o IP de destino com cada linha e escolhe a correspondência mais específica — o **prefixo mais longo**.
+
+```
+Destination          Next hop        Interface
+0.0.0.0/0            203.0.113.1     wan0      (default route)
+10.0.0.0/8           10.0.0.1        lan0
+10.1.0.0/16          10.1.0.1        lan1
+10.1.2.0/24          10.1.2.1        lan2
+```
+
+Um pacote para `10.1.2.55` corresponde a todas as quatro linhas, então o `/24` vence: é a afirmação mais específica que o roteador tem. Um pacote para `10.9.9.9` corresponde apenas a `/8` e à rota padrão; `/8` vence. Um pacote para `8.8.8.8` corresponde apenas à rota padrão, que é como a maioria das casas chega à internet: "se você não sabe nada mais específico, envie para cima."
+
+Essa é a decisão de encaminhamento inteira. O roteador compila a RIB em uma **FIB** (Forwarding Information Base), uma estrutura amigável ao hardware — muitas vezes uma TCAM ou um trie comprimido — que consegue responder à "maior correspondência" na velocidade da linha sem varrer um milhão de linhas. Uma rota mais específica sempre vence uma menos específica, não importa qual métrica o protocolo de roteamento tenha anexado a ela. **O comprimento do prefixo é rei.**
+
+### Métricas, Distância Administrativa e Confiança
+
+Quando dois protocolos oferecem uma rota para o mesmo prefixo, o roteador precisa de um critério de desempate antes mesmo de comparar métricas. Dispositivos Cisco chamam isso de **distância administrativa**: rotas conectadas vencem rotas estáticas, rotas estáticas vencem OSPF, OSPF vence RIP, e assim por diante. Os valores são específicos de cada fabricante, mas a ideia é universal: um roteador confia mais em algumas fontes do que em outras. Métricas só comparam rotas do mesmo protocolo.
+
+É por isso que uma rota estática pode sobrescrever uma dinâmica, e por que uma rota estática flutuante — uma rota estática com distância administrativa deliberadamente pior — é um caminho de backup comum. É também por isso que "a rota existe, mas o tráfego vai pelo outro caminho" geralmente não é um bug: é política expressa como preferência.
+
+### Estáticas, Padrão e Dinâmicas
+
+Uma **rota estática** é digitada por um administrador e nunca muda sozinha. É perfeita para uma rede pequena, um site stub, ou uma sobrescrita deliberada. É terrível para qualquer coisa que mude: quando um link falha, uma rota estática continua apontando para um próximo salto morto até um humano perceber.
+
+Uma **rota padrão** (`0.0.0.0/0`) é uma rota estática especial que significa "todo o resto". Roteadores domésticos a usam para enviar todo o tráfego não local ao provedor.
+
+**Protocolos de roteamento dinâmico** permitem que roteadores troquem informações de alcançabilidade e convirjam automaticamente após uma falha. Eles diferem no que otimizam e em quão longe escalam. Duas famílias importam:
+
+- **Interior Gateway Protocols** rodam dentro de uma organização: OSPF, IS-IS, EIGRP.
+- **Exterior Gateway Protocols** rodam entre organizações: BGP.
+
+### OSPF: Um Mapa Compartilhado da Área
+
+OSPF ([RFC 2328](https://www.rfc-editor.org/rfc/rfc2328) para IPv4, [RFC 5340](https://www.rfc-editor.org/rfc/rfc5340) para IPv6) é um protocolo **link-state**. Todo roteador inunda informações sobre seus próprios links — a quem está conectado e a que custo — e todo roteador constrói o mesmo mapa da área. Cada um então executa o algoritmo de Dijkstra nesse mapa para calcular o caminho mais curto até cada destino.
+
+O custo é derivado da largura de banda: `cost = reference bandwidth / interface bandwidth`. Com a referência comum de 100 Mbps, um link de 100 Mbps custa 1 e um link de 10 Mbps custa 10; com uma referência de 1 Gbps, um link de 1 Gbps custa 1 e um link de 100 Mbps custa 10. A referência é uma escolha de implementação, então verifique-a antes de comparar custos entre fabricantes.
+
+OSPF escala dividindo uma rede grande em **áreas**. A área 0 é o backbone; outras áreas se conectam a ela através de **area border routers**. Roteadores dentro de uma área precisam apenas do mapa daquela área, não da organização inteira, o que mantém o banco de dados e a computação gerenciáveis. Em um segmento de múltiplo acesso, os roteadores elegem um **designated router** e um backup para reduzir o número de adjacências e a quantidade de inundação.
+
+<DeepDive title="Por Que Protocolos Link-State Inundam, e Por Que Isso É Bom">Um protocolo distance-vector conta a seus vizinhos "eu alcanço a rede X com custo N" e confia no que quer que eles digam. Um protocolo link-state conta a todos "aqui está meu próprio link para Y, com custo N" e deixa cada roteador construir o mapa por conta própria. Inundar parece caro, mas só acontece quando algo muda, e dá a todo roteador uma visão consistente e livre de laços. O trade-off é memória e CPU: roteadores link-state armazenam a topologia da área inteira, e é por isso que as áreas existem.</DeepDive>
+
+### BGP: O Protocolo Que Mantém a Internet Unida
+
+BGP ([RFC 4271](https://www.rfc-editor.org/rfc/rfc4271)) é diferente em natureza. Ele roda entre **sistemas autônomos** — redes pertencentes a um provedor, a uma nuvem, a uma universidade, a uma empresa — e seu trabalho não é encontrar o caminho mais curto. Seu trabalho é trocar **alcançabilidade** e deixar cada rede aplicar **política**.
+
+Um sistema autônomo é identificado por um **AS number**. Os roteadores que falam BGP estabelecem uma sessão TCP na porta 179, trocam rotas e anexam um **AS path** a cada anúncio: a lista de sistemas autônomos que uma rota percorreu. Quando um roteador vê seu próprio AS no caminho, ele rejeita a rota — esse é o mecanismo de prevenção de laços.
+
+```
+Route to 203.0.113.0/24
+AS path: 64500 64510 64520
+```
+
+O BGP escolhe entre rotas usando uma longa lista de atributos: weight, local preference, comprimento do AS path, origin, MED, e assim por diante. Os primeiros atributos são política local, não distância. Uma rede pode preferir uma rota por um AS path mais longo porque é mais barata, ou porque um provedor é preferido por razões comerciais. **BGP é política primeiro, caminho mais curto depois**, e é exatamente por isso que ele consegue manter uma rede global unida sem uma autoridade central.
+
+Dois refinamentos valem a pena conhecer. **Comunidades BGP** são etiquetas anexadas a rotas que permitem que redes sinalizem política umas às outras — "no export", "prepend to this peer", "esta é uma rota de cliente". **RPKI** (Resource Public Key Infrastructure) adiciona **ROAs** assinados que dizem qual AS está autorizado a originar um prefixo; roteadores que realizam **validação de origem de rota** podem rejeitar hijacks. Nenhum dos dois é universal, e é por isso que vazamentos de rota ainda acontecem.
+
+<Warning title="Um Erro de BGP Pode Ser Global">Um roteador mal configurado que anuncia um prefixo que não possui pode atrair tráfego de boa parte da internet — um **route leak** ou **hijack**. O famoso apagão da Pakistan Telecom em 2008, a retirada do Facebook em 2021, e incontáveis incidentes menores vieram todos de anúncios BGP, não de cabos rompidos. As defesas são filtragem de rotas, validação de origem RPKI e limites de maximum-prefix. O BGP confia em anúncios por padrão; essa confiança é a vulnerabilidade.</Warning>
+
+### Onde MPLS, VXLAN e Anycast Se Encaixam
+
+Três ideias aparecem constantemente em redes modernas e vale a pena nomeá-las mesmo antes de você encontrá-las em detalhe:
+
+- **MPLS** anexa um rótulo curto a cada pacote e encaminha pelo rótulo em vez de pela consulta IP. A pilha de rótulos torna engenharia de tráfego e VPNs práticas para operadoras; **segment routing** mantém a mesma ideia, mas codifica o caminho na pilha de rótulos do pacote ou no header IPv6.
+- **VXLAN** encapsula um frame de Camada 2 dentro de um pacote UDP (porta de destino 4789 por padrão), com um VNI de 24 bits que identifica a rede do tenant. É como grandes data centers constroem redes virtuais de Camada 2 sobre um underlay de Camada 3 sem o limite de 4.094 VLANs.
+- **Anycast** anuncia o mesmo prefixo IP a partir de muitos locais. O BGP roteia cada usuário para o mais próximo. É como servidores DNS raiz, CDNs e centros de purificação de DDoS funcionam.
+
+<Axiom>Roteamento não é um único algoritmo. É uma pilha de decisões locais: prefixo mais longo dentro de um roteador, um mapa compartilhado dentro de uma organização, e política entre organizações.</Axiom>
+
+## Perguntas Frequentes
+
+**Se uma rota tem um AS path mais curto, o BGP sempre a prefere?**
+Não. Local preference e outros atributos de política são avaliados primeiro. Um provedor pode deliberadamente preferir um caminho mais longo que é mais barato ou tem melhor serviço. O comprimento do AS path é um critério de desempate, não a regra.
+
+**Por que o OSPF não pode rodar a internet inteira?**
+Porque todo roteador precisaria da topologia inteira, e toda mudança inundaria tudo. O OSPF é projetado para um domínio administrativo. O BGP existe justamente para conectar domínios sem compartilhar seus mapas internos.
+
+**Qual é a diferença entre uma rede roteada e uma rede comutada?**
+Um switch encaminha por MAC dentro de um domínio de broadcast. Um roteador encaminha por IP entre sub-redes e decrementa o TTL. A maioria das redes é uma mistura: acesso comutado, núcleo roteado.
+
+**Uma rota padrão sempre significa "a internet"?**
+Não. Ela significa "quando nenhuma rota mais específica corresponder, envie para cá". Em um roteador doméstico, isso é o provedor. Em um servidor, pode ser um firewall ou um gateway VPN. O significado depende do que está do outro lado.
+
+### Leitura Adicional
+
+- [RFC 4271 — A Border Gateway Protocol 4 (BGP-4)](https://www.rfc-editor.org/rfc/rfc4271)
+- [RFC 2328 — OSPF Version 2](https://www.rfc-editor.org/rfc/rfc2328) e [RFC 5340 — OSPF for IPv6](https://www.rfc-editor.org/rfc/rfc5340)
+- [RFC 6480 — An Infrastructure to Support Secure Internet Routing (RPKI)](https://www.rfc-editor.org/rfc/rfc6480)
+- Sam Halabi, *Internet Routing Architectures* (Cisco Press), para política e design de BGP.
+- Jeff Doyle e Jennifer Carroll, *Routing TCP/IP, Volume 1*, para OSPF e roteamento interno em profundidade.
+- Radia Perlman, *Interconnections*, capítulos sobre roteamento e bridges.
+
+### Curiosidades e Notas
+
+- A tabela de roteamento IPv4 de um feed completo da internet contém aproximadamente um milhão de prefixos. Um roteador não a varre linearmente; ele usa hardware especializado e tries (árvores de prefixo) para encontrar a maior correspondência na velocidade da linha.
+- O BGP roda sobre TCP na porta 179 desde 1989. O protocolo sobreviveu a quatro versões e a uma internet que cresceu de uma rede de pesquisa para um serviço global.
+- Anycast é por que `8.8.8.8` pode ser rápido em vários continentes ao mesmo tempo: não é um servidor, é um endereço anunciado de muitos lugares.
+- O campo TTL era originalmente medido em segundos, mas na prática todo roteador o decrementa em um. Ele sobrevive como contador de saltos e como o truque que o traceroute usa.

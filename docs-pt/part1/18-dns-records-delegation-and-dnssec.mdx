@@ -1,0 +1,110 @@
+---
+id: "[1.18.0]"
+title: "Registros DNS, Delegação e DNSSEC"
+---
+
+# Registros DNS, Delegação e DNSSEC
+
+> "O objetivo principal é um espaço de nomes consistente, que será usado para se referir a recursos."
+> — RFC 1034, *Domain Names — Concepts and Facilities* (1987)
+
+O capítulo 1.9 apresentou o DNS como a lista telefônica da internet: você coloca um nome e sai um endereço. Esse é o primeiro modelo mental correto e um péssimo modelo final. O DNS é um banco de dados distribuído com delegação, cache e um modelo de segurança próprio. A lista telefônica não apenas mapeia nomes para números; ela decide quem pode responder por um nome, por quanto tempo a resposta pode ficar em cache e — se o DNSSEC estiver em uso — se a resposta é autêntica.
+
+Este capítulo trata dessa mecânica. É a camada onde um único registro errado pode derrubar o e-mail, um TTL desatualizado pode mantê-lo fora do ar, e uma assinatura ausente pode permitir que um atacante responda no seu lugar. Ao final, você deve ser capaz de acompanhar uma consulta da raiz até um servidor autoritativo, ler um arquivo de zona, explicar por que um CNAME no apex quebra o correio e descrever o que o DNSSEC protege e o que não protege.
+
+### Zonas e Autoridade
+
+Os dados do DNS são organizados em **zonas**. Uma zona é uma porção do espaço de nomes pela qual uma organização é responsável — `example.com`, por exemplo, incluindo tudo abaixo dela, a menos que um subdomínio seja delegado em outro lugar. Os servidores que mantêm a cópia autoritativa de uma zona são seus **servidores de nomes autoritativos**.
+
+O registro **SOA** no topo de cada zona é os metadados da zona: o servidor primário, a caixa postal responsável, um número de série e temporizadores para refresh, retry, expire e cache negativo. O número de série é como os servidores secundários sabem que uma zona mudou — muitas vezes uma data como `2026111701`. Os temporizadores são como os resolvedores de cache sabem por quanto tempo lembrar de uma resposta de "nome inexistente".
+
+A autoridade é delegada para baixo. A zona raiz não contém um registro para `www.example.com`; ela contém uma delegação para os servidores `.com`. A zona `.com` contém uma delegação para os servidores de nomes de `example.com`. Esses servidores mantêm os registros de fato.
+
+```
+Root (.)
+  └── NS for .com  →  a.gtld-servers.net
+        └── NS for example.com  →  ns1.example.com
+              └── A  www.example.com  →  203.0.113.10
+```
+
+Um **registro NS** nomeia um servidor delegado. Quando o nome do servidor delegado está dentro da zona que ele serve — `ns1.example.com` para `example.com` — o pai também precisa fornecer um **glue record**: o endereço A/AAAA desse servidor. Sem glue, o resolvedor precisaria resolver o nome do servidor que está tentando alcançar, o que é uma dependência circular.
+
+<DeepDive title="Por que a delegação é o que faz o DNS escalar">Um único banco de dados central com todos os nomes seria impossível de manter atualizado e impossível de servir na escala da internet. A delegação empurra a autoridade para a borda: a raiz só precisa saber quem opera o `.com`, o `.com` só precisa saber quem opera o `example.com`, e o `example.com` só precisa conhecer seus próprios hosts. O cache então elimina a maior parte do caminho. Um resolvedor pode responder a milhões de consultas tocando a raiz raramente, porque a resposta para "quem opera o `.com`" fica em cache pelo tempo que seu TTL permitir.</DeepDive>
+
+### Os Registros Que Importam
+
+Os tipos de registro comuns não são intercambiáveis, e algumas regras pegam as pessoas de surpresa o tempo todo:
+
+| Registro | Propósito | Pegadinha |
+|---|---|---|
+| `A` | Nome para endereço IPv4 | Múltiplos registros A fazem balanceamento de carga |
+| `AAAA` | Nome para endereço IPv6 | A ausência não significa "sem IPv6" |
+| `CNAME` | Alias para outro nome | Não pode coexistir com outros registros no mesmo nome; não é permitido no apex da zona |
+| `MX` | Servidor de e-mail, com uma preferência | Menor preferência vence |
+| `TXT` | Texto arbitrário | Usado para SPF, DKIM, DMARC, verificação de domínio |
+| `NS` | Delegação | Deve apontar para um nome, não para um IP |
+| `SRV` | Localização de serviço com porta e prioridade | Usado por SIP, XMPP, alguma descoberta de serviço |
+| `CAA` | Quais CAs podem emitir certificados | Um CAA ausente significa que qualquer CA pode |
+| `PTR` | Consulta reversa (IP para nome) | Vive em `in-addr.arpa` ou `ip6.arpa` |
+| `SVCB`/`HTTPS` | Vinculação de serviço e dicas | Como clientes modernos descobrem HTTP/3 e endpoints alternativos ([RFC 9460](https://www.rfc-editor.org/rfc/rfc9460)) |
+
+A regra do CNAME no apex merece um aviso próprio. Um CNAME diz "este nome inteiro é um alias; procure ali para tudo." Se `example.com` fosse um CNAME, ele não poderia também ter registros MX ou NS, porque eles seriam sombreados. O contorno usual é um registro ALIAS/ANAME específico do provedor, que resolve no momento da consulta e retorna um registro A/AAAA em vez de um CNAME.
+
+<Warning title="Um CNAME no apex quebra o e-mail e a delegação">Colocar um CNAME em `example.com` em vez de `www.example.com` é uma queda clássica. Ele conflita com os registros MX que roteiam o e-mail e com os registros NS que definem a zona, e muitos provedores rejeitam a zona de imediato. Se um provedor de hospedagem te disser para apontar a raiz para ele, use o recurso ALIAS/ANAME, não um CNAME.</Warning>
+
+### TTL, Cache e Respostas Negativas
+
+Todo registro carrega um **TTL**. Os resolvedores podem colocar a resposta em cache por esse número de segundos. Um TTL longo reduz carga e latência; um TTL curto permite mudar um endereço rapidamente. Esse compromisso é o motivo pelo qual migrações muitas vezes começam baixando o TTL um dia antes: você não pode forçar os caches a expirar mais cedo, mas pode fazer com que expirem antes assim que se atualizarem.
+
+Respostas negativas também são armazenadas em cache. O TTL mínimo do SOA controla por quanto tempo um resolvedor lembra que "este nome não existe". É por isso que um registro recém-criado pode parecer morto por um tempo, mesmo depois de você adicioná-lo: os resolvedores ainda estão segurando a resposta negativa.
+
+Dois detalhes de protocolo tornam o DNS moderno viável. O **EDNS0** ([RFC 6891](https://www.rfc-editor.org/rfc/rfc6891)) estende o limite original de 512 bytes do UDP, anuncia o tamanho do buffer do resolvedor e carrega dados do DNSSEC. Sem ele, uma resposta grande é marcada como truncada e o resolvedor tenta de novo via TCP. **Transferências de zona** — AXFR para uma cópia completa e IXFR para uma incremental — são como os servidores secundários permanecem em sincronia; elas rodam sobre TCP e devem ser restritas a secundários conhecidos.
+
+### DNSSEC: Assinaturas, Não Criptografia
+
+O DNS foi projetado sem autenticação. Um atacante que consegue responder antes do servidor real — em um Wi-Fi compartilhado, em um resolvedor comprometido ou por meio de envenenamento de cache — pode retornar qualquer endereço que quiser. O **DNSSEC** ([RFC 4033](https://www.rfc-editor.org/rfc/rfc4033), [4034](https://www.rfc-editor.org/rfc/rfc4034), [4035](https://www.rfc-editor.org/rfc/rfc4035)) adiciona assinaturas criptográficas aos registros para que um resolvedor validador consiga dizer se uma resposta realmente veio da zona que possui o nome.
+
+O mecanismo é uma cadeia de confiança:
+
+- Cada zona assina seus registros com uma chave privada e publica as assinaturas como registros **RRSIG**.
+- A chave pública é publicada como um registro **DNSKEY**.
+- A zona pai publica um registro **DS** contendo um hash dessa chave.
+- A chave da raiz é a âncora de confiança, distribuída fora de banda junto com os resolvedores.
+
+Um resolvedor validador percorre a cadeia da raiz para baixo, verificando cada par DS/DNSKEY. Se uma assinatura estiver ausente ou errada, a resposta é marcada como inválida (bogus) e recusada. Se uma zona não for assinada, o resolvedor também pode provar isso, usando registros **NSEC** que enumeram quais nomes não existem. O **NSEC3** ([RFC 5155](https://www.rfc-editor.org/rfc/rfc5155)) faz hash dos nomes, de modo que a prova de negação de existência não revele o conteúdo da zona.
+
+O DNSSEC fornece **integridade e autenticidade**, não confidencialidade. Ele não criptografa consultas; qualquer pessoa no caminho ainda pode ver qual nome você pediu. É isso que o **DNS over TLS** (DoT, porta 853, [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)), o **DNS over HTTPS** (DoH, porta 443, [RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)) e o DNS over QUIC (DoQ, UDP 853, [RFC 9250](https://www.rfc-editor.org/rfc/rfc9250)) resolvem, criptografando o transporte entre o cliente e o resolvedor. Eles são complementares: DoT/DoH protegem a conversa, o DNSSEC protege a resposta em si.
+
+<DeepDive title="Por que o DNSSEC ainda não está em todo lugar">O DNSSEC é operacionalmente exigente. Chaves giram, assinaturas expiram, e uma má configuração pode tornar um domínio inteiro irresolvível para resolvedores validadores. Ele também não esconde consultas, então resolve apenas uma ameaça. A adoção é maior na raiz, nos TLDs e em grandes provedores; muitos domínios comuns ainda rodam sem assinatura. O resultado é uma internet mista, onde a validação é útil mas não garantida, e é por isso que as aplicações continuam dependendo de certificados TLS mesmo quando o DNSSEC está presente.</DeepDive>
+
+<Axiom>O DNS sem DNSSEC te diz o que alguém falou. O DNSSEC te diz se a zona que possui o nome realmente disse isso.</Axiom>
+
+## Perguntas Frequentes
+
+**O DNSSEC criptografa minhas consultas DNS?**
+Não. Ele assina as respostas para que não possam ser forjadas. Para esconder a consulta da rede, use DNS over TLS ou DNS over HTTPS com um resolvedor em que você confie. Os dois mecanismos resolvem problemas diferentes.
+
+**Por que um CNAME não funciona na raiz do meu domínio?**
+Porque um CNAME reivindica o nome inteiro como alias, e a raiz também precisa carregar registros NS e SOA. Eles não podem coexistir com um CNAME. Use um registro ALIAS/ANAME se o seu provedor suportar.
+
+**Qual deve ser o tamanho de um TTL?**
+Longo o suficiente para reduzir volume de consultas e latência, curto o suficiente para que uma mudança propague em um tempo razoável. Cinco minutos a uma hora é comum para registros que mudam; um dia é comum para infraestrutura estável. Baixe-o antes de uma migração planejada.
+
+**Qual é a diferença entre um servidor autoritativo e um resolvedor?**
+Um servidor autoritativo mantém os registros reais de uma zona e responde a partir deles. Um resolvedor pergunta a outros servidores, armazena as respostas em cache e as retorna aos clientes. A maioria dos clientes fala com um resolvedor; o resolvedor fala com servidores autoritativos.
+
+### Leitura Adicional
+
+- [RFC 1034 — Domain Names: Concepts and Facilities](https://www.rfc-editor.org/rfc/rfc1034) e [RFC 1035 — Domain Names: Implementation and Specification](https://www.rfc-editor.org/rfc/rfc1035)
+- [RFC 4033](https://www.rfc-editor.org/rfc/rfc4033), [RFC 4034](https://www.rfc-editor.org/rfc/rfc4034) e [RFC 4035](https://www.rfc-editor.org/rfc/rfc4035) — DNSSEC
+- [RFC 5155 — DNSSEC Hashed Authenticated Denial of Existence (NSEC3)](https://www.rfc-editor.org/rfc/rfc5155)
+- [RFC 6891 — Extension Mechanisms for DNS (EDNS0)](https://www.rfc-editor.org/rfc/rfc6891)
+- [RFC 7858 — DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858) e [RFC 8484 — DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484)
+- Cricket Liu e Paul Albitz, *DNS and BIND* (O'Reilly), sobre arquivos de zona e prática operacional.
+
+### Curiosidades e Notas
+
+- A zona raiz é servida por 13 identidades de servidor nomeadas, mas cada uma é anycast em muitos locais físicos. Há muito mais do que 13 máquinas.
+- A zona `.com` sozinha contém bem mais de cem milhões de nomes, e é por isso que os servidores de TLD são feitos para volume de consultas, e não para armazenar a internet inteira.
+- O DNS usa a porta UDP 53 para a maioria das consultas e a porta TCP 53 para respostas grandes e transferências de zona. DoT usa 853; DoH se esconde dentro do HTTPS na 443.
+- O número de série do `SOA` costuma ser uma data como `2026111701`, uma convenção que deixa óbvio quando a zona mudou pela última vez.
